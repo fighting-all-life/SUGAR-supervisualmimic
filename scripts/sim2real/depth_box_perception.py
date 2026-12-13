@@ -24,6 +24,7 @@ from typing import Sequence
 
 import cv2
 import numpy as np
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from .kinematics_np import (
@@ -204,37 +205,19 @@ class BoxDetectionResult:
 
 
 def _cluster_2d_points(xy: np.ndarray, radius_m: float = 0.045, min_pts: int = 25) -> list[np.ndarray]:
-    """Fast 2D connected-component Euclidean clustering via `scipy.spatial.cKDTree`."""
+    """Fast C-level 2D connected-component Euclidean clustering via `cKDTree.sparse_distance_matrix`."""
     n = xy.shape[0]
     if n < min_pts:
         return []
     if n > 1200:
         step = max(1, n // 1200)
         xy = xy[::step]
-        n = xy.shape[0]
 
     tree = cKDTree(xy)
-    visited = np.zeros(n, dtype=bool)
-    clusters: list[np.ndarray] = []
-    for i in range(n):
-        if visited[i]:
-            continue
-        queue = [i]
-        visited[i] = True
-        comp: list[int] = []
-        head = 0
-        while head < len(queue):
-            curr = queue[head]
-            head += 1
-            comp.append(curr)
-            nbrs = tree.query_ball_point(xy[curr], r=radius_m)
-            for nb in nbrs:
-                if not visited[nb]:
-                    visited[nb] = True
-                    queue.append(nb)
-        if len(comp) >= min_pts:
-            clusters.append(xy[np.asarray(comp, dtype=np.int64)])
-    return clusters
+    adj = tree.sparse_distance_matrix(tree, max_distance=float(radius_m), output_type="coo_matrix")
+    n_comp, labels = connected_components(adj, directed=False)
+    counts = np.bincount(labels, minlength=n_comp)
+    return [xy[labels == cid] for cid in np.flatnonzero(counts >= min_pts)]
 
 
 class DepthBoxEstimator:
@@ -439,30 +422,14 @@ class DepthBoxEstimator:
         def _pick_best_cluster_3d(pts_sub: np.ndarray, min_pts: int = 30, max_span: float = 0.52) -> np.ndarray | None:
             if pts_sub.shape[0] < min_pts:
                 return None
-            clusters_idx: list[np.ndarray] = []
-            xy = pts_sub[:, :2]
-            if xy.shape[0] > 1400:
-                step = max(1, xy.shape[0] // 1400)
+            if pts_sub.shape[0] > 1400:
+                step = max(1, pts_sub.shape[0] // 1400)
                 pts_sub = pts_sub[::step]
-                xy = pts_sub[:, :2]
             tree = cKDTree(pts_sub)
-            n = pts_sub.shape[0]
-            visited = np.zeros(n, dtype=bool)
-            for i in range(n):
-                if visited[i]:
-                    continue
-                q = [i]
-                visited[i] = True
-                head = 0
-                while head < len(q):
-                    cur = q[head]
-                    head += 1
-                    for nb in tree.query_ball_point(pts_sub[cur], r=0.055):
-                        if not visited[nb]:
-                            visited[nb] = True
-                            q.append(nb)
-                if len(q) >= min_pts:
-                    clusters_idx.append(pts_sub[np.asarray(q, dtype=np.int64)])
+            adj = tree.sparse_distance_matrix(tree, max_distance=0.055, output_type="coo_matrix")
+            n_comp, labels = connected_components(adj, directed=False)
+            counts = np.bincount(labels, minlength=n_comp)
+            clusters_idx = [pts_sub[labels == cid] for cid in np.flatnonzero(counts >= min_pts)]
 
             valid_c: list[tuple[float, np.ndarray]] = []
             for cl in clusters_idx:

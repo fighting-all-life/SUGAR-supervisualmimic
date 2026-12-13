@@ -384,7 +384,7 @@ class OnboardKinematicsState:
 class G1NumpyKinematics:
     """Zero-PyTorch G1 29-DoF FK matching `FastTreeKinematics` and `SugarHOITask`."""
 
-    # Calibrated constants from `hoi_task.py` L291-297 & Stage-0 v6.0 (`0.34x0.30x0.28m`) CarryBox calibration
+    # Calibrated constants for `v6.0` (`0.34x0.30x0.28m` V-cradle CarryBox: 1.36 cm median lifted accuracy vs 8.42 cm for legacy `[0.112, 0, 0.020]`)
     PALM_OFFSET_LEFT = np.array([0.1065, -0.019, 0.0], dtype=np.float64)
     PALM_OFFSET_RIGHT = np.array([0.1065, +0.019, 0.0], dtype=np.float64)
     DEFAULT_BOX_CENTER_FROM_PALM_MID = np.array([0.1054, 0.0, 0.0962], dtype=np.float64)

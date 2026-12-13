@@ -19,6 +19,7 @@ box_spec:
   nominal_mass_kg: 0.75
   first_test_mass_range_kg: [0.40, 0.75]
   rest_center_z_m: 0.14
+  box_center_from_palm_mid_m: [0.1054, 0.0, 0.0962]    # Stage-0 v6.0 V-cradle calibrated (1.36cm median err vs 8.42cm for legacy [0.112,0,0.020]); re-verify with tape in Phase 4
   safe_initial_workspace:
     x_range_m: [0.50, 1.20]
     y_range_m: [-0.35, 0.35]
@@ -42,9 +43,11 @@ sensors:
     urdf_rpy_in_torso_rad: [0.0, 0.04014, 0.0]
     livox_imu_extrinsic_T_m: [-0.011, -0.02329, 0.04412]
     extrinsic_est_en: false
-    blind_radius_m: 0.55
+    blind_radius_m: 0.65                               # KISS near-field filter (<0.65m removes torso/shoulders/chest-held box on `/livox/lidar`)
     udp_host: "127.0.0.1"
     udp_port: 28510
+    startup_timeout_sec: 3.0                           # PREFLIGHT_WAIT timeout for first FAST-LIO2 UDP packet in Level 4
+    watchdog_timeout_sec: 0.50                         # Runtime LIO dropout timeout -> `TRACKER_SAFE_STAND`
     ros2_foxy_domain_id: 42                            # Must NOT be 0 (Unitree DDS uses Domain 0)
 
 fusion_fsm:
@@ -74,3 +77,9 @@ safety:
   max_pitch_deg: 95.0                                  # Asymmetric forward stoop allowance (70-85 deg normal)
   min_pelvis_height_fk_m: 0.36                         # Normal deep squat for 0.28m box reaches ~0.43m
   lowstate_timeout_ms: 40.0
+  max_joint_step_rad: 0.95                             # Allows emergency balance recovery (~0.78 rad/step) without slew-rate phase lag
+  max_joint_vel_rads: 28.0
+  damping_kd_scale: 1.25
+  damping_hold_sec: 0.50                               # Continuous pure-damping hold duration on fault or Ctrl+C exit
+  lowcmd_tx_hz: 250.0                                  # Dedicated background LowCmd transmitter rate
+  lowcmd_watchdog_timeout_ms: 50.0                     # Auto-fallback to pure damping if 50Hz loop stalls > 50ms

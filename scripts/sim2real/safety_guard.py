@@ -23,12 +23,13 @@ import numpy as np
 @dataclass
 class SafetyConfig:
     startup_ramp_sec: float = 2.5
+    grounded_actuator_blend_sec: float = 0.30  # Fast <1*tau bumpless blend into closed-loop Tracker balance when grounded
     max_roll_deg: float = 45.0
     min_pitch_deg: float = -35.0   # Backward lean limit
     max_pitch_deg: float = 95.0    # Asymmetric forward bend limit (stooping reaches ~70-85 deg)
     min_pelvis_height_m: float = 0.36  # Normal deep squat placing 0.28m box reaches ~0.43m; trip below 0.36m
     lowstate_timeout_sec: float = 0.040
-    max_joint_step_rad: float = 0.22
+    max_joint_step_rad: float = 0.95  # Allows normal emergency balance recovery (~0.78 rad/step in S_abort) while blocking spikes
     max_joint_vel_rads: float = 28.0
     damping_kd_scale: float = 1.25
 
@@ -149,14 +150,38 @@ class SafetyGuard:
                 kd_cmd_sdk=self.kd_sdk * float(self.cfg.damping_kd_scale),
             )
 
-        # 2. Smooth 2.5s cosine soft-startup ramp to `default_joint_pos`
+        # 2. Smooth 2.5s soft-startup ramp:
+        #    - Hanging (`allow_ground_checks=False`): pure open-loop cosine interpolation `q0 -> default_q_sdk`.
+        #    - Grounded (`allow_ground_checks=True`): G1 ankle passive stiffness (`2*28.5 = 57 N*m/rad`) is only 24%
+        #      of inverted-pendulum toppling stiffness (`M*g*h ~ 234 N*m/rad`), so open-loop `default_q_sdk` falls in ~1.3s!
+        #      Keep 50Hz Tracker active in symmetric-stand mode throughout the 2.5s `STARTUP_RAMP` (Generator frozen),
+        #      with a fast `grounded_actuator_blend_sec` (0.30s) cosine blend from `q0` into `q_policy_target_sdk`.
         assert self._startup_t0 is not None and self._startup_q0 is not None
         elapsed = max(0.0, float(now_sec - self._startup_t0))
         if self.cfg.startup_ramp_sec > 1e-3 and elapsed < self.cfg.startup_ramp_sec:
-            u = min(1.0, elapsed / self.cfg.startup_ramp_sec)
-            s = 0.5 * (1.0 - math.cos(math.pi * u))
-            q_des = (1.0 - s) * self._startup_q0 + s * self.default_q_sdk
-            q_clamped = np.clip(q_des, self.soft_lower_sdk, self.soft_upper_sdk)
+            if not allow_ground_checks:
+                u = min(1.0, elapsed / self.cfg.startup_ramp_sec)
+                s = 0.5 * (1.0 - math.cos(math.pi * u))
+                q_des = (1.0 - s) * self._startup_q0 + s * self.default_q_sdk
+                q_clamped = np.clip(q_des, self.soft_lower_sdk, self.soft_upper_sdk)
+            else:
+                q_pol_clamped = np.clip(
+                    np.asarray(q_policy_target_sdk, dtype=np.float64).reshape(29),
+                    self.soft_lower_sdk,
+                    self.soft_upper_sdk,
+                )
+                blend_T = max(0.02, min(float(self.cfg.grounded_actuator_blend_sec), self.cfg.startup_ramp_sec))
+                if elapsed < blend_T:
+                    u_b = min(1.0, elapsed / blend_T)
+                    s_b = 0.5 * (1.0 - math.cos(math.pi * u_b))
+                    q_raw_ramp = (1.0 - s_b) * self._startup_q0 + s_b * q_pol_clamped
+                else:
+                    q_raw_ramp = q_pol_clamped
+                if self._prev_q_cmd is not None and self.cfg.max_joint_step_rad > 0.0:
+                    dq = np.clip(q_raw_ramp - self._prev_q_cmd, -self.cfg.max_joint_step_rad, self.cfg.max_joint_step_rad)
+                    q_clamped = np.clip(self._prev_q_cmd + dq, self.soft_lower_sdk, self.soft_upper_sdk)
+                else:
+                    q_clamped = np.clip(q_raw_ramp, self.soft_lower_sdk, self.soft_upper_sdk)
             self._prev_q_cmd = q_clamped.copy()
             return SafeLowCmd(
                 mode="STARTUP_RAMP",

@@ -67,13 +67,18 @@ def unpack_lio_udp_packet(raw: bytes) -> tuple[float, np.ndarray] | None:
     return ts, make_se3(quat_to_rotmat_np(quat), pos)
 
 
-def emit_g1_fastlio_config_yaml(out_path: str | Path) -> Path:
+def emit_g1_fastlio_config_yaml(
+    out_path: str | Path,
+    *,
+    lid_topic: str = "/livox/lidar",
+    blind_radius_m: float = 0.65,
+) -> Path:
     """Write G1-calibrated `FAST-LIO2` Mid-360 YAML (raw unflipped cloud + raw IMU + `extrinsic_est_en: false`)."""
     tx, ty, tz = (float(x) for x in LIVOX_MID360_EXT_T_IMU)
     content = f"""# Auto-generated FAST-LIO2 configuration for Unitree G1_edu_u2 (Livox Mid-360)
 # IMPORTANT: Keep BOTH raw Livox pointcloud and built-in IMU in raw sensor frame (do NOT flip cloud alone in driver!).
 common:
-  lid_topic: "/livox/lidar_cropped"   # Use "/livox/lidar" if running without arm/box crop filter
+  lid_topic: "{lid_topic}"            # KISS direct Livox CustomMsg topic (near-field torso/box filtered via blind={blind_radius_m:.2f}m)
   imu_topic: "/livox/imu"
   time_sync_en: false
   time_offset_lidar_to_imu: 0.0
@@ -81,7 +86,7 @@ common:
 preprocess:
   lidar_type: 1                       # 1 for Livox CustomMsg
   scan_line: 4
-  blind: 0.55                         # Crop near-field head/shoulder reflections (>= 0.5m)
+  blind: {float(blind_radius_m):.2f}                         # Crop near-field head/shoulder/chest-held-box reflections (< 0.65m)
 
 mapping:
   acc_cov: 0.1

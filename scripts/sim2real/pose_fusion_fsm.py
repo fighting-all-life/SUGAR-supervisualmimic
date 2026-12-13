@@ -40,8 +40,11 @@ _C4_QUATS_Z = np.array(
 )
 
 
-def canonicalize_c4_quat_continuity(quat_b_wxyz: np.ndarray, ref_quat_b_wxyz: np.ndarray | None) -> np.ndarray:
-    """Pick the C4 Z-symmetric equivalent `{q * Rz(k*pi/2)}` closest to `ref_quat_b_wxyz` (or torso +X on frame 0)."""
+def canonicalize_c4_quat_with_mul(
+    quat_b_wxyz: np.ndarray,
+    ref_quat_b_wxyz: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pick the C4 Z-symmetric equivalent `{q * Rz(k*pi/2)}` closest to `ref_quat_b_wxyz` and return `(best_q, best_q_c4)`."""
     q = quat_normalize_np(quat_b_wxyz)
     if ref_quat_b_wxyz is None:
         ref = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
@@ -49,6 +52,7 @@ def canonicalize_c4_quat_continuity(quat_b_wxyz: np.ndarray, ref_quat_b_wxyz: np
         ref = quat_normalize_np(ref_quat_b_wxyz)
 
     best_q = q
+    best_c4 = _C4_QUATS_Z[0].copy()
     best_dot = -1.0
     for q_c4 in _C4_QUATS_Z:
         cand = quat_normalize_np(quat_mul_np(q, q_c4))
@@ -56,8 +60,15 @@ def canonicalize_c4_quat_continuity(quat_b_wxyz: np.ndarray, ref_quat_b_wxyz: np
         if d > best_dot:
             best_dot = d
             best_q = cand if float(np.dot(cand, ref)) >= 0.0 else -cand
+            best_c4 = q_c4.copy()
     if best_q[0] < 0.0:
         best_q = -best_q
+    return best_q, best_c4
+
+
+def canonicalize_c4_quat_continuity(quat_b_wxyz: np.ndarray, ref_quat_b_wxyz: np.ndarray | None) -> np.ndarray:
+    """Pick the C4 Z-symmetric equivalent `{q * Rz(k*pi/2)}` closest to `ref_quat_b_wxyz` (or torso +X on frame 0)."""
+    best_q, _ = canonicalize_c4_quat_with_mul(quat_b_wxyz, ref_quat_b_wxyz)
     return best_q
 
 

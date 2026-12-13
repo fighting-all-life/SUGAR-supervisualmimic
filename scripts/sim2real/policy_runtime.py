@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Callable, Sequence
+from typing import Callable, Dict, Optional, Sequence
 
 import numpy as np
 
@@ -54,6 +54,8 @@ class RuntimeConfig:
     crossfade_steps: int = 4
     enable_settle_latch: bool = True
     settle_latch_xy_thresh: float = 0.55
+    settle_latch_pelvis_z_min: float = 0.58
+    settle_latch_ankle_z_max: float = 0.085
     settle_latch_speed_thresh_mps: float = 0.15  # Accommodates depth-pointcloud finite-difference jitter (~0.06-0.12 m/s)
     settle_latch_frames: int = 10
     latch_posture_ramp_steps: int = 40
@@ -103,9 +105,11 @@ class RuntimeStepOutput:
 
 
 # Type aliases for pluggable inference backends (PyTorch / ONNXRuntime / TensorRT 8.5)
+# NOTE: Must use `typing.Dict` / `typing.Optional` because `from __future__ import annotations`
+# does NOT defer evaluation of assignment RHS on Jetson Orin NX Python 3.8.10!
 TrackerInferFn = Callable[[np.ndarray], np.ndarray]
 # `gen_obs_dict` maps keys -> `(1, obs_buf_len, D)` float32 arrays; returns `(1, act_buf_len, 36)` float32 in BFS order
-GeneratorInferFn = Callable[[dict[str, np.ndarray], int | None], np.ndarray]
+GeneratorInferFn = Callable[[Dict[str, np.ndarray], Optional[int]], np.ndarray]
 
 
 class PolicyRuntime:
@@ -291,6 +295,7 @@ class PolicyRuntime:
         init_obs: RuntimeObservation,
         *,
         initial_fixed_cmd_bfs: np.ndarray | None = None,
+        precomputed_init_plan_bfs: np.ndarray | None = None,
         seed: int | None = None,
     ) -> None:
         self.active_seed = seed if seed is not None else self.default_seed
@@ -340,10 +345,72 @@ class PolicyRuntime:
 
         self._init_cmd_exec_hist(init_cmd_bfs)
         self._fill_gen_obs_buffer(init_obs)
-        pred_bfs = self.generator_infer_fn(
-            {k: v.copy() for k, v in self.gen_obs_buffer.items()},
-            self.active_seed,
+        if precomputed_init_plan_bfs is not None:
+            pred_bfs = np.asarray(precomputed_init_plan_bfs, dtype=np.float32)
+        else:
+            pred_bfs = self.generator_infer_fn(
+                {k: v.copy() for k, v in self.gen_obs_buffer.items()},
+                self.active_seed,
+            )
+        self.install_new_generator_plan(
+            pred_bfs,
+            trigger_step=0,
+            arrival_step=0,
+            old_tail_override_bfs=start_tail_bfs,
         )
+        self._replanned_prev_step = False
+        self.current_cmd_36_pol = self.gen_cmd_buffer_pol[0, 0].copy()
+        self.current_cmd_36_bfs = self.gen_cmd_buffer_bfs[0, 0].copy()
+        self.prev_exec_cmd_36_pol = self.current_cmd_36_pol.copy()
+
+    def activate_autonomous_from_stand(
+        self,
+        obs: RuntimeObservation,
+        *,
+        precomputed_init_plan_bfs: np.ndarray | None = None,
+        seed: int | None = None,
+    ) -> None:
+        """Transition cleanly from grounded `STARTUP_RAMP` closed-loop standing into autonomous Generator planning.
+
+        Preserves the real 5-frame proprioception & executed-action history accumulated during grounded standing
+        balance, while resetting autonomous planner counters to `step_count = 0`, `cmd_idx = 0`, and
+        `start_blend_steps = 10` from the current standing reference command!
+        """
+        if self.generator_infer_fn is None and precomputed_init_plan_bfs is None:
+            return
+        self.active_seed = seed if seed is not None else self.default_seed
+        self.step_count = 0
+        self.gen_plan_step = 0
+        self._replanned_prev_step = False
+        self.has_lifted_box = False
+        self.max_obj_z = float(obs.obj_z_m)
+        self.settle_counter = 0
+        self.is_latched = False
+        self.is_safe_standing = False
+        self.latch_step = -1
+        self.deadlock_counter = 0
+        self.deadlock_escapes = 0
+        self._pending_async_plan = None
+
+        start_tail_bfs: np.ndarray | None = None
+        if self._resolve_init_cmd_mode() == "zero_stand":
+            init_cmd_bfs = self.build_stand_cmd_bfs(obs.q_pol)
+        else:
+            init_cmd_bfs = self.build_walk_guide_cmd_bfs(obs.q_pol, obs.gen_obj_pos_b)
+            if self.cfg.start_blend_steps > 0:
+                stand_cur = self.current_cmd_36_bfs.reshape(1, 1, 36).copy()
+                start_tail_bfs = np.repeat(stand_cur, int(self.cfg.start_blend_steps), axis=1)
+
+        self._init_cmd_exec_hist(init_cmd_bfs)
+        self._fill_gen_obs_buffer(obs)
+        if precomputed_init_plan_bfs is not None:
+            pred_bfs = np.asarray(precomputed_init_plan_bfs, dtype=np.float32)
+        else:
+            assert self.generator_infer_fn is not None
+            pred_bfs = self.generator_infer_fn(
+                {k: v.copy() for k, v in self.gen_obs_buffer.items()},
+                self.active_seed,
+            )
         self.install_new_generator_plan(
             pred_bfs,
             trigger_step=0,
@@ -500,9 +567,9 @@ class PolicyRuntime:
                     )
                     cond_rel = contact_val < 0.25
                     cond_rob = (
-                        (next_obs.pelvis_z_m >= 0.58)
+                        (next_obs.pelvis_z_m >= self.cfg.settle_latch_pelvis_z_min)
                         and (proj_grav_z <= -0.90)
-                        and (next_obs.max_ankle_z_m <= 0.085)
+                        and (next_obs.max_ankle_z_m <= self.cfg.settle_latch_ankle_z_max)
                     )
                     if cond_box and cond_rel and cond_rob:
                         self.settle_counter += 1
