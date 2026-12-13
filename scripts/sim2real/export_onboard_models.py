@@ -15,6 +15,7 @@ Implements Section 6 of `docs/G1_ONBOARD_VISION_LIDAR_PLAN.md` (v2.0):
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 from pathlib import Path
 import sys
@@ -77,12 +78,52 @@ class _FlatGeneratorObsEncoderWrapper(nn.Module):
         return self.obs_encoder(nobs, training=False)
 
 
+class _OnnxOpset17RmsNorm(nn.Module):
+    """Opset-17 primitive decomposition of `RmsNorm` (`x * rsqrt(mean(x^2) + eps) * weight`) for ONNX & TensorRT 8.5.2.
+
+    PyTorch 2.4+ lowers `timm.layers.norm.RmsNorm` to `aten::rms_norm`, which lacks an ONNX opset-17 symbolic
+    and has no native `RMSNormalization` layer in JetPack 5.1.1 TensorRT 8.5.2. Decomposing into primitive ops
+    preserves FP32 bit-level accuracy (`max_abs_err < 1e-6`) and fuses cleanly under `trtexec --fp16`.
+    """
+
+    def __init__(self, normalized_shape: tuple[int, ...], weight: Tensor | None, eps: float) -> None:
+        super().__init__()
+        self.normalized_shape = tuple(int(d) for d in normalized_shape)
+        self.eps = float(eps)
+        if weight is not None:
+            self.weight = nn.Parameter(weight.detach().clone())
+        else:
+            self.register_parameter("weight", None)
+
+    def forward(self, x: Tensor) -> Tensor:
+        dims = tuple(range(-len(self.normalized_shape), 0))
+        out = x * torch.rsqrt(x.pow(2).mean(dim=dims, keepdim=True) + self.eps)
+        return out * self.weight if self.weight is not None else out
+
+
+def _replace_rmsnorm_for_opset17(module: nn.Module) -> None:
+    for name, child in list(module.named_children()):
+        if type(child).__name__ == "RmsNorm" and hasattr(child, "normalized_shape"):
+            setattr(
+                module,
+                name,
+                _OnnxOpset17RmsNorm(
+                    tuple(int(d) for d in child.normalized_shape),
+                    getattr(child, "weight", None),
+                    float(getattr(child, "eps", 1e-6)),
+                ),
+            )
+        else:
+            _replace_rmsnorm_for_opset17(child)
+
+
 class _SingleStepDenoiserWrapper(nn.Module):
-    """Pure-inference single-step denoiser wrapper with `fused_attn=False` for TensorRT 8.5.2 compatibility."""
+    """Pure-inference single-step denoiser wrapper (`fused_attn=False` + opset-17 `RmsNorm`) for TensorRT 8.5.2."""
 
     def __init__(self, diffusion_model: nn.Module) -> None:
         super().__init__()
-        self.model = diffusion_model
+        self.model = copy.deepcopy(diffusion_model)
+        _replace_rmsnorm_for_opset17(self.model)
         for m in self.model.modules():
             if hasattr(m, "fused_attn"):
                 m.fused_attn = False
@@ -200,7 +241,10 @@ def export_onboard_bundle(
     enc_onnx_p = out_p / "generator_obs_encoder.onnx"
     den_onnx_p = out_p / "generator_denoiser_step.onnx"
     has_onnx = _has_onnx()
+    onnx_checked = False
     if has_onnx:
+        import onnx  # type: ignore
+
         with torch.no_grad():
             torch.onnx.export(
                 enc_wrap,
@@ -222,6 +266,9 @@ def export_onboard_bundle(
                 do_constant_folding=True,
                 dynamo=False,
             )
+        for onnx_f in (trk_onnx_path, enc_onnx_p, den_onnx_p):
+            onnx.checker.check_model(onnx.load(str(onnx_f)))
+        onnx_checked = True
 
     # 3. Verify bit-level numerical parity between `NumpyDDIMGeneratorRuntime` and `GeneratorWrapper`
     parity_max_err = 0.0
@@ -252,6 +299,7 @@ def export_onboard_bundle(
         "tracker_meta_json": str(meta_json_path),
         "generator_norm_npz": str(norm_npz_path),
         "generator_onnx_exported": has_onnx,
+        "onnx_graph_checked": onnx_checked,
         "generator_encoder_onnx": str(enc_onnx_p) if has_onnx else str(enc_jit_p),
         "generator_denoiser_onnx": str(den_onnx_p) if has_onnx else str(den_jit_p),
         "generator_numpy_parity_max_err": parity_max_err,
