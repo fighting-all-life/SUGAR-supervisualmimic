@@ -585,6 +585,7 @@ def build_inference_backends(
         raise FileNotFoundError(f"Missing `{meta_path}` and no `--tracker_ckpt` specified.")
 
     trk_onnx = export_dir / "tracker_510d.onnx"
+    trk_jit = export_dir / "tracker_510d.jit.pt"
     if trk_onnx.is_file():
         try:
             tracker_fn = load_onnxruntime_tracker_fn(trk_onnx, num_threads=2)
@@ -592,6 +593,12 @@ def build_inference_backends(
             tracker_fn = None
     else:
         tracker_fn = None
+
+    if tracker_fn is None and trk_jit.is_file() and tracker_ckpt is None:
+        import torch
+
+        jit_trk = torch.jit.load(str(trk_jit), map_location="cpu").eval()
+        tracker_fn = lambda obs_510: jit_trk(torch.as_tensor(obs_510, dtype=torch.float32).view(1, -1)).detach().cpu().numpy()[0]
 
     if tracker_fn is None:
         import torch
@@ -609,6 +616,8 @@ def build_inference_backends(
         den_eng = export_dir / "generator_denoiser_step_fp16.engine"
         enc_onnx = export_dir / "generator_obs_encoder.onnx"
         den_onnx = export_dir / "generator_denoiser_step.onnx"
+        enc_jit = export_dir / "generator_obs_encoder.jit.pt"
+        den_jit = export_dir / "generator_denoiser_step.jit.pt"
         if norm_npz.is_file() and enc_eng.is_file() and den_eng.is_file():
             trt_enc = TensorRT85EngineWrapper(enc_eng)
             trt_den = TensorRT85EngineWrapper(den_eng)
@@ -627,6 +636,23 @@ def build_inference_backends(
                 gen_fn = lambda buf, sd: np_gen.predict(buf, seed=sd)
             except ImportError:
                 gen_fn = None
+
+        if gen_fn is None and norm_npz.is_file() and enc_jit.is_file() and den_jit.is_file() and generator_ckpt is None:
+            import torch
+
+            jit_enc = torch.jit.load(str(enc_jit), map_location="cpu").eval()
+            jit_den = torch.jit.load(str(den_jit), map_location="cpu").eval()
+            np_gen = NumpyDDIMGeneratorRuntime(
+                norm_npz,
+                encode_fn=lambda x: jit_enc(torch.as_tensor(x, dtype=torch.float32)).detach().cpu().numpy(),
+                denoise_step_fn=lambda s, t, c: jit_den(
+                    torch.as_tensor(s, dtype=torch.float32),
+                    torch.as_tensor(t, dtype=torch.long),
+                    torch.as_tensor(c, dtype=torch.float32),
+                ).detach().cpu().numpy(),
+            )
+            supports_stand = np_gen.supports_stand_start
+            gen_fn = lambda buf, sd: np_gen.predict(buf, seed=sd)
 
         if gen_fn is None:
             if generator_ckpt is not None:
@@ -647,6 +673,23 @@ def build_inference_backends(
                 raise FileNotFoundError(
                     "Autonomous Level 4 requires TRT 8.5 `.engine` (or `.onnx` + onnxruntime) in `--export_dir` or `--generator_ckpt`."
                 )
+
+    # Mandatory cold-start warmup BEFORE `PREFLIGHT_WAIT` / motor activation so first real-time step has zero JIT/ORT/TRT spike!
+    dummy_510 = np.zeros((1, 510), dtype=np.float32)
+    for _ in range(2):
+        tracker_fn(dummy_510)
+    if gen_fn is not None:
+        dummy_gen_buf = {
+            "obj_pos_b": np.zeros((1, 1, 3), dtype=np.float32),
+            "obj_ori_b": np.array([[[1.0, 0.0, 0.0, 0.0]]], dtype=np.float32),
+            "joint_pos": np.zeros((1, 1, 29), dtype=np.float32),
+            "project_gravity": np.array([[[0.0, 0.0, -1.0]]], dtype=np.float32),
+            "target_obj_pos_b": np.zeros((1, 1, 3), dtype=np.float32),
+            "target_obj_ori_b": np.array([[[1.0, 0.0, 0.0, 0.0]]], dtype=np.float32),
+            "last_command": np.zeros((1, 1, 36), dtype=np.float32),
+        }
+        for _ in range(2):
+            gen_fn(dummy_gen_buf, 0)
 
     return meta, tracker_fn, gen_fn, supports_stand
 
@@ -1205,6 +1248,7 @@ def main() -> None:
                         else:
                             init_plan_bfs = pending_init_gen_future.result()
                             pending_init_gen_future = None
+                            rx_sec = sdk.read_state()[0]
                             runtime.activate_autonomous_from_stand(init_rt_obs, precomputed_init_plan_bfs=init_plan_bfs)
                             runtime_active = True
                     else:

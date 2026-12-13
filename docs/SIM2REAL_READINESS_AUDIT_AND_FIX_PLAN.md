@@ -4,7 +4,7 @@
 > **适用策略基线**：已冻结的 `v6.0-carrybox-sim2real`（[RELEASE_v6.0_carrybox_sim2real.md](./RELEASE_v6.0_carrybox_sim2real.md)）  
 > **目标硬件平台**：Unitree G1 Edu 进阶版（`G1_edu_u2`，29-DoF + 宇树官方被动橡胶假手 `170 g/只`）+ 机载 PC2（NVIDIA Jetson Orin NX 16 GB：`Ubuntu 20.04.6` · `JetPack 5.1.1` · `Python 3.8.10` · `CUDA 11.4` · `TensorRT 8.5.2`）  
 > **关联前置文档**：[G1_ONBOARD_VISION_LIDAR_PLAN.md](./G1_ONBOARD_VISION_LIDAR_PLAN.md) · [SIM2REAL_HARDWARE_GUIDE.md](./SIM2REAL_HARDWARE_GUIDE.md)  
-> **文档状态**：🚧 **Step 1 本地代码收口已完成并通过全量实测（2026-12-13）；待执行 Step 2（服务器导出 ONNX + Orin NX 板端编译验证）后进入 Step 3 分级上机**
+> **文档状态**：🚧 **Step 1 本地代码收口 + Step 2.1 ONNX 资产包导出均已完成并通过实测（2026-12-13）；待连接 G1 Orin NX 执行 Step 2.2 板端 TensorRT 编译与耗时门禁后进入 Step 3 分级上机**
 
 ---
 
@@ -23,7 +23,7 @@
 | **1. `CarryBox` 五阶段策略权重** | ✅ **已完备** | `v6.0` 三件套本地完整就位，SHA256 指纹 100% 校验通过 | 否 |
 | **2. 500 Hz MuJoCo 物理与感知原型** | ✅ **已验证** | 真同源 `PolicyRuntime + SafetyGuard` `7/7` 场景全通过（含 `S4` 锁存 `8.8 cm`、`S5` 盲区 `2.8 cm`、`S6` `3.5 cm`） | 否 |
 | **3. 板端 Python 3.8 兼容性** | ✅ **已修复（B1）** | AST 扫描 `11/11` 文件零违规，本地 `Python 3.8.20` 实测 `9/9` 机载模块 `import` 与运行通过 | 否 |
-| **4. ONNX / TensorRT 8.5 模型导出** | 🔴 **待执行（Step 2）** | 本地无 `onnx` 包，`sim2real/exports/` 待按 4.1 节在组内服务器导出并传至 Orin NX 编译 `.engine` | **是（B2）** |
+| **4. ONNX / TensorRT 8.5 模型导出** | 🟡 **ONNX 已就位（待上板 TRT）** | 3 个 `opset=17` `.onnx` 已导出通过 `onnx.checker`（`RmsNorm` 已分解）并拉回本地 `sim2real/exports/v6.0_onboard/`，待上 Orin NX 编译 `.engine` | **待板端编译（B2）** |
 | **5. `unitree_sdk2` 报文与急停阻尼** | ✅ **已修复（B3）** | 已回填 `LowState.mode_machine`、增设 `250 Hz` 发送线程（`50 ms` 断流看门狗）及 `0.5 s`（125 帧）`kp=0` 退出阻尼保持 | 否 |
 | **6. 软启动与 `PolicyRuntime` 时序** | ✅ **已修复（B4）** | 落地模式 `2.5 s` `STARTUP_RAMP` 保持 `50 Hz Tracker` 站立动平衡且 `Generator` 严格冻结；YAML 单一真源 + C4 同步就位 | 否 |
 | **7. Mid-360 / `FAST-LIO2` 坐标链** | ✅ **已修复（B5）** | `PREFLIGHT_WAIT` 等待首包 UDP + 实测 IMU 重力标定；`0.5 s` LIO 掉线看门狗；YAML 直连 `/livox/lidar`（`blind: 0.65`） | 否 |
@@ -358,5 +358,5 @@ python3 scripts/sim2real/deploy_g1_onboard.py \
 - [x] **[Step 1 - B5]** `FAST-LIO2` 开机重力与初始位姿对齐已改为在释放 `MotionSwitcher` 前等待真实首包 UDP（`3.0 s` 超时拦截）+ 实测 IMU 重力计算，已加入 `0.5 s` LIO 掉线安全站立看门狗，且 YAML `lid_topic` 已对齐 `/livox/lidar`（`blind: 0.65`）；
 - [x] **[Step 1 - B6]** `DepthBoxEstimator.detect()` 已移至相机后台线程异步执行 + SciPy `connected_components` C 级向量化加速，50 Hz 主控环读取耗时仅 `0.003 ms`；
 - [x] **[Step 1 - 同源门禁]** 500 Hz MuJoCo Stage 0 已直接驱动机载 `PolicyRuntime` + `SafetyGuard`（含 `2.5 s` 软启动）100% 通过 `S1~S6` 与 `S_abort`（`7/7` 全通过）；
-- [ ] **[Step 2 - B2]** `sim2real/exports/v6.0_onboard/` 下已真实导出 3 个 `.onnx` 文件，已在 G1 Orin NX 上成功编译 TensorRT 8.5 FP16 `.engine`，且实测 50 Hz 主循环单步总耗时 P99 `< 5.0 ms`；
+- [ ] **[Step 2 - B2]** *(已完成前半段：`sim2real/exports/v6.0_onboard/` 下 3 个 `opset=17` `.onnx` 文件已导出通过 `onnx.checker` 及 `1.01e-6` DDIM 对齐并拉回本地)* 待在 G1 Orin NX 上编译 TensorRT 8.5 FP16 `.engine`，且实测 50 Hz 主循环单步总耗时 P99 `< 5.0 ms`；
 - [ ] **[Step 3 - 硬件与分步]** 实物确认安装宇树官方 `170 g` 橡胶假手（非 `383 g` Revo 2 灵巧手），纸箱尺寸为 `0.34×0.30×0.28 m`（`0.40 ~ 0.75 kg`），龙门吊架与专人物理急停就位，且已通过 Phase 4 原厂遥控感知标定与 Phase 5 悬空/静站验收。
