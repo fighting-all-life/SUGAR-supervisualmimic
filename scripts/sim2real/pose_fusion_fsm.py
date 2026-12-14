@@ -159,6 +159,8 @@ class BoxPoseFusionFSM:
         self._blend_remaining = 0
         self._blend_from_pos = self._last_pos_b.copy()
         self._blend_from_quat = self._last_quat_b.copy()
+        self._settled = False
+        self._had_contact_intent = False
         self._world_pos_ring: list[np.ndarray] = []
         self._est_speed_mps = 0.0
 
@@ -224,19 +226,20 @@ class BoxPoseFusionFSM:
         kin: OnboardKinematicsState,
         contact_intent: float,
         T_W_torso: np.ndarray | None = None,
+        settled: bool = False,
     ) -> FusedBoxPoseOutput:
         """Advance 50Hz fusion FSM by one control step (`20 ms`)."""
         vision_valid = (vision_det is not None) and bool(vision_det.valid) and (vision_det.confidence >= 0.35)
-        if has_new_vision_frame:
-            if vision_valid:
-                self._vision_streak += 1
-                self._vision_dropout_steps = 0
-            else:
+        # Budget is measured in control ticks, including a silent camera worker.
+        if has_new_vision_frame and vision_valid:
+            self._vision_streak += 1
+            self._vision_dropout_steps = 0
+        else:
+            self._vision_dropout_steps += 1
+            if has_new_vision_frame or self._vision_dropout_steps >= self.max_vision_dropout_steps:
                 self._vision_streak = 0
-                self._vision_dropout_steps += 1
-        elif not vision_valid and self.state != "BLIND_FK_LOCK":
-            # Between 30Hz camera frames (ZOH), do not count normal inter-frame hold as dropout
-            pass
+        if self._vision_dropout_steps >= self.max_vision_dropout_steps:
+            vision_valid = False
 
         cur_dist = float(np.linalg.norm(self._last_pos_b))
         palm_dist = float(np.linalg.norm(kin.palm_box_pos_b))
@@ -282,8 +285,23 @@ class BoxPoseFusionFSM:
         if self.state != prev_state:
             self._start_transition_blend()
 
-        # Compute raw fused pose for the active state
-        if self.state == "BLIND_FK_LOCK":
+        # Once placed, keep a static world anchor, not a stale torso-relative measurement.
+        # Use fresh gravity for roll/pitch, even between LIO updates.
+        if settled and not self._settled:
+            self._latch_world_ground_snapshot(
+                self._last_pos_b, self._last_quat_b, kin, T_W_torso, project_to_ground=True
+            )
+            self._settled = True
+        if self._settled:
+            raw_pos_b, raw_quat_b = self._read_world_snapshot_in_torso(kin, T_W_torso, force_ground_z=True)
+            if T_W_torso is not None:
+                R = T_W_torso[:3, :3]
+                heading = math.atan2(float(R[1, 0]), float(R[0, 0]))
+                R_g_box = rpy_to_rotmat_np(0.0, 0.0, self._world_hold_yaw_w - heading)
+                raw_quat_b = canonicalize_c4_quat_continuity(
+                    rotmat_to_quat_np(kin.R_g_torso.T @ R_g_box), self._last_quat_b
+                )
+        elif self.state == "BLIND_FK_LOCK":
             raw_pos_b = kin.palm_box_pos_b.copy()
             raw_quat_b = canonicalize_c4_quat_continuity(kin.palm_box_quat_b, self._last_quat_b)
         elif self.state == "RELEASE_HOLD":
@@ -323,6 +341,16 @@ class BoxPoseFusionFSM:
         # Estimate box height above floor & linear speed for mocap-free steady-state latch
         pos_gt = kin.R_g_torso @ raw_pos_b
         est_z_above_floor = float(pos_gt[2] - kin.z_floor_in_g_torso)
+        # A released cuboid can settle on a different face. Only correct the
+        # latch height; keep the policy input and the motion estimate independent.
+        if contact_intent > self.fk_entry_contact_thresh:
+            self._had_contact_intent = True
+        if (
+            self._had_contact_intent and contact_intent < self.fk_exit_contact_thresh
+            and self.state == "VISION_TRACK" and not self._settled
+            and vision_valid and vision_det is not None and vision_det.side_rest_center_z_m is not None
+        ):
+            est_z_above_floor = vision_det.side_rest_center_z_m
         if T_W_torso is not None:
             pos_w_now = T_W_torso[:3, :3] @ raw_pos_b + T_W_torso[:3, 3]
         else:
@@ -340,7 +368,7 @@ class BoxPoseFusionFSM:
             win_spd = float(np.linalg.norm(p_head - p_tail)) / max(dt_span, 0.10)
             self._est_speed_mps = 0.65 * self._est_speed_mps + 0.35 * min(win_spd, 3.0)
 
-        lost_timeout = (self.state != "BLIND_FK_LOCK") and (self._vision_dropout_steps > self.max_vision_dropout_steps)
+        lost_timeout = (self.state != "BLIND_FK_LOCK") and (self._vision_dropout_steps >= self.max_vision_dropout_steps)
         return FusedBoxPoseOutput(
             state=self.state,
             tracker_obj_pos_b=raw_pos_b.copy(),

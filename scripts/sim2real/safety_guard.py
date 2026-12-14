@@ -7,7 +7,7 @@ Implements Section 7 of `docs/G1_ONBOARD_VISION_LIDAR_PLAN.md` (v2.0) and `SIM2R
    - Side roll `|Roll| > 45 deg` -> DAMPING
    - Backward pitch `Pitch < -35 deg` -> DAMPING
    - **Forward pitch `Pitch > +95 deg`** -> DAMPING (normal CarryBox bend reaches `70-85 deg`, NEVER cut at `40 deg`!)
-   - Support-leg FK pelvis height `pelvis_z_fk < 0.45 m` -> DAMPING
+   - Support-leg FK pelvis height `pelvis_z_fk < 0.36 m` -> DAMPING
 4. `LowState` watchdog (`> 40 ms` timeout -> immediate DAMPING) & operator E-Stop latch.
 5. Zero-stiffness pure damping fallback (`kp = 0`, safe `kd_damping`).
 """
@@ -44,20 +44,7 @@ class SafeLowCmd:
 
 
 def compute_roll_pitch_deg_from_proj_gravity(proj_grav_pelvis: np.ndarray) -> tuple[float, float]:
-    """Compute `(roll_deg, pitch_deg)` from pelvis `project_gravity` (`[0, 0, -1]` upright; `+pitch` forward stoop).
-
-    For forward stoop of angle `+theta` around `+Y_pelvis`:
-        `g_pelvis = R_y(theta)^T @ [0, 0, -1] = [+sin(theta), 0, -cos(theta)]`,
-    Wait: `R_y(+theta) = [[cos, 0, sin], [0, 1, 0], [-sin, 0, cos]]`, so `R_y(+theta)^T @ [0, 0, -1] = [sin(theta), 0, -cos(theta)]`?
-    Check: when robot pitches forward (`+Y` axis, nose down), `+X_pelvis` points DOWNWARD toward gravity `[0, 0, -1]`,
-    so `dot(+X_pelvis, g_world) = -sin(theta) < 0`!
-    Let's verify: `R_w_p = R_y(+theta)`: first column `+X_p` in world is `[cos(theta), 0, -sin(theta)]^T`.
-    Dot with `g_w = [0, 0, -1]^T` is `(-sin(theta)) * (-1) = +sin(theta) > 0`!
-    WAIT: `[cos, 0, -sin] · [0, 0, -1] = +sin(theta)`! When nose points down (`z = -sin(theta) < 0`), it aligns WITH `g_w = [0, 0, -1]`, so `proj_grav_x > 0`?
-    Wait: for right-hand rotation around `+Y` (thumb left `+Y`): fingers curl from `+Z` (up) toward `+X` (forward)!
-    Yes! Right-hand rule around `+Y` (left): `+Z` rotates into `+X`, and `+X` rotates into `-Z` (down)!
-    Therefore forward stoop = positive rotation `+theta` around `+Y`, `+X` has `-sin(theta)` world Z, so `proj_grav[0] = (+X_w) · (0, 0, -1) = +sin(theta) > 0`!
-    """
+    """Return roll and forward-positive pitch in degrees, including bends beyond 90 degrees."""
     gx, gy, gz = float(proj_grav_pelvis[0]), float(proj_grav_pelvis[1]), float(proj_grav_pelvis[2])
     # Forward pitch (+theta around +Y -> gx = +sin(theta), gz = -cos(theta))
     pitch_rad = math.atan2(gx, -gz)
@@ -86,6 +73,13 @@ class SafetyGuard:
         self.kd_sdk = np.asarray(kd_sdk, dtype=np.float64).reshape(29) * float(gain_scale)
         self.soft_lower_sdk = np.asarray(soft_lower_sdk, dtype=np.float64).reshape(29)
         self.soft_upper_sdk = np.asarray(soft_upper_sdk, dtype=np.float64).reshape(29)
+
+        if not all(np.isfinite(x).all() for x in (
+            self.default_q_sdk, self.kp_sdk, self.kd_sdk, self.soft_lower_sdk, self.soft_upper_sdk,
+        )) or np.any(self.kp_sdk < 0) or np.any(self.kd_sdk < 0) or np.any(self.soft_lower_sdk >= self.soft_upper_sdk):
+            raise ValueError("Invalid actuator metadata")
+        if not np.isfinite(list(vars(cfg).values())).all() or cfg.damping_kd_scale <= 0:
+            raise ValueError("Invalid safety configuration")
 
         self.fault_latched = False
         self.fault_reason = ""
@@ -126,26 +120,28 @@ class SafetyGuard:
         # 1. Hard fault checks (latch into pure damping once tripped)
         if not self.fault_latched:
             dt_state = float(now_sec - last_lowstate_sec)
-            if dt_state > self.cfg.lowstate_timeout_sec:
+            if not all(np.isfinite(x).all() for x in (
+                q_meas, qd_meas, proj_grav_pelvis, pelvis_height_fk_m, q_policy_target_sdk, dt_state
+            )) or not 0.9 <= np.linalg.norm(proj_grav_pelvis) <= 1.1:
+                self.trigger_estop("invalid_state_or_action")
+            elif dt_state < 0 or dt_state > self.cfg.lowstate_timeout_sec:
                 self.trigger_estop(f"lowstate_timeout({dt_state*1000.0:.1f}ms)")
-            elif not (np.all(np.isfinite(q_meas)) and np.all(np.isfinite(q_policy_target_sdk))):
-                self.trigger_estop("nan_in_state_or_action")
             elif float(np.max(np.abs(qd_meas))) > self.cfg.max_joint_vel_rads:
                 self.trigger_estop(f"joint_overspeed({float(np.max(np.abs(qd_meas))):.1f}rad/s)")
-            elif allow_ground_checks:
+            else:  # Hanging invalidates support height only, never IMU limits.
                 roll_deg, pitch_deg = compute_roll_pitch_deg_from_proj_gravity(proj_grav_pelvis)
                 if abs(roll_deg) > self.cfg.max_roll_deg:
                     self.trigger_estop(f"roll_limit({roll_deg:.1f}deg)")
                 elif pitch_deg < self.cfg.min_pitch_deg or pitch_deg > self.cfg.max_pitch_deg:
                     self.trigger_estop(f"asymmetric_pitch_limit({pitch_deg:.1f}deg)")
-                elif pelvis_height_fk_m < self.cfg.min_pelvis_height_m:
+                elif allow_ground_checks and pelvis_height_fk_m < self.cfg.min_pelvis_height_m:
                     self.trigger_estop(f"pelvis_collapse_fk({pelvis_height_fk_m:.3f}m)")
 
         if self.fault_latched:
             return SafeLowCmd(
                 mode="DAMPING_FAULT",
                 fault_reason=self.fault_reason,
-                q_cmd_sdk=q_meas.copy(),
+                q_cmd_sdk=np.where(np.isfinite(q_meas), q_meas, self.default_q_sdk),
                 kp_cmd_sdk=np.zeros(29, dtype=np.float64),
                 kd_cmd_sdk=self.kd_sdk * float(self.cfg.damping_kd_scale),
             )

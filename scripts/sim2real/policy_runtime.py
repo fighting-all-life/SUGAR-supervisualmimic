@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import time
 from typing import Callable, Dict, Optional, Sequence
 
 import numpy as np
@@ -29,9 +30,6 @@ from .kinematics_np import (
     G1_29DOF_SDK_JOINT_NAMES,
     G1_ISAACLAB_BFS_JOINT_NAMES,
     build_joint_permutation,
-    quat_mul_np,
-    quat_normalize_np,
-    sugar_rot6d_from_quat_np,
 )
 
 
@@ -110,6 +108,63 @@ class RuntimeStepOutput:
 TrackerInferFn = Callable[[np.ndarray], np.ndarray]
 # `gen_obs_dict` maps keys -> `(1, obs_buf_len, D)` float32 arrays; returns `(1, act_buf_len, 36)` float32 in BFS order
 GeneratorInferFn = Callable[[Dict[str, np.ndarray], Optional[int]], np.ndarray]
+
+
+class AsyncPlanner:
+    """One outstanding plan. A result belongs to its trigger tick, never to its arrival tick."""
+
+    def __init__(self, pool, infer_fn: GeneratorInferFn, max_delay_steps: int, dt: float = 0.02):
+        self.pool = pool
+        self.infer_fn = infer_fn
+        self.max_delay_steps = int(max_delay_steps)
+        self.dt = dt
+        self.pending = None
+        self.error = ""
+        self.latencies_ms: list[float] = []
+        self.worker_ms: list[float] = []
+        self.requests = 0
+
+    def request(self, step: int, obs: dict[str, np.ndarray], seed: int | None) -> None:
+        if self.pending is not None or self.error:
+            raise RuntimeError("Planner already busy or stopped")
+        started = time.monotonic()
+
+        def timed_inference(snapshot, request_seed):
+            plan = self.infer_fn(snapshot, request_seed)
+            return plan, time.monotonic() - started
+
+        future = self.pool.submit(timed_inference, {k: v.copy() for k, v in obs.items()}, seed)
+        self.pending = (step, started, future)
+        self.requests += 1
+
+    def poll(self, step: int, horizon: int) -> tuple[int, np.ndarray] | None:
+        if self.pending is None:
+            return None
+        trigger, started, future = self.pending
+        elapsed = time.monotonic() - started
+        # Allow up to one scheduling period between completion and polling.
+        if step - trigger > self.max_delay_steps or elapsed > (self.max_delay_steps + 1) * self.dt:
+            self.error = "planner_timeout"
+            self.pending = None
+            return None
+        if not future.done():
+            return None
+        self.pending = None
+        try:
+            result, worker_sec = future.result()
+            self.worker_ms.append(worker_sec * 1000.0)
+            if not 0.0 <= worker_sec <= self.max_delay_steps * self.dt:
+                self.error = "planner_timeout"
+                return None
+            plan = np.asarray(result, dtype=np.float32)
+        except Exception as exc:
+            self.error = f"planner_exception({type(exc).__name__})"
+            return None
+        if plan.shape != (1, horizon, 36) or not np.isfinite(plan).all():
+            self.error = "invalid_generator_output"
+            return None
+        self.latencies_ms.append(elapsed * 1000.0)
+        return trigger, plan
 
 
 class PolicyRuntime:
@@ -493,6 +548,7 @@ class PolicyRuntime:
         *,
         override_next_cmd_bfs: np.ndarray | None = None,
         external_async_plan_ready: tuple[int, np.ndarray] | None = None,
+        planner: AsyncPlanner | None = None,
     ) -> RuntimeStepOutput:
         """Advance rolling 5-frame history, latch/escape FSM, and next reference command AFTER physics/SDK tick."""
         executed_cmd_bfs = self.current_cmd_36_bfs.copy()
@@ -528,6 +584,12 @@ class PolicyRuntime:
             # Autonomous closed-loop Generator mode
             self._push_cmd_exec_hist(executed_cmd_bfs)
             self._update_gen_obs_buffer(next_obs)
+
+            # Incorporate the result before deciding whether the next period is due.
+            if planner is not None and not self.is_latched:
+                external_async_plan_ready = planner.poll(self.step_count, self.act_buf_len)
+                if planner.error:
+                    self.trigger_safe_stand()
 
             # Deliver external async thread result if ready
             if external_async_plan_ready is not None and not self.is_latched:
@@ -603,7 +665,11 @@ class PolicyRuntime:
                         self.deadlock_counter += 1
                     else:
                         self.deadlock_counter = 0
-                    if self.deadlock_counter >= 60:
+                    if self.deadlock_counter >= 60 and planner is not None:
+                        # Never make a blocking inference or restart an old trajectory on hardware.
+                        planner.error = "pre_pickup_deadlock"
+                        self.trigger_safe_stand()
+                    if self.deadlock_counter >= 60 and planner is None:
                         self.deadlock_counter = 0
                         self.deadlock_escapes += 1
                         self.active_seed = int(self.active_seed or 0) + 1009 * self.deadlock_escapes + self.step_count
@@ -641,7 +707,10 @@ class PolicyRuntime:
                     self.current_cmd_36_pol = np.concatenate([self.latched_q_pol, tail_cmd], axis=0).astype(np.float32)
                     self.current_cmd_36_bfs = np.concatenate([self.latched_q_bfs, tail_cmd], axis=0).astype(np.float32)
                 elif not escaped:
-                    if (
+                    if planner is not None:
+                        if planner.pending is None and self.step_count - self.gen_plan_step >= self.gen_interval:
+                            planner.request(self.step_count, self.gen_obs_buffer, None)
+                    elif (
                         self._pending_async_plan is None
                         and (self.step_count - self.gen_plan_step) >= self.gen_interval
                     ):

@@ -37,6 +37,7 @@ from scripts.sim2real.deploy_g1_onboard import (  # noqa: E402
     compute_gravity_in_wlio,
     load_onboard_yaml_config,
     synchronize_target_quat_c4,
+    valid_start_box,
 )
 from scripts.sim2real.depth_box_perception import (  # noqa: E402
     BoxDetectionResult,
@@ -53,7 +54,6 @@ from scripts.sim2real.kinematics_np import (  # noqa: E402
     G1NumpyKinematics,
     build_d435_optical_to_torso,
     build_joint_permutation,
-    invert_se3,
     make_se3,
     quat_normalize_np,
     quat_to_rotmat_np,
@@ -342,7 +342,7 @@ class OnboardHomologousMuJoCoHarness:
         target_pos_w: tuple[float, float, float],
         obj_quat_w: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0),
         target_quat_w: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0),
-        max_active_steps: int = 750,
+        max_active_steps: int = 1875,
         seed: int = 42,
         abort_on_stoop: bool = False,
         simulate_near_chest_blind_dropout: bool = False,
@@ -413,6 +413,7 @@ class OnboardHomologousMuJoCoHarness:
             None for _ in range(max(1, self.cam_delay_steps))
         ]
         last_det: BoxDetectionResult | None = None
+        initial_streak = 0
         runtime_active = False
         fusion_initialized = False
         ramp_steps_observed = 0
@@ -469,6 +470,10 @@ class OnboardHomologousMuJoCoHarness:
                 if arrived is not None:
                     last_det = arrived
                     has_arrived_cam = True
+                    if not runtime_active:
+                        initial_streak = initial_streak + 1 if valid_start_box(
+                            arrived, kin_st, self.cfg_yaml.get("box_spec", {})
+                        ) else 0
 
             # 4. `STARTUP_RAMP`: keep Generator strictly FROZEN (`step_count == 0`), while 50Hz Tracker holds balance!
             in_ramp = (
@@ -551,7 +556,9 @@ class OnboardHomologousMuJoCoHarness:
 
             # 5. Exact transition into `ACTIVE`: initialize `BoxPoseFusionFSM` + C4 target sync + `PolicyRuntime.reset()`
             if not runtime_active:
-                assert last_det is not None and last_det.valid, "D435i failed to detect box during 2.5s STARTUP_RAMP!"
+                if last_det is None or initial_streak < self.fusion_fsm.reacquire_vision_frames:
+                    safety_fault_reason = "initial_box_unconfirmed"
+                    break
                 ref_fwd_q = rotmat_to_quat_np(kin_st.R_g_torso.T)
                 self.fusion_fsm.reset(
                     init_pos_b=last_det.obj_pos_b,
@@ -600,7 +607,11 @@ class OnboardHomologousMuJoCoHarness:
                     kin=kin_st,
                     contact_intent=float(self.runtime.current_cmd_36_pol[35]),
                     T_W_torso=T_W_torso,
+                    settled=self.runtime.is_latched and not self.runtime.is_safe_standing,
                 )
+                if fused.vision_lost_timeout and not self.runtime.is_safe_standing:
+                    self.runtime.trigger_safe_stand()
+                    safety_fault_reason = "vision_timeout"
                 t_pos_b, t_quat_b = self.lio_mapper.project_world_target_to_torso(
                     T_W_torso, target_pos_arr, target_quat_arr
                 )
@@ -703,9 +714,6 @@ class OnboardHomologousMuJoCoHarness:
                     self.runtime.trigger_safe_stand()
                 if aborted_at_active_step > 0 and (self.runtime.step_count - aborted_at_active_step) >= 80:
                     break
-            else:
-                if self.runtime.is_latched and (self.runtime.step_count - self.runtime.latch_step) >= 45:
-                    break
 
         _, _, quat_end, _ = self._read_lowstate_from_mujoco()
         pg_end = quat_to_rotmat_np(quat_end).T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
@@ -722,7 +730,8 @@ class OnboardHomologousMuJoCoHarness:
             "active_steps_run": int(self.runtime.step_count),
             "safety_fault_reason": safety_fault_reason,
             "lifted": bool(self.runtime.has_lifted_box),
-            "latched": bool(self.runtime.is_latched),
+            "latched": bool(self.runtime.is_latched and not self.runtime.is_safe_standing),
+            "post_latch_steps": self.runtime.step_count - self.runtime.latch_step if self.runtime.is_latched else 0,
             "settled_xy_err_m": round(settled_xy_err, 4),
             "end_xy_err_m": round(end_xy_err, 4),
             "end_obj_z_m": round(float(end_obj_pos[2]), 4),
@@ -746,10 +755,11 @@ def run_stage0_gate(
     palm_box_offset_override: Sequence[float] | None = None,
     runner_mode: str = "onboard_runtime",
     device: str = "cuda",
-    max_steps: int = 750,
+    max_steps: int = 1875,
     out_json: str | Path | None = None,
 ) -> dict[str, Any]:
     scenarios = [
+        ("S0_light_first_trial", (0.55, 0.0, 0.14), (1.25, 0.0, 0.14), 0.40, False),
         ("S1_onboard_straight_0.8m", (0.55, 0.0, 0.14), (1.35, 0.0, 0.14), 0.75, False),
         ("S2_onboard_diag_left_+0.35m", (0.55, 0.0, 0.14), (1.35, 0.35, 0.14), 0.75, False),
         ("S3_onboard_diag_right_-0.35m", (0.55, 0.0, 0.14), (1.35, -0.35, 0.14), 0.75, False),
@@ -795,6 +805,9 @@ def run_stage0_gate(
                     no_fall
                     and blind_ok
                     and ep["lifted"]
+                    and ep["latched"]
+                    and ep["post_latch_steps"] >= 250
+                    and ep["active_steps_run"] == max_steps
                     and (ep["startup_ramp_steps"] == 125)
                     and (ep["end_xy_err_m"] < 0.22)
                     and (ep["end_obj_z_m"] < 0.19)
@@ -808,6 +821,7 @@ def run_stage0_gate(
                     "safety_fault_reason": ep["safety_fault_reason"],
                     "lifted": ep["lifted"],
                     "latched": ep["latched"],
+                    "post_latch_steps": ep["post_latch_steps"],
                     "settled_xy_err_m": ep["settled_xy_err_m"],
                     "end_xy_err_m": ep["end_xy_err_m"],
                     "end_pelvis_z_m": ep["end_pelvis_z_m"],
@@ -906,13 +920,11 @@ def run_stage0_gate(
                         vis_errs.append(float(info["vision_pos_err_m"]))
                     elif fst == "BLIND_FK_LOCK":
                         fk_errs.append(float(info["vision_pos_err_m"]))
-                    if info["is_latched"] > 0.5 and (runner.step_count - runner.latch_step) >= 45:
-                        break
                 end_xy_err = float(info["goal_dist_xy_m"])
                 settled_err = float(info["settled_xy_err_m"]) if np.isfinite(info["settled_xy_err_m"]) else end_xy_err
                 end_pel_z = float(info["pelvis_z"])
                 lifted = bool(info["has_lifted_box"] > 0.5)
-                passed = bool((min_pelvis_z > 0.38) and (end_pel_z > 0.68) and lifted and (end_xy_err < 0.22) and (float(info["obj_z"]) < 0.19))
+                passed = bool(info["is_latched"] > 0.5 and (min_pelvis_z > 0.38) and (end_pel_z > 0.68) and lifted and (end_xy_err < 0.22) and (float(info["obj_z"]) < 0.19))
                 results[name] = {
                     "pass": passed,
                     "mass_kg": mass_kg,
@@ -955,7 +967,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--generator_ckpt", type=str, default=str(rel_ckpts / "generator_54d_v4.ckpt"))
     p.add_argument("--motion_folder", type=str, default=str(_FUSION_ROOT / "data" / "CarryBoxUnified_Steered"))
     p.add_argument("--device", type=str, default="cuda")
-    p.add_argument("--max_steps", type=int, default=750)
+    p.add_argument("--max_steps", type=int, default=1875)
     p.add_argument(
         "--out_json",
         type=str,
@@ -978,3 +990,5 @@ if __name__ == "__main__":
         out_json=args.out_json,
     )
     print("\nSTAGE-0 GATE SUMMARY:", "ALL PASSED!" if rep["all_passed"] else "SOME FAILED — INSPECT LOG!")
+    if not rep["all_passed"]:
+        raise SystemExit(1)

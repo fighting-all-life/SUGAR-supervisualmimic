@@ -61,6 +61,7 @@ fusion_fsm:
 runtime:
   tracker_hz: 50
   generator_interval_steps: 20                         # Strict 2.5 Hz
+  max_planner_delay_steps: 4                          # Stop using an overdue generator result
   cmd_lag_steps: 5
   crossfade_steps: 4                                   # Continuous dims [:35] only
   init_cmd_mode: "auto"

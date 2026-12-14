@@ -36,7 +36,6 @@ from .kinematics_np import (
     gravity_alignment_rotmat,
     invert_se3,
     make_se3,
-    quat_to_rotmat_np,
     rotmat_to_quat_np,
     rpy_to_rotmat_np,
     subtract_frame_transforms_np,
@@ -139,7 +138,6 @@ def calibrate_d435_from_ground_plane(
 
     rng = np.random.default_rng(seed)
     best_inliers = np.zeros(0, dtype=np.int64)
-    best_normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     n_pts = cand.shape[0]
 
     for _ in range(ransac_iters):
@@ -158,7 +156,6 @@ def calibrate_d435_from_ground_plane(
         inl = np.flatnonzero(dists < inlier_thresh_m)
         if inl.size > best_inliers.size:
             best_inliers = inl
-            best_normal = n_vec
 
     if best_inliers.size < 60:
         return GroundCalibrationReport(False, int(best_inliers.size), 0.0, kin.z_floor_in_g_torso, 0.0, 999.0, 0.0, 0.0)
@@ -201,7 +198,9 @@ class BoxDetectionResult:
     confidence: float            # [0, 1]
     num_cluster_points: int
     mode: str                    # "top_rect" | "side_lshape" | "none"
-    R_g_torso_at_capture: np.ndarray | None = None  # 500Hz gravity-aligned torso rot at capture for pitch-lag compensation
+    R_g_torso_at_capture: np.ndarray | None = None
+    capture_sec: float | None = None
+    side_rest_center_z_m: float | None = None
 
 
 def _cluster_2d_points(xy: np.ndarray, radius_m: float = 0.045, min_pts: int = 25) -> list[np.ndarray]:
@@ -241,6 +240,16 @@ class DepthBoxEstimator:
         self.arm_filter_radius_sq = float(arm_filter_radius_m) ** 2
         self.work_x_range = (float(work_x_range[0]), float(work_x_range[1]))
         self.work_y_limit = float(work_y_limit)
+
+    def side_rest_center_z(self, top_height: float, face_xy: np.ndarray) -> float | None:
+        """Check both the exposed face and the height before inferring a box on its side."""
+        for height, width in ((self.lx, self.ly), (self.ly, self.lx)):
+            if abs(top_height - height) > 0.012 or abs(height - self.lz) < 0.015:
+                continue
+            spans = sorted(cv2.minAreaRect(face_xy.astype(np.float32))[1])
+            if max(abs(a - b) for a, b in zip(spans, sorted((width, self.lz)))) <= 0.018:
+                return top_height - 0.5 * height
+        return None
 
     def _filter_self_arms_in_torso(self, pts_torso: np.ndarray, arm_spheres_torso: np.ndarray) -> np.ndarray:
         """Remove points belonging to the robot's own arms/wrists/rubber hands + torso chest column."""
@@ -369,7 +378,7 @@ class DepthBoxEstimator:
                 )
                 best_yaw = th + yaw_offset
 
-        conf = max(0.35, min(0.92, 1.0 - 4.0 * best_loss))
+        conf = max(0.0, min(0.92, 1.0 - 4.0 * best_loss))
         return best_center, best_yaw, conf
 
     def detect(
@@ -478,6 +487,12 @@ class DepthBoxEstimator:
             z_center_gt = max(kin.z_floor_in_g_torso + 0.5 * self.lz, z_top_95 - 0.5 * self.lz)
 
         center_xy_gt, yaw_gt, conf = self._fit_known_box_xy(fit_xy, ref_origin_xy, is_top_face=is_top)
+        if prev_gt is None:
+            # Startup requires positive evidence for a full grounded box.
+            spans = sorted(cv2.minAreaRect(fit_xy.astype(np.float32))[1])
+            if (not is_top or abs(z_center_gt - kin.z_floor_in_g_torso - 0.5 * self.lz) > 0.045
+                    or max(abs(a - b) for a, b in zip(spans, sorted((self.lx, self.ly)))) > 0.065):
+                return empty
         center_gt = np.array([center_xy_gt[0], center_xy_gt[1], z_center_gt], dtype=np.float64)
         R_gt_box = rpy_to_rotmat_np(0.0, 0.0, yaw_gt)
 
@@ -495,6 +510,10 @@ class DepthBoxEstimator:
             num_cluster_points=int(fit_xy.shape[0]),
             mode="top_rect" if is_top else "side_lshape",
             R_g_torso_at_capture=kin.R_g_torso.copy(),
+            side_rest_center_z_m=(
+                self.side_rest_center_z(z_center_gt + 0.5 * self.lz - kin.z_floor_in_g_torso, fit_xy)
+                if is_top and prev_gt is not None else None
+            ),
         )
 
 

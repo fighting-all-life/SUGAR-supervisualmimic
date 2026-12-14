@@ -61,14 +61,12 @@ from scripts.sim2real.fastlio_udp_bridge import (  # noqa: E402
     _assert_ros2_dds_isolated,
     emit_g1_fastlio_config_yaml,
     pack_lio_udp_packet,
-    unpack_lio_udp_packet,
 )
 from scripts.sim2real.kinematics_np import (  # noqa: E402
     G1_29DOF_SDK_JOINT_NAMES,
     G1_ISAACLAB_BFS_JOINT_NAMES,
     G1NumpyKinematics,
     make_se3,
-    quat_to_rotmat_np,
     rotmat_to_quat_np,
     rpy_to_rotmat_np,
 )
@@ -292,7 +290,6 @@ def test_3_mid360_real_gravity_startup_calib_and_udp(tmp_dir: Path) -> None:
     q_zero = np.zeros(29, dtype=np.float64)
     # Robot standing with +4 deg pitch and -2 deg roll, while FAST-LIO2 started earlier at a shifted/rotated pose!
     R_w_pelvis = rpy_to_rotmat_np(math.radians(-2.0), math.radians(4.0), math.radians(37.0))
-    quat_p = rotmat_to_quat_np(R_w_pelvis)
     proj_grav = R_w_pelvis.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
     kin0 = kin_np.compute_state(q_zero, project_gravity_pelvis=proj_grav)
 
@@ -521,12 +518,19 @@ def test_6_startup_ramp_freeze_async_phase_export_and_dry_run(tmp_dir: Path) -> 
         max_err = float(rep["generator_numpy_parity_max_err"])
         assert max_err < 2e-5, f"Generator NumPy parity error too high: {max_err}"
 
+        # Functional smoke test on the CPU fallback only. The live YAML stays at 4 ticks.
+        import yaml
+
+        smoke_cfg = load_onboard_yaml_config(DEFAULT_CONFIG_YAML)
+        smoke_cfg["runtime"]["max_planner_delay_steps"] = 15
+        smoke_path = tmp_dir / "cpu_smoke.yaml"
+        smoke_path.write_text(yaml.safe_dump(smoke_cfg), encoding="utf-8")
         log_npz = tmp_dir / "dry_run_log.npz"
         cmd = [
             sys.executable,
             str(FUSION_ROOT / "scripts" / "sim2real" / "deploy_g1_onboard.py"),
             "--config",
-            str(DEFAULT_CONFIG_YAML),
+            str(smoke_path),
             "--level",
             "4_autonomous",
             "--export_dir",
@@ -536,7 +540,7 @@ def test_6_startup_ramp_freeze_async_phase_export_and_dry_run(tmp_dir: Path) -> 
             "--generator_ckpt",
             str(gen_ckpt),
             "--startup_ramp_sec",
-            "0.05",
+            "0.20",
             "--damping_hold_sec",
             "0.20",
             "--max_steps",
@@ -545,10 +549,15 @@ def test_6_startup_ramp_freeze_async_phase_export_and_dry_run(tmp_dir: Path) -> 
             str(log_npz),
             "--dry_run",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        assert res.returncode == 0, res.stdout + res.stderr
         assert log_npz.is_file(), f"Dry-run failed to save log: {res.stdout}\n{res.stderr}"
-        assert "pure-damping (kp=0) LowCmd frames safely" in res.stdout
+        assert "pure-damping (kp=0) writes accepted locally" in res.stdout
         with np.load(log_npz) as log_data:
+            assert int(log_data["planner_requests"]) >= 2
+            assert log_data["planner_delivery_ms"].size >= 2
+            assert log_data["planner_worker_ms"].size >= 2
+            assert not str(log_data["fault_reason"])
             modes = [str(x) for x in log_data["safety_mode"].tolist()]
             fsm_states = [str(x) for x in log_data["fsm_state"].tolist()]
             assert "STARTUP_RAMP" in modes and "ACTIVE" in modes, f"Expected STARTUP_RAMP -> ACTIVE, got {set(modes)}"

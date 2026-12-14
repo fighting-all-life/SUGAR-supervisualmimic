@@ -293,9 +293,12 @@ class TensorRT85EngineWrapper:
 
         self._trt = trt
         self._cuda = cuda
+        self.cuda_context = pycuda.autoinit.context
         logger = trt.Logger(trt.Logger.WARNING)
         with open(engine_path, "rb") as f, trt.Runtime(logger) as runtime:
             self.engine = runtime.deserialize_cuda_engine(f.read())
+        if self.engine is None:
+            raise RuntimeError(f"Could not deserialize {engine_path}")
         self.context = self.engine.create_execution_context()
         self.stream = cuda.Stream()
         self.bindings: list[int] = [0] * self.engine.num_bindings
@@ -319,11 +322,20 @@ class TensorRT85EngineWrapper:
                 self.output_names.append(name)
 
     def run(self, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        # The planner runs in one worker thread. CUDA's current context is per thread.
+        self.cuda_context.push()
+        try:
+            return self._run_current(inputs)
+        finally:
+            self.cuda_context.pop()
+
+    def _run_current(self, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         cuda = self._cuda
         for name, arr in inputs.items():
             np.copyto(self.host_Bufs[name], np.asarray(arr, dtype=self.host_Bufs[name].dtype))
             cuda.memcpy_htod_async(self.dev_bufs[name], self.host_Bufs[name], self.stream)
-        self.context.execute_async_v2(bindings=self.bindings, stream_handle=self.stream.handle)
+        if not self.context.execute_async_v2(bindings=self.bindings, stream_handle=self.stream.handle):
+            raise RuntimeError("TensorRT enqueue failed")
         for name in self.output_names:
             cuda.memcpy_dtoh_async(self.host_Bufs[name], self.dev_bufs[name], self.stream)
         self.stream.synchronize()

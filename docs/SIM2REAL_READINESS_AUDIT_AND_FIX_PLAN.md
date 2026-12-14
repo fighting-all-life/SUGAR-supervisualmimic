@@ -4,11 +4,19 @@
 > **适用策略基线**：已冻结的 `v6.0-carrybox-sim2real`（[RELEASE_v6.0_carrybox_sim2real.md](./RELEASE_v6.0_carrybox_sim2real.md)）  
 > **目标硬件平台**：Unitree G1 Edu 进阶版（`G1_edu_u2`，29-DoF + 宇树官方被动橡胶假手 `170 g/只`）+ 机载 PC2（NVIDIA Jetson Orin NX 16 GB：`Ubuntu 20.04.6` · `JetPack 5.1.1` · `Python 3.8.10` · `CUDA 11.4` · `TensorRT 8.5.2`）  
 > **关联前置文档**：[G1_ONBOARD_VISION_LIDAR_PLAN.md](./G1_ONBOARD_VISION_LIDAR_PLAN.md) · [SIM2REAL_HARDWARE_GUIDE.md](./SIM2REAL_HARDWARE_GUIDE.md)  
-> **文档状态**：🚧 **Step 1 本地代码收口 + Step 2.1 ONNX 资产包导出均已完成并通过实测（2026-12-13）；待连接 G1 Orin NX 执行 Step 2.2 板端 TensorRT 编译与耗时门禁后进入 Step 3 分级上机**
+> **2026-12-14 更新**　下文 12 月 13 日的验收记录对应旧版控制代码。当前版本只做了离线验证，尚未验证真机接管、执行器响应和板端实时性。下述接管流程暂缓执行。
+
+## 本轮修改后的复测要求
+
+- 在仓库根目录运行 `python tests/test_onboard_faults.py` 检查故障处理，再运行 `python tests/test_sim2real_onboard.py` 检查模型导出及运行时集成。后者的 CPU 功能测试临时允许 15 步规划延迟，不能作为板端实时性验收依据。
+- 运行 `python scripts/sim2real/eval_stage0_onboard_mujoco.py`。默认增加 0.40 kg 首测场景，正常搬运场景须跑完 125 步软启动和 1,875 步自主控制，实际搬起纸箱并确认放置后再观察至少 250 步。任何一项失败均返回非零退出码。中止恢复单独计分。此仿真使用模拟的规划延迟，不能代替部署主循环的实时测试。
+- 纸箱侧放时，只有松手后观测的顶面长宽和离地高度均匹配，才修正放箱判据使用的中心高度。计分检查落点、高度及站立稳定性，未验收箱体保持正立。若任务要求箱体正立，需另做姿态验收。
+- 先在 Orin 上断开执行器通路完成下文 200 步 `--dry_run`。检查日志 `fault_reason` 为空且实际执行了规划，`planner_worker_ms` 记录提交至推理完成用时，`planner_delivery_ms` 包含主循环取回结果的等待时间。硬件规划上限保持 4 步（80 ms）。`damping_writes` 只记录本地写入成功次数，不能证明电机已收到命令。
+- 确认实际 FAST-LIO 输出原点和外参。下文 ROS 2 示例假设里程计给出 IMU 位姿、URDF 使用雷达原点且两坐标轴平行。若上游已给出雷达位姿，请使用 `--odom_frame lidar`，避免重复平移。
 
 ---
 
-## 核心审计结论（Executive Summary）
+## 2026-12-13 历史审计结论
 
 从第一性原理出发，回答 **“`fusion` 项目是否已经完备、只等真机测试？”**：
 
@@ -262,11 +270,11 @@ cd ~/fusion
 python3 scripts/sim2real/fastlio_udp_bridge.py --check_inversion_npy sim2real/logs/raw_mid360.npy
 
 # Step 4.2：生成 FAST-LIO2 配置文件（核实倒装标志后），在独立终端以隔离 DDS 域启动 FAST-LIO2 与 UDP 桥
-python3 scripts/sim2real/fastlio_udp_bridge.py --emit_fastlio_yaml sim2real/configs/mid360_g1_onboard.yaml
+python3 scripts/sim2real/fastlio_udp_bridge.py --ros_version ros2 --emit_fastlio_yaml sim2real/configs/mid360_g1_onboard.yaml
 export ROS_DOMAIN_ID=42
 export ROS_LOCALHOST_ONLY=1
 # （在另一独立 tmux 窗口启动 livox_ros_driver2 与 fast_lio mapping，读取上述 mid360_g1_onboard.yaml）
-python3 scripts/sim2real/fastlio_udp_bridge.py --ros_version auto --odom_topic /Odometry --udp_port 28510
+python3 scripts/sim2real/fastlio_udp_bridge.py --ros_version ros2 --odom_frame imu --odom_topic /Odometry --udp_port 28510
 
 # Step 4.3：机器人前方 2m 清空地面，执行 D435i 零工具地面 RANSAC vs 腿/腰 FK 外参自检
 python3 scripts/sim2real/deploy_g1_onboard.py --check_ground_calib
@@ -288,7 +296,7 @@ python3 scripts/sim2real/deploy_g1_onboard.py --check_ground_calib
 ```bash
 cd ~/fusion
 
-# Level 1（双脚悬空离地！0.2x 低刚度）：核验 29 关节索引置换、默认站姿方向、非对称倾角护栏与 Ctrl+C 持续阻尼退出
+# Level 1（双脚悬空离地！0.2x 低刚度）：核验 29 关节索引置换、默认站姿方向与 Ctrl+C 退出记录
 python3 scripts/sim2real/deploy_g1_onboard.py \
   --config sim2real/configs/g1edu_u2_v6_onboard.yaml \
   --level 1_hanging \
@@ -313,7 +321,7 @@ python3 scripts/sim2real/deploy_g1_onboard.py \
   --log_out sim2real/logs/level3_stand_vision.npz
 ```
 - **各级通过判据**：
-  - **Level 1（悬空）**：`2.5 s` 软启动平滑无抽搐，双腿微屈对称、双肘微弯朝前（与 `default_joint_pos` 表完全一致，无任何左右反相或腰/踝轴错位）；人工将机身侧倾 `> 45°` 或按 `Ctrl+C`，确认所有关节立即变软进入纯阻尼状态（手推关节有粘滞阻尼感、无位置回弹力）。
+  - **Level 1（悬空）**　先在离线测试中注入倾角越界、异常 IMU 和发包失败。禁止用人工倾倒机器人或手推关节的方式验证保护。检查软启动、关节方向及退出记录，实际阻尼响应须由独立测量确认。
   - **Level 2（落地静站）**：落地站稳满 `30 s` 无踮脚、无脚踝或 4010 手腕高频嗡鸣自激振荡，电机无异常温升。
   - **Level 3（站立看箱）**：人工在前方 `0.5 ~ 1.2 m` 摆放并移动真实纸箱，机器人保持平稳站立，检查落盘 `.npz` 中 `obj_pos_b` 连续平滑无飞点、50 Hz 控制步周期 `dt` 稳定在 `20.0 ± 1.5 ms` 内。
 
