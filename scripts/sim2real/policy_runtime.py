@@ -230,6 +230,8 @@ class PolicyRuntime:
         self.gen_plan_step = 0
         self._replanned_prev_step = False
         self.has_lifted_box = False
+        self._lift_steps = 0
+        self._off_target_steps = 0
         self.max_obj_z = float(cfg.rest_obj_z)
         self.settle_counter = 0
         self.is_latched = False
@@ -365,6 +367,8 @@ class PolicyRuntime:
         self.gen_plan_step = 0
         self._replanned_prev_step = False
         self.has_lifted_box = False
+        self._lift_steps = 0
+        self._off_target_steps = 0
         self.max_obj_z = float(init_obs.obj_z_m)
         self.settle_counter = 0
         self.is_latched = False
@@ -438,6 +442,8 @@ class PolicyRuntime:
         self.gen_plan_step = 0
         self._replanned_prev_step = False
         self.has_lifted_box = False
+        self._lift_steps = 0
+        self._off_target_steps = 0
         self.max_obj_z = float(obs.obj_z_m)
         self.settle_counter = 0
         self.is_latched = False
@@ -568,8 +574,11 @@ class PolicyRuntime:
         self.hist_proj_grav[-1] = np.asarray(next_obs.project_gravity, dtype=np.float32).reshape(3)
 
         self.max_obj_z = max(self.max_obj_z, float(next_obs.obj_z_m))
-        if float(next_obs.obj_z_m) > (self.cfg.rest_obj_z + 0.06):
-            self.has_lifted_box = True
+        if not self.has_lifted_box:
+            # Require sustained lift during grasp, not a single noisy depth sample.
+            lifting = next_obs.obj_z_m > self.cfg.rest_obj_z + 0.06 and executed_cmd_bfs[35] > 0.5
+            self._lift_steps = self._lift_steps + 1 if lifting else 0
+            self.has_lifted_box = self._lift_steps * self.cfg.control_dt >= 0.10
 
         # Fixed / replay command mode (Level 2/3 stand or trajectory replay)
         if override_next_cmd_bfs is not None or self.generator_infer_fn is None:
@@ -584,6 +593,21 @@ class PolicyRuntime:
             # Autonomous closed-loop Generator mode
             self._push_cmd_exec_hist(executed_cmd_bfs)
             self._update_gen_obs_buffer(next_obs)
+
+            # A released box resting away from the goal is a failed carry.
+            # Stop before accepting another plan, including a pending retry.
+            if not self.is_latched and self.cfg.task_name == "CarryBox" and self.has_lifted_box:
+                off_target = (
+                    executed_cmd_bfs[35] < 0.25
+                    and abs(next_obs.obj_z_m - self.cfg.rest_obj_z) < 0.04
+                    and next_obs.obj_speed_mps < self.cfg.settle_latch_speed_thresh_mps
+                    and next_obs.goal_dist_xy_m >= self.cfg.settle_latch_xy_thresh
+                )
+                self._off_target_steps = self._off_target_steps + 1 if off_target else 0
+                if self._off_target_steps >= self.cfg.settle_latch_frames:
+                    if planner is not None:
+                        planner.error = planner.error or "box_released_off_target"
+                    self.trigger_safe_stand()
 
             # Incorporate the result before deciding whether the next period is due.
             if planner is not None and not self.is_latched:

@@ -16,7 +16,12 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.sim2real import deploy_g1_onboard as app
 from scripts.sim2real import fastlio_udp_bridge as lio
-from scripts.sim2real.kinematics_np import G1_ISAACLAB_BFS_JOINT_NAMES
+from scripts.sim2real.kinematics_np import (
+    G1_ISAACLAB_BFS_JOINT_NAMES,
+    quat_to_rotmat_np,
+    rotmat_to_quat_np,
+    rpy_to_rotmat_np,
+)
 
 Q = np.zeros(29)
 IDENTITY = np.array([1.0, 0.0, 0.0, 0.0])
@@ -141,6 +146,70 @@ class SensorFaults(unittest.TestCase):
             120,
             "top_rect",
         )
+
+    def observe_heading(self, fsm, degrees, *, new=True, contact=1.0, heading=0.0):
+        T = np.eye(4)
+        T[:3, :3] = rpy_to_rotmat_np(0, 0, np.radians(heading)) @ self.kin.R_g_torso
+        R = T[:3, :3].T @ rpy_to_rotmat_np(0, 0, np.radians(degrees))
+        self.det.obj_quat_b = rotmat_to_quat_np(R)
+        self.det.obj_ori_6d = R[:, :2].flatten()
+        self.det.R_g_torso_at_capture = self.kin.R_g_torso
+        out = fsm.update(
+            vision_det=self.det, has_new_vision_frame=new, kin=self.kin,
+            contact_intent=contact, T_W_torso=T,
+        )
+        def world_yaw(q):
+            R_wb = T[:3, :3] @ quat_to_rotmat_np(q)
+            return np.degrees(np.arctan2(R_wb[1, 0], R_wb[0, 0]))
+        return world_yaw(out.tracker_obj_quat_b), world_yaw(out.gen_obj_quat_b)
+
+    def test_grasp_occlusion_cannot_rotate_box_by_quarter_turn(self):
+        # Rounded 25 Hz depth headings from the two failed first lifts.
+        for headings in ([1, 33, 40, 40, 47, 41, 49, 91, 88, 89],
+                         [1, 33, 36, 35, 41, 42, 49, 48, 90, 87]):
+            with self.subTest(headings=headings):
+                fsm = app.BoxPoseFusionFSM()
+                readings = []
+                for angle in headings:
+                    readings.append(self.observe_heading(fsm, angle))
+                    readings.append(self.observe_heading(fsm, angle, new=False))
+                self.assertLess(np.max(np.abs(readings)), 10)
+                self.assertEqual(fsm.state, "VISION_TRACK")
+
+    def test_rejected_yaw_tracks_torso_motion_and_keeps_fresh_position(self):
+        fsm = app.BoxPoseFusionFSM()
+        for _ in range(4):
+            self.observe_heading(fsm, 8)
+        self.det.obj_pos_b[0] += 0.04
+        for heading in (10, 20, 30):
+            tracker, _ = self.observe_heading(fsm, 44, heading=heading)
+            self.assertAlmostEqual(tracker, 8)
+        np.testing.assert_allclose(fsm._last_pos_b, self.det.obj_pos_b)
+        tracker, _ = self.observe_heading(fsm, 12, heading=30)
+        self.assertAlmostEqual(tracker, 12)
+
+    def test_repeated_ambiguous_yaw_times_out_and_recovers(self):
+        fsm = app.BoxPoseFusionFSM(max_vision_dropout_steps=6)
+        self.observe_heading(fsm, 0)
+        self.observe_heading(fsm, 40)
+        for tick in range(6):
+            out = fsm.update(
+                vision_det=self.det, has_new_vision_frame=bool(tick % 2),
+                kin=self.kin, contact_intent=1.0, T_W_torso=np.eye(4),
+            )
+        self.assertTrue(out.vision_lost_timeout)
+        self.observe_heading(fsm, 2)
+        out = fsm.update(
+            vision_det=self.det, has_new_vision_frame=True, kin=self.kin,
+            contact_intent=1.0, T_W_torso=np.eye(4),
+        )
+        self.assertFalse(out.vision_lost_timeout)
+
+    def test_continuous_rotation_through_diagonal_is_preserved(self):
+        fsm = app.BoxPoseFusionFSM()
+        for angle in range(0, 100, 5):
+            tracker, _ = self.observe_heading(fsm, angle)
+            self.assertAlmostEqual(tracker, angle)
 
     def test_camera_heartbeat_independent_of_box_visibility(self):
         cam = SimpleNamespace(error="", last_capture_sec=1.0)
@@ -267,6 +336,33 @@ class PlannerTests(unittest.TestCase):
             return future
 
         self.pool = SimpleNamespace(submit=submit)
+
+    def test_off_target_drop_stops_replanning_and_cannot_complete_task(self):
+        planner = app.AsyncPlanner(self.pool, self.rt.generator_infer_fn, 4)
+        self.obs.obj_z_m = 0.23
+        for _ in range(6):
+            self.rt.current_cmd_36_bfs[35] = 1.0
+            self.rt.advance_after_step(self.obs, Q, planner=planner)
+        self.obs.obj_z_m = 0.14
+        for _ in range(self.rt.cfg.settle_latch_frames - 1):
+            self.rt.advance_after_step(self.obs, Q, planner=planner)
+        self.assertFalse(self.rt.is_safe_standing)
+        self.rt.advance_after_step(self.obs, Q, planner=planner)
+        self.assertTrue(self.rt.is_safe_standing)
+        self.assertEqual(planner.error, "box_released_off_target")
+        for _ in range(25):
+            self.rt.advance_after_step(self.obs, Q, planner=planner)
+        self.assertFalse(self.pending)
+
+    def test_single_height_spike_does_not_confirm_lift(self):
+        self.obs.obj_z_m = 0.25
+        self.rt.current_cmd_36_bfs[35] = 1.0
+        self.rt.advance_after_step(self.obs, Q)
+        self.obs.obj_z_m = 0.14
+        for _ in range(12):
+            self.rt.advance_after_step(self.obs, Q)
+        self.assertFalse(self.rt.has_lifted_box)
+        self.assertFalse(self.rt.is_safe_standing)
 
     def test_single_submission_per_period(self):
         planner = app.AsyncPlanner(self.pool, self.rt.generator_infer_fn, 4)

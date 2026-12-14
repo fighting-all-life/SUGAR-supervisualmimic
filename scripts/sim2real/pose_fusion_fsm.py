@@ -29,6 +29,9 @@ from .kinematics_np import (
 )
 
 
+# Below the 45-degree C4 branch boundary, above normal inter-frame motion.
+_PICKUP_YAW_MAX_STEP_RAD = math.radians(20.0)
+
 _C4_QUATS_Z = np.array(
     [
         [1.0, 0.0, 0.0, 0.0],
@@ -102,7 +105,7 @@ class FusedBoxPoseOutput:
     est_obj_z_above_floor_m: float  # Estimated box center height above floor (m) for latch without mocap
     est_obj_speed_mps: float        # Estimated box linear speed (m/s) for latch without mocap
     vision_dropout_steps: int
-    vision_lost_timeout: bool       # True when vision lost > `max_vision_dropout_steps` outside FK lock
+    vision_lost_timeout: bool       # Position or pickup heading stale outside FK lock
 
 
 class BoxPoseFusionFSM:
@@ -161,6 +164,8 @@ class BoxPoseFusionFSM:
         self._blend_from_quat = self._last_quat_b.copy()
         self._settled = False
         self._had_contact_intent = False
+        self._vision_yaw_w: float | None = None
+        self._yaw_reject_steps = 0
         self._world_pos_ring: list[np.ndarray] = []
         self._est_speed_mps = 0.0
 
@@ -211,6 +216,37 @@ class BoxPoseFusionFSM:
         pos_b = kin.R_g_torso.T @ pos_gt
         quat_b = rotmat_to_quat_np(kin.R_g_torso.T @ rpy_to_rotmat_np(0.0, 0.0, yaw_gt))
         return pos_b, canonicalize_c4_quat_continuity(quat_b, self._last_quat_b)
+
+    def _vision_orientation(
+        self,
+        quat_b: np.ndarray,
+        kin: OnboardKinematicsState,
+        T_W_torso: np.ndarray | None,
+        picking_up: bool,
+        new_frame: bool,
+    ) -> np.ndarray:
+        # During hand closure the visible top face can fit a diagonal. Do not
+        # let a sequence of such fits move the C4 reference by a quarter turn.
+        heading = 0.0 if T_W_torso is None else math.atan2(T_W_torso[1, 0], T_W_torso[0, 0])
+        ref = self._last_quat_b
+        if self._vision_yaw_w is not None and (picking_up or self._yaw_reject_steps):
+            # Use current gravity for roll/pitch even between LIO updates.
+            R_g_box = rpy_to_rotmat_np(0.0, 0.0, self._vision_yaw_w - heading)
+            ref = rotmat_to_quat_np(kin.R_g_torso.T @ R_g_box)
+            q = canonicalize_c4_quat_continuity(quat_b, ref)
+            # The depth estimator is level in the gravity frame, so the
+            # quaternion distance here measures only the change in yaw.
+            if (self._yaw_reject_steps and not new_frame) or (
+                abs(float(np.dot(q, ref))) < math.cos(_PICKUP_YAW_MAX_STEP_RAD / 2)
+            ):
+                self._yaw_reject_steps += 1
+                return ref
+        else:
+            q = canonicalize_c4_quat_continuity(quat_b, ref)
+        self._yaw_reject_steps = 0
+        R_g_box = kin.R_g_torso @ quat_to_rotmat_np(q)
+        self._vision_yaw_w = heading + math.atan2(R_g_box[1, 0], R_g_box[0, 0])
+        return q
 
     def _start_transition_blend(self) -> None:
         if self.transition_blend_steps > 0:
@@ -283,6 +319,8 @@ class BoxPoseFusionFSM:
                 self._vision_dropout_steps = 0
 
         if self.state != prev_state:
+            self._vision_yaw_w = None
+            self._yaw_reject_steps = 0
             self._start_transition_blend()
 
         # Once placed, keep a static world anchor, not a stale torso-relative measurement.
@@ -316,10 +354,19 @@ class BoxPoseFusionFSM:
                     comp_pos_b = vision_det.obj_pos_b.copy()
                     comp_quat_b = vision_det.obj_quat_b.copy()
                 raw_pos_b = comp_pos_b
-                raw_quat_b = canonicalize_c4_quat_continuity(comp_quat_b, self._last_quat_b)
+                box_height = float((kin.R_g_torso @ comp_pos_b)[2] - kin.z_floor_in_g_torso)
+                picking_up = (
+                    contact_intent > self.fk_entry_contact_thresh
+                    and box_height < self.box_rest_z_m + 0.15
+                )
+                raw_quat_b = self._vision_orientation(
+                    comp_quat_b, kin, T_W_torso, picking_up, has_new_vision_frame
+                )
                 self._latch_world_ground_snapshot(raw_pos_b, raw_quat_b, kin, T_W_torso, project_to_ground=False)
             else:
                 # Short occlusion hold (< 0.4s): compensate torso motion via cached world snapshot
+                if self._yaw_reject_steps:
+                    self._yaw_reject_steps += 1
                 raw_pos_b, raw_quat_b = self._read_world_snapshot_in_torso(kin, T_W_torso, force_ground_z=False)
 
         # Optional short 3-step bumpless transition blend across state switches
@@ -368,7 +415,9 @@ class BoxPoseFusionFSM:
             win_spd = float(np.linalg.norm(p_head - p_tail)) / max(dt_span, 0.10)
             self._est_speed_mps = 0.65 * self._est_speed_mps + 0.35 * min(win_spd, 3.0)
 
-        lost_timeout = (self.state != "BLIND_FK_LOCK") and (self._vision_dropout_steps >= self.max_vision_dropout_steps)
+        lost_timeout = self.state != "BLIND_FK_LOCK" and (
+            max(self._vision_dropout_steps, self._yaw_reject_steps) >= self.max_vision_dropout_steps
+        )
         return FusedBoxPoseOutput(
             state=self.state,
             tracker_obj_pos_b=raw_pos_b.copy(),
