@@ -34,6 +34,7 @@ WM_BATCH_SIZE="${WM_BATCH_SIZE:-1024}"
 POLICY_BATCH_SIZE="${POLICY_BATCH_SIZE:-1024}"
 MAX_ITERS="${MAX_ITERS:-3001}"
 GEN_EPOCHS="${GEN_EPOCHS:-601}"
+PYTHON_BIN="${PYTHON_BIN:-python}"
 
 run_stage1() {
   echo "================================================================"
@@ -42,7 +43,7 @@ run_stage1() {
   echo "  log_dir=${UNIFIED_DIR}"
   echo "================================================================"
   mkdir -p "${UNIFIED_DIR}"
-  python -u scripts/supermimic/train.py \
+  "${PYTHON_BIN}" -u scripts/supermimic/train.py \
     --task Sugar-G129dof-CarryBox-Refiner \
     --stage unified_depth \
     --policy_arch multi_enc_depth \
@@ -89,7 +90,7 @@ run_rollout() {
   echo "  checkpoint=${ckpt} -> ${ROLLOUT_DIR}"
   echo "================================================================"
   mkdir -p "${ROLLOUT_DIR}"
-  python -u scripts/supermimic/play.py \
+  "${PYTHON_BIN}" -u scripts/supermimic/play.py \
     --task Sugar-G129dof-CarryBox-Tracker-Rollout \
     --checkpoint "${ckpt}" \
     --motion_folder "${MOTION_DIR}" \
@@ -102,7 +103,7 @@ run_rollout() {
     --depth_bg_boxes 2 \
     --headless
 
-  python -u scripts/sugar_rl/process_tracker_rollout.py \
+  "${PYTHON_BIN}" -u scripts/sugar_rl/process_tracker_rollout.py \
     --data_dir "${ROLLOUT_DIR}" \
     --hindsight_relabel \
     --zero_pad_vel \
@@ -121,7 +122,7 @@ run_generator() {
   echo "  dataset=${zarr_dir} -> ${GEN_DIR}"
   echo "================================================================"
   mkdir -p "${GEN_DIR}"
-  python -u source/sugar_il/train.py \
+  "${PYTHON_BIN}" -u source/sugar_il/train.py \
     --config-name=train_generator_workspace \
     task=CarryBox \
     use_depth=True \
@@ -145,7 +146,7 @@ run_eval() {
   echo "[Step D1] 500Hz MuJoCo E2E Depth Evaluation (S1~S8, ZERO Pose Estimator)"
   echo "================================================================"
   export MUJOCO_GL=egl
-  python -u scripts/sim2real/eval_depth_e2e_mujoco.py \
+  "${PYTHON_BIN}" -u scripts/sim2real/eval_depth_e2e_mujoco.py \
     --tracker_ckpt "${trk_ckpt}" \
     --generator_ckpt "${gen_ckpt}" \
     --motion_folder "${MOTION_DIR}" \

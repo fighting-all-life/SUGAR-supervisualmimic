@@ -77,7 +77,7 @@ OMP_NUM_THREADS=4 pytest tests/test_depth_camera.py tests/test_unified_depth_pol
   tests/test_depth_generator.py tests/test_phase6_e2e_depth.py tests/test_supermimic_fusion.py
 
 # 2. 启动端到端深度全流程训练（Step A 统一策略 -> Step B 零存储 Rollout -> Step C Depth Generator -> Step D 评测导出）
-bash scripts/server/train_svm_e2e_depth.sh all <GPU_ID>
+OUT_ROOT=outputs/CarryBox_svm_e2e_depth_183d bash scripts/server/train_svm_e2e_depth.sh all <GPU_ID>
 
 # 3. 运行 5 场景接近中箱体扰动对比评测并录制 960x540 MP4（支持 legacy_pose 与 e2e_depth 同场对比）
 python scripts/sim2real/eval_box_disturbance_video.py --mode e2e_depth \
@@ -85,3 +85,54 @@ python scripts/sim2real/eval_box_disturbance_video.py --mode e2e_depth \
   --generator_ckpt <path/to/depth_generator.ckpt> \
   --out_dir outputs/e2e_depth_disturbance_eval
 ```
+
+---
+
+## 5. 环境依赖版本与新服务器独立复现指南
+
+以下为本项目在 Linux GPU 服务器（NVIDIA Driver `570.86.10` / CUDA `12.8`）上实际验证通过的完整依赖版本清单，便于在全新服务器独立搭建环境：
+
+### 5.1 核心版本锁定表（实测环境）
+
+| 类别 | 包名与实测版本 | 说明 / 关键约束 |
+| --- | --- | --- |
+| **Python / CUDA** | `Python 3.11.18`、`NVIDIA Driver >= 570` (`cu128`) | Isaac Sim 5.1.0 要求 Python 3.11 |
+| **深度学习框架** | `torch==2.7.0+cu128`、`torchvision==0.22.0+cu128` | 支持 `torch.compile(..., dynamic=True)` 与 `bfloat16` |
+| **仿真器（训练）** | `isaacsim==5.1.0.0`、`isaaclab==0.47.2`（`isaaclab_assets==0.2.3`, `isaaclab_rl==0.4.4`, `isaaclab_tasks==0.11.6`, `isaaclab_mimic==1.0.15`）、`warp-lang==1.20.0` | IsaacLab 2.x 源码安装 |
+| **仿真器（500Hz 评测）** | `mujoco==4.1.0`、`trimesh==4.5.1` | 无头评测需设 `MUJOCO_GL=egl` |
+| **科学计算 & 数据** | `numpy==1.26.0`、`scipy==1.15.3`、`zarr==2.18.7`、`numcodecs==0.15.2`、`h5py==3.16.0` | **务必保持 `numpy < 2.0` 与 `zarr 2.x`**（兼容 Isaac Sim 5.1 与 Zarr v2） |
+| **扩散规划器 (`sugar_il`)** | `diffusers==0.43.0`、`hydra-core==1.3.8`、`omegaconf==2.3.1`、`einops==0.8.2`、`dill==0.4.1` | 高层 10 Hz Depth Diffusion Generator |
+| **视觉 / 录屏 / 导出** | `opencv-python-headless==4.11.0.86`、`imageio==2.37.0`、`imageio-ffmpeg==0.8.2`、`onnx==1.22.0`、`onnxscript==0.7.2` | 本地 ONNX 校验可另装 `onnxruntime`；板端 Orin NX 用 TensorRT 8.5 |
+| **RL / 日志 / 测试** | `gymnasium==1.2.0`、`rsl-rl-lib==3.0.1`、`tensorboard==2.20.0`、`PyYAML==6.0.2`、`tqdm==4.70.1`、`pytest==9.1.1` | 回归测试与训练监控 |
+
+### 5.2 新服务器一键建环境步骤
+
+```bash
+# 1. 创建独立 Python 3.11 Conda 环境
+conda create -n sugar_svm python=3.11 -y
+conda activate sugar_svm
+
+# 2. 安装 PyTorch 2.7.0 (CUDA 12.8)
+pip install torch==2.7.0 torchvision==0.22.0 --index-url https://download.pytorch.org/whl/cu128
+
+# 3. 安装 Isaac Sim 5.1.0 与 IsaacLab (v2 / 0.47.x)
+pip install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvidia.com
+# 按 IsaacLab 官方指南克隆并执行 `./isaaclab.sh --install`
+
+# 4. 安装本仓库所需核心依赖（注意锁定 numpy<2 与 zarr<3）
+pip install "numpy==1.26.0" "scipy==1.15.3" "zarr==2.18.7" "numcodecs==0.15.2" \
+  "diffusers==0.43.0" "hydra-core==1.3.8" "omegaconf==2.3.1" "einops==0.8.2" \
+  "dill==0.4.1" "h5py==3.16.0" "mujoco>=3.2" "trimesh==4.5.1" \
+  "opencv-python-headless==4.11.0.86" "imageio==2.37.0" "imageio-ffmpeg==0.8.2" \
+  "onnx==1.22.0" "onnxscript==0.7.2" "onnxruntime" "tensorboard==2.20.0" \
+  "PyYAML==6.0.2" "tqdm==4.70.1" "pytest==9.1.1"
+
+# 5. 挂载本仓库源码（推荐使用 PYTHONPATH，或 pip install -e）
+git clone https://github.com/fighting-all-life/SUGAR-supervisualmimic.git
+cd SUGAR-supervisualmimic
+export PYTHONPATH="$PWD/source/sugar_rl:$PWD/source/sugar_il:$PWD:${PYTHONPATH:-}"
+export OMP_NUM_THREADS=8
+export MKL_NUM_THREADS=8
+export MUJOCO_GL=egl
+```
+
