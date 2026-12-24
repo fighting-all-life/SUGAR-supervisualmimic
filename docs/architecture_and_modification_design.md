@@ -15,9 +15,9 @@
 
 | 对比维度 | 1. 原版 SUGAR 论文 *(NeurIPS)* | 2. `misaka142/fusion` (`v3-carrybox-unified` / `v6.0`) | 3. SUGAR-SuperVisualMimic（本方案） |
 | --- | --- | --- | --- |
-| **底层训练引擎** | 无模型 RL（Stage 1 `RSL-RL PPO` Refiner → Stage 2 `RSL-RL BCPPO` Tracker） | 引入 SuperMimic **123-D SE(2) 世界模型 + 32 步 BPTT**，仍保持 Stage 1 Refiner → Stage 2 Tracker 两阶段蒸馏 | **借鉴 SuperVisualMimic**：将 Refiner 与 Depth-Tracker **合二为一（单阶段）**，世界模型升级为 **151-D 解析箱体 SDF** |
-| **真机传感器如何接入** | 依赖外部动捕（Mocap）或外部 RGB-D 6D 姿态追踪器提供显式箱体位姿 | 机载 RealSense D435i 深度图 + Mid-360 LiDAR Fast-LIO2 → **旁路几何拟合 `DepthBoxEstimator` + 3 状态机（`VISION_TRACK / BLIND_FK / HOLD_STOP`）** 计算 6-DoF 箱体位姿；**深度图从未真正输入神经网络** | **真端到端深度感知**：`58×87` D435i 深度图（带 `3–4` 步时延缓冲）**直接进入底层 50 Hz 策略 CNN 与高层 10 Hz Generator CNN**；彻底移除 `DepthBoxEstimator` 与 `BLIND_FK` 状态机 |
-| **高层规划器 (`sugar_il`)** | 10 Hz DDIM 扩散策略，输入本体状态 + 显式 6D 物体位姿 | 10 Hz DDIM 扩散策略（`54-D` 显式位姿条件） | **零存储 `Depth Diffusion Generator`**：新增 `DepthObsEncoder(58×87→64)`；Zarr 仅存低维位姿，训练时 GPU 按需实时渲染带噪深度图 |
+| **底层训练引擎** | 无模型 RL（Stage 1 `RSL-RL PPO` Refiner → Stage 2 `RSL-RL BCPPO` Tracker） | 引入 SuperMimic **123-D SE(2) 世界模型 + 32 步 BPTT**，仍保持 Stage 1 Refiner → Stage 2 Tracker 两阶段蒸馏 | **借鉴 SuperVisualMimic**：将 Refiner 与 Depth-Tracker **合二为一（单阶段）**，世界模型升级为 **183-D 15 球全身解析箱体 SDF** |
+| **真机传感器如何接入** | 依赖外部动捕（Mocap）或外部 RGB-D 6D 姿态追踪器提供显式箱体位姿 | 机载 RealSense D435i 深度图 + Mid-360 LiDAR Fast-LIO2 → **旁路几何拟合 `DepthBoxEstimator` + 3 状态机（`VISION_TRACK / BLIND_FK / HOLD_STOP`）** 计算 6-DoF 箱体位姿；**深度图从未真正输入神经网络** | **真端到端深度感知**：`58×87` D435i 深度图（带 `2–3` 步时延缓冲）**直接进入底层 50 Hz 策略 CNN 与高层 10 Hz Generator CNN**；彻底移除 `DepthBoxEstimator` 与 `BLIND_FK` 状态机 |
+| **高层规划器 (`sugar_il`)** | 10 Hz DDIM 扩散策略，输入本体状态 + 显式 6D 物体位姿 | 10 Hz DDIM 扩散策略（`54-D` 显式位姿条件） | **零存储 `Depth Diffusion Generator`**：用 4 层卷积 `depth_cnn (58×87→256)` 替换原 9-D 位姿 MLP；Zarr 仅存低维位姿，训练时 GPU 按需实时渲染带噪深度图 |
 | **抓姿参考数据** | 人类视频重定向（易出现手掌贴箱偏浅） | 原版 `CarryBoxUnified` 在 500 Hz 自由物理箱体下抓举易滑脱（抬起率 `0%`） | 基于 `sugar-g1-carrybox` 修正深入抓姿（`grasp_x_off=-0.020, palm_offset_y=-0.0270`），500 Hz 自由箱体抬起率 **`100%`** |
 | **场景/尺寸泛化能力** | 固定标准尺寸箱体，无杂物鲁棒性 | 硬编码固定尺寸 + 单箱拟合假设；遇到 `0.88×` 缩尺箱 + 杂物箱在 **`3.38 s` 触发 `vision_timeout` 硬停机** | 训练期内置 **`±15%` 箱体尺寸随机化 + 最多 3 个杂物箱 + D435i 深度噪声/空洞/滞后** |
 
@@ -66,23 +66,30 @@
   - **时延仿真（`DepthPoseRing`）**：维护环形队列模拟真实 D435i `3–4` 步（`60–80 ms`）延迟；在环境 `reset_envs` 中采用惰性渲染（`render_now=False`）+ `torch.compile(..., dynamic=True)`，消除动态批大小重编译瓶颈，实测 `B=2048` 仅 **`4.09 ms`**，与 MuJoCo OpenGL 前景误差仅 **`0.35 cm`**。
   - **实机/Sim2Sim 统一前处理器（`DepthProcessor` + `FrameBuffer`）**：保证 MuJoCo 评测与实机 D435i 深度图经过完全一致的裁剪、缩放（`58×87`）与 `[0, 1]` 归一化。
 
-### 模块 3：151 维解析箱体 SDF 世界模型（Phase 3）
-- **修改文件**：`hoi_task.py`、`networks.py`、`replay.py`
+### 模块 3：183 维全身 15 球解析箱体 SDF 世界模型（Phase 3）
+- **修改文件**：`hoi_task.py`、`__init__.py`、`networks.py`、`replay.py`、`trainer.py`
 - **核心设计**：
-  - 原版 `JointWorldModel` 输入为 `123-D`（`108-D` 机器人+物体 SE(2) 状态 + `15-D` 躯干/双肘/双腕物体局部坐标）。
-  - 本方案新增 **`28-D` 解析箱体 SDF 特征**（选取机器人躯干、双肩、双肘、双腕、双掌等 14 个关键点，计算各点到目标箱体表面的解析有向距离与接触指示/法向投影），构成 **`151-D` 世界模型状态**。
-  - `HOIReplayBuffer`（`replay.py`）同步支持 151-D 状态、箱体尺寸、杂物箱位姿与延迟相机帧索引存储，保持 `SE(2)` 平移旋转不变性与 `delta_rms` 归一化兼容。
+  - 原版 `JointWorldModel` 输入为 `123-D`（`108-D` 机器人+物体 SE(2) 状态 + `15-D` 躯干/双肘/双腕物体局部坐标），对下肢膝盖、小腿和脚尖缺乏箱体表面距离与法向感知，导致接近踢箱、深蹲膝顶箱、放箱后退绊箱成为高频失败模式。
+  - 本方案新增 **`60-D` 全身 15 球解析箱体 SDF 特征**（每球输出 `[clearance / reach (1), faded_outward_normal_h (3)]`，严格满足 SE(2) 不变性，零额外 FK 开销），将世界模型状态扩展为 **`183-D`**（`WM_BOX_SDF_NUM_SPHERES = 15`, `WM_BOX_SDF_DIM = 60`, `WM_STATE_FEAT_SDF_DIM = 183`）：
+    - **上肢与躯干 7 球**：双橡胶手掌 (`r=0.030 m`)、双腕 (`r=0.035 m`)、双前臂中点 (`r=0.045 m`)、胸前 (`r=0.110 m`)；
+    - **下肢双腿与双脚 8 球**（直接复用已算好的 `knee_link [2, 5]` 与 `ankle_roll_link [3, 6]` FK）：
+      - **双膝盖髌骨前侧**（`knee_link` 偏移 `[+0.025, 0, -0.020]`, `r=0.055 m`）— 覆盖深蹲前顶箱面；
+      - **双小腿中段**（`0.5 × (knee + ankle)`, `r=0.045 m`）— 站立高度 `z ≈ 0.22 m`，正对 `0.28 m` 箱体上沿；
+      - **双前脚掌/脚尖**（`ankle_roll_link` 偏移 `[+0.092, 0, -0.015]`, `r=0.028 m`）— 前端对齐 `+0.120 m` 脚尖，防踢箱；
+      - **双脚跟**（`ankle_roll_link` 偏移 `[-0.032, 0, -0.015]`, `r=0.028 m`）— 后端对齐 `-0.060 m` 脚跟，防侧移/后退绊箱。
+  - **实测性能与梯度验证**：`torch.compile(fullgraph=True)` 零断图对齐误差 `2.98e-08`，`B=2048` 耗时仅 **`0.410 ms/step`**；SE(2) 误差 `7.30e-07`；下肢 12 个关节（髋/膝/踝）均可获得强劲且无 NaN 的反向避障梯度（`leg_grad = 155.35`）。
+  - `HOIReplayBuffer`（`replay.py`）同步支持 183-D 状态、箱体尺寸、杂物箱位姿与延迟相机帧索引存储，保持 `SE(2)` 平移旋转不变性与 `delta_rms` 归一化兼容。
 
 ### 模块 4：单阶段统一 `Refiner + Depth-Tracker`（Phase 4）
 - **修改文件**：`networks.py`、`env_bridge.py`、`trainer.py`、`scripts/supermimic/train.py`
 - **为什么能把 Refiner 和 Tracker 合二为一**：
   - 原版先用特权 890-D 观测训练 Refiner，再生成 Rollout、再训练 510-D 观测的 Tracker 并用冻结 Refiner 做 BC 蒸馏。
-  - 本方案引入 **`MultiEncoderDepthPolicy`**，采用 **共享主干 + 双编码路径 + 非对称 Critic**：
-    - `DepthConvEncoder(58×87 → 64)`：轻量 3 层卷积提取深度图空间几何特征；
-    - `Delay ξ (38-D)`：编码深度延迟期间的本体运动增量与姿态变化；
-    - `SharedTrunk(512, 256)` + 双路径（特权参考分支 `MotionEncoder` / 部署深度分支 `DepthAdapter`）：训练期在同一世界模型 32 步 BPTT 中联合优化，非对称 Critic 读取特权状态提供低方差价值估计；
-    - 部署期**仅运行 `DepthConvEncoder + Delay ξ + DepthAdapter + SharedTrunk`**，彻底摆脱特权状态与 Refiner 蒸馏步骤。
-  - 结合 `scripts/server/train_svm_e2e_depth.sh` 开启 `--compile`，在 RTX 6000 Ada (`B=2048`) 上稳态训练速度达 **`3,140–3,572 FPS`**（`t(w)=1.5–2.5 s`）。
+  - 本方案引入 **`MultiEncoderDepthPolicy`**，采用 **双编码器 + 唯一共享运动解码器 + 非对称 Critic**：
+    - **老师分支 `AnchorEncoder`**：输入 `890-D` 特权观测 → 输出 `32-D` 意图隐变量 `z_anchor`；
+    - **学生分支 `DepthGoalEncoder`**：输入延迟 `58×87` 深度图（4 层 Conv2d `1→16→32→64→64` + 投影 `128-D`）+ 上层指令 `cmd_36 (36-D)` + `10` 帧纯本体历史 `proprio_hist (930-D)` → 输出 `32-D` 意图隐变量 `z_depth`；
+    - **共享解码器 `SharedDecoder`**：输入 `[z (32-D) || proprio_hist (930-D)]` → 输出 `29-D` 关节目标动作；
+    - 训练期在同一 183-D Box-SDF 世界模型 32 步 BPTT 中联合优化（前 450 iter `100%` 老师热身，之后 `50/50` 混训 + detached-history `Latent BC` `||z_depth - sg(z_anchor)||²`），非对称 Critic 读取特权状态提供低方差价值估计；
+    - 部署期直接丢弃 `AnchorEncoder` 与世界模型，自动导出独立 `StandaloneDepthTrackerPolicy`（`depth_tracker_latest.pt`，仅保留 `DepthGoalEncoder + SharedDecoder`）。
 
 ### 模块 5：零存储 `Depth Diffusion Generator`（Phase 5）
 - **修改文件**：
@@ -95,7 +102,7 @@
   - `scripts/supermimic/play.py`、`scripts/sugar_rl/process_tracker_rollout.py`
 - **核心设计**：
   - **痛点**：若把百万帧 `58×87` 深度图直接存入 Zarr，单数据集需数十至数百 GB 且无法在训练期动态变换尺寸/杂物随机化。
-  - **零存储方案**：`play.py` 采集 Rollout 时与 `process_tracker_rollout.py` 打包 Zarr 时**仅保存相机位姿、目标箱体位姿/尺寸与本体状态**；`GeneratorDataset`（`generator_dataset.py`）在训练 batch 送入 GPU 后调用 `DynamicBoxDepthCamera` **在线实时渲染带噪深度图**（`< 1 ms/batch`），并送入 `DepthObsEncoder(58×87→64)` 与本体/目标 XY 拼接后条件化 10 Hz DDIM 扩散去噪器，输出未来 `36-D` 参考动作序列。
+  - **零存储方案**：`play.py` 采集 Rollout 时与 `process_tracker_rollout.py` 打包 Zarr 时**仅保存 17 维低维几何浮点（相机/箱体位姿与尺寸）**；`GeneratorDataset` 与 `Generator` 在训练 batch 送入 GPU 后调用 `DynamicBoxDepthCamera` **在线实时渲染带噪深度图**（`< 1 ms/batch`），并送入 4 层卷积 `depth_cnn (58×87→256)`（替换原 9-D `obj_state_net` MLP）与本体/目标 XY 拼接后条件化 10 Hz DDIM 扩散去噪器，输出未来 `36-D` 参考动作序列。
 
 ### 模块 6：500 Hz MuJoCo 闭环评测与 Jetson Orin NX 部署栈（Phase 6）
 - **新增/修改文件**：
@@ -116,13 +123,13 @@
 | 状态 | 文件路径 | 所属模块 | 改动摘要 |
 | :---: | --- | --- | --- |
 | **A** | `source/sugar_rl/sugar_rl/supermimic/depth_camera.py` | Phase 2 | 单内核融合 GPU 解析 Ray-Box 深度渲染器 `DynamicBoxDepthCamera`、`DepthNoise`、`±15%` 尺寸 DR、3 杂物箱、`DepthPoseRing` 时延队列 |
-| **M** | `source/sugar_rl/sugar_rl/supermimic/__init__.py` | Phase 2–4 | 导出 `DynamicBoxDepthCamera`、`DepthPoseRing`、`MultiEncoderDepthPolicy` 等新模块 |
-| **M** | `source/sugar_rl/sugar_rl/supermimic/hoi_task.py` | Phase 3 | 扩展 14 关键点解析箱体 SDF 计算（`28-D`），将世界模型状态从 `123-D` 升级为 `151-D` |
-| **M** | `source/sugar_rl/sugar_rl/supermimic/networks.py` | Phase 3–4 | 适配 `151-D` 世界模型输入；新增 `DepthConvEncoder(58×87→64)` 与单阶段统一 `MultiEncoderDepthPolicy`（含 `Delay ξ 38-D`） |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/__init__.py` | Phase 2–4 | 导出 `DynamicBoxDepthCamera`、`DepthPoseRing`、`MultiEncoderDepthPolicy`、`WM_BOX_SDF_NUM_SPHERES` 等新模块/常量 |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/hoi_task.py` | Phase 3 | 实现 15 球全身解析箱体 SDF（`60-D`：上肢/胸前 7 球 + 下肢双膝/双小腿/双前脚掌/双脚跟 8 球），将世界模型状态从 `123-D` 升级为 `183-D` |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/networks.py` | Phase 3–4 | 适配 `183-D` 世界模型输入；新增 `DepthGoalEncoder(58×87→128)`、`MultiEncoderDepthPolicy` 与 `StandaloneDepthTrackerPolicy` |
 | **M** | `source/sugar_rl/sugar_rl/supermimic/replay.py` | Phase 3–4 | `HOIReplayBuffer` 支持存储箱体尺寸、杂物箱位姿与深度延迟上下文 |
 | **M** | `source/sugar_rl/sugar_rl/supermimic/env_bridge.py` | Phase 4 | 在 IsaacLab 环境桥接层接入 `DynamicBoxDepthCamera`、`DepthPoseRing` 与延迟深度观测组装 |
-| **M** | `source/sugar_rl/sugar_rl/supermimic/trainer.py` | Phase 4 | 新增单阶段联合训练路径 `_update_policy_unified_depth`（32 步 BPTT + 非对称 Critic + 惰性重置渲染 + 自动导出 `depth_tracker_latest.pt`） |
-| **M** | `source/sugar_il/sugar_il/model/encoder/generator_state_encoder.py` | Phase 5 | 新增轻量视觉编码器 `DepthObsEncoder(58×87→64)` 与多模态状态拼接 |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/trainer.py` | Phase 4 | 新增单阶段联合训练路径（32 步 BPTT + 非对称 Critic + 惰性重置渲染 + 自动导出 `depth_tracker_latest.pt`），使用 `WM_STATE_FEAT_SDF_DIM` 消除硬编码 |
+| **M** | `source/sugar_il/sugar_il/model/encoder/generator_state_encoder.py` | Phase 5 | 新增 4 层卷积 `depth_cnn (58×87→256)` 替换原 9-D 物体位姿 MLP |
 | **M** | `source/sugar_il/sugar_il/dataset/generator_dataset.py` | Phase 5 | 实现零存储 Zarr 读取与训练期 GPU 在线深度渲染 |
 | **M** | `source/sugar_il/sugar_il/policy/generator.py` | Phase 5 | 支持深度条件输入并在 `set_normalizer()` 中自动对齐设备 |
 | **M** | `source/sugar_il/sugar_il/wrapper/sugar_il_wrapper.py` | Phase 5 | 推理封装自动识别深度 Generator 配置，支持实时传入 `58×87` 深度图输出 `36-D` 50 Hz 轨迹 |
@@ -153,7 +160,7 @@
 | 状态 | 文件路径 | 所属模块 | 改动摘要 |
 | :---: | --- | --- | --- |
 | **A** | `tests/test_depth_camera.py` | Phase 2 | 验证单内核 Ray-Box 渲染速度、噪声、尺寸 DR、杂物箱与 MuJoCo 深度一致性（`0.35 cm`） |
-| **A** | `tests/test_unified_depth_policy.py` | Phase 3–4 | 验证 `151-D` Box-SDF、`MultiEncoderDepthPolicy` 前向/反向与 32 步 BPTT 梯度流 |
+| **A** | `tests/test_unified_depth_policy.py` | Phase 3–4 | 验证 `183-D` 15 球全身 Box-SDF（SE(2) 不变性、膝/脚触箱负余量、下肢关节梯度）、`MultiEncoderDepthPolicy` 与 32 步 BPTT 梯度流 |
 | **A** | `tests/test_depth_generator.py` | Phase 5 | 验证零存储 `Depth Diffusion Generator` 训练梯度与 `36-D` 50 Hz 轨迹输出 |
 | **A** | `tests/test_phase6_e2e_depth.py` | Phase 6 | 验证 ONNX 导出、NumPy DDIM 对齐（`2.86e-6`）及 500 Hz MuJoCo OOB+杂物零故障运行 |
 | **M** | `tests/test_supermimic_fusion.py` | 回归测试 | 30 项原版融合核心回归测试 **30/30 全部通过**，确保原版位姿链路零破坏 |
@@ -170,4 +177,4 @@
 ## 5. 向后兼容与验证状态总结
 
 - **原版零破坏**：所有深度感知、Box-SDF、零存储 Generator 与实机 `e2e_depth` 模式均由显式开关控制，原版 `tests/test_supermimic_fusion.py` **30/30 通过**；原版 `v3-carrybox-unified` 分支亦完整保留在仓库中。
-- **全链路单测与实机冒烟通过**：Phase 1–6 全部 4 个新增测试套件 + 30 项回归测试 + 真实 IsaacLab 5-iter 端到端冒烟训练（`term_mismatch=0, max_diff=4e-6`）均已通过，目前正在服务器 GPU 7 进行全量长周期训练（稳态 `3,140–3,572 FPS`）。
+- **全链路单测与实机冒烟通过**：Phase 1–6 全部 4 个新增测试套件 + 30 项回归测试 + 15 球 183-D SDF 物理坐标/`torch.compile(fullgraph=True)` 零断图核验（`0.410 ms @ B=2048`、`SE2_err=7.30e-7`、`leg_grad=155.35`）均已通过，可直接通过 `OUT_ROOT=outputs/CarryBox_svm_e2e_depth_183d bash scripts/server/train_svm_e2e_depth.sh all 7` 启动全量长周期训练。

@@ -1,6 +1,6 @@
 # SUGAR-SuperVisualMimic: End-to-End Depth-Perceptive Humanoid CarryBox
 
-本项目基于 [`misaka142/fusion` (`v3-carrybox-unified`)](https://github.com/misaka142/fusion/tree/v3-carrybox-unified)（SuperMimic × SUGAR 融合工程）升级改造，借鉴 **SuperVisualMimic** 的端到端深度视觉模仿学习范式，面向 **Unitree G1** 人形机器人全身搬箱任务（CarryBox），将原本依赖“旁路几何位姿估计器 + 状态机”的架构升级为**单阶段统一 `Refiner + Depth-Tracker` + 151 维解析箱体 SDF 世界模型 + 零存储 `Depth Diffusion Generator` + 深入箱体中心抓姿数据集**的完整端到端深度感知系统。
+本项目基于 [`misaka142/fusion` (`v3-carrybox-unified`)](https://github.com/misaka142/fusion/tree/v3-carrybox-unified)（SuperMimic × SUGAR 融合工程）升级改造，借鉴 **SuperVisualMimic** 的端到端深度视觉模仿学习范式，面向 **Unitree G1** 人形机器人全身搬箱任务（CarryBox），将原本依赖“旁路几何位姿估计器 + 状态机”的架构升级为**单阶段统一 `Refiner + Depth-Tracker` + 183 维全身 15 球解析箱体 SDF 世界模型 + 零存储 `Depth Diffusion Generator` + 深入箱体中心抓姿数据集**的完整端到端深度感知系统。
 
 > **仓库分支说明**
 > - `v3-carrybox-unified`：原版 `misaka142/fusion` 基线代码（完整保留，可直接通过 GitHub Compare 查看本方案的全部代码改动）。
@@ -16,10 +16,10 @@
 
 | 维度 | 1. 原版 SUGAR 论文 *(NeurIPS)* | 2. Fusion 基线 (`v3-carrybox-unified` / `v6.0`) | 3. SUGAR-SuperVisualMimic (本方案) |
 | --- | --- | --- | --- |
-| **核心论文/基座** | Human-Video Prior → 3-Stage RL (`RSL-RL PPO` / `BCPPO`) + `Diffusion Generator` | 用 SuperMimic `123-D SE(2)` 世界模型 + 32 步 BPTT 替换 Stage 1 & 2 | 融合 **SuperVisualMimic 端到端深度感知** + **151-D SDF 世界模型** + **单阶段统一策略** |
+| **核心论文/基座** | Human-Video Prior → 3-Stage RL (`RSL-RL PPO` / `BCPPO`) + `Diffusion Generator` | 用 SuperMimic `123-D SE(2)` 世界模型 + 32 步 BPTT 替换 Stage 1 & 2 | 融合 **SuperVisualMimic 端到端深度感知** + **183-D 15 球全身 SDF 世界模型** + **单阶段统一策略** |
 | **训练阶段数** | 3 阶段串行（Refiner → Tracker → Generator） | 3 阶段串行（Refiner → Tracker + BC 蒸馏 → Generator） | **2 阶段（单阶段统一 `Refiner+Depth-Tracker` → 零存储 `Depth Generator`）** |
-| **感知与箱体输入** | 依赖外部动捕 / GT **显式 6-DoF 物体位姿** | D435i 深度图 + Mid-360 LiDAR 仅送入**旁路几何拟合 `DepthBoxEstimator` + 3 状态机 (`VISION_TRACK / BLIND_FK / HOLD_STOP`)** 算位姿；**深度图从未进入策略网络** | **真实端到端深度感知**：`58×87` D435i 深度图（带 `3–4` 步延迟队列）**直接输入底层策略 CNN 与高层 Generator CNN**，彻底移除 `DepthBoxEstimator` 与 `BLIND_FK` 状态机 |
-| **世界模型状态维度** | 无可微学习世界模型（纯无模型 PPO） | `123-D`（`108-D` 基础状态 + `15-D` 躯干/肘/腕物体局部坐标） | **`151-D`（`123-D` + `28-D` 14 关键点箱体解析 SDF 与外法向接触几何）** |
+| **感知与箱体输入** | 依赖外部动捕 / GT **显式 6-DoF 物体位姿** | D435i 深度图 + Mid-360 LiDAR 仅送入**旁路几何拟合 `DepthBoxEstimator` + 3 状态机 (`VISION_TRACK / BLIND_FK / HOLD_STOP`)** 算位姿；**深度图从未进入策略网络** | **真实端到端深度感知**：`58×87` D435i 深度图（带 `2–3` 步延迟队列）**直接输入底层策略 CNN 与高层 Generator CNN**，彻底移除 `DepthBoxEstimator` 与 `BLIND_FK` 状态机 |
+| **世界模型状态维度** | 无可微学习世界模型（纯无模型 PPO） | `123-D`（`108-D` 基础状态 + `15-D` 躯干/肘/腕物体局部坐标） | **`183-D`（`123-D` + `60-D` 15 球全身解析箱体 SDF：上肢/胸前 7 球 + 下肢双膝/双小腿/双前脚掌/双脚跟 8 球）** |
 | **深度图渲染与训练开销** | N/A | 仅推理侧渲染/实机采图 | 单内核融合 GPU 解析 Ray-Box 渲染器 **`DynamicBoxDepthCamera`**（`B=2048` 含 `DepthNoise` 仅 **`4.09 ms`**，与 MuJoCo OpenGL 前景误差 `0.35 cm`） |
 | **高层 Generator 视觉与存储** | `sugar_il` 10 Hz DDIM（状态+6D 位姿输入） | `54-D` 显式位姿输入（依赖固定尺寸箱体估计） | **零存储 `Depth Diffusion Generator`**：Zarr 仅存相机/箱体位姿，训练时 GPU 按需实时渲染带噪深度图（省数百 GB 磁盘，支持 `±15%` 尺寸 DR + 3 杂物箱） |
 | **抓姿数据质量** | 人类视频重定向（易出现手部偏箱体边缘抓取） | 原版 `CarryBoxUnified` 偏边缘抓姿，在 500 Hz 自由物理箱体下易滑脱 | 基于 `sugar-g1-carrybox` 修正手掌深入参数（`grasp_x_off=-0.020, grasp_z_frac=-0.05, palm_offset_y=-0.0270`），500 Hz MuJoCo 自由箱体抬起率 **`100% (3/3)` vs 原版 `0%`** |
@@ -37,12 +37,12 @@
    - 基于 `sugar-g1-carrybox` 批量生成 `310 train / 47 val / 31 test` 多样化接近/偏航/镜像搬箱轨迹，修正手部贴合偏浅问题，500 Hz 自由物理箱体抓举抬起率由 `0%` 提升至 **`100%`**。
 2. **Phase 2 — 融合 GPU 解析深度相机与统一预处理（`depth_camera.py` / `depth_processor.py`）**
    - 实现 `DynamicBoxDepthCamera`（单内核解析 Ray-Box 相交 + 实机 D435i `DepthNoise` + `±15%` 箱体尺寸随机化 + 最多 3 个杂物箱 + `DepthPoseRing` `3–4` 步时延仿真），结合 `torch.compile(..., dynamic=True)` 达到 `4.09 ms @ B=2048`。
-3. **Phase 3 — 151 维解析箱体 SDF 世界模型**
-   - 在 `123-D SE(2)` 状态基础上扩展 `28-D` 多关键点解析箱体有向距离场（SDF）特征，使 32 步想象推演（BPTT）显式感知手掌/躯干与箱体表面的几何接触边界。
+3. **Phase 3 — 183 维全身 15 球解析箱体 SDF 世界模型（含双腿双脚防踢/防顶探针）**
+   - 在 `123-D SE(2)` 状态基础上扩展 **`60-D`（15 球 × `[clearance, faded_normal_h(3)]`）** 解析箱体 SDF 特征：**上肢/躯干 7 球**（双掌、双腕、双前臂中点、胸前）+ **下肢 8 球**（双膝盖髌骨、双小腿中段、双前脚掌/脚尖、双脚跟），零额外 FK 开销（`B=2048` 仅 `0.410 ms/step`，`torch.compile(fullgraph=True)` 零断图），消除深蹲膝顶箱与接近脚踢箱盲区。
 4. **Phase 4 — 单阶段统一 `Refiner + Depth-Tracker`（`MultiEncoderDepthPolicy`）**
-   - 将原版分离的 Refiner 与 Tracker 合二为一：`SharedTrunk(512, 256)` + `DepthConvEncoder(58×87→64)` + `Delay ξ(38-D)` + 双分支 `MotionEncoder` / `DepthAdapter` + 非对称特权 Critic，单次训练直接产出可部署的 50 Hz 深度策略（开启 `--compile` 后稳态训练速度达 **`3,140–3,572 FPS`**）。
+   - 将原版分离的 Refiner 与 Tracker 合二为一：特权老师分支 `AnchorEncoder (890-D → 32-D)` 与深度学生分支 `DepthGoalEncoder (4层CNN 58×87→128 + cmd_36 + 10帧纯本体 930-D → 32-D)` 共享唯一 `SharedDecoder` 与 183-D SDF 世界模型 32 步 BPTT，配合 `Latent BC` 与非对称特权 Critic，单次训练直接产出可部署的 50 Hz 深度策略。
 5. **Phase 5 — 零存储 `Depth Diffusion Generator`（`sugar_il`）**
-   - 高层 10 Hz DDIM 扩散规划器引入轻量 `DepthObsEncoder(58×87→64)`，Zarr 数据集仅保存低维相机/箱体位姿，训练 batch 在 GPU 实时渲染带噪深度图，消除海量图像存储瓶颈。
+   - 高层 10 Hz DDIM 扩散规划器引入 4 层卷积 `depth_cnn (58×87→256)` 替换原 9-D 物体位姿 MLP，Zarr 数据集仅保存低维相机/箱体位姿，训练 batch 在 GPU 实时渲染带噪深度图，消除海量图像存储瓶颈。
 6. **Phase 6 — 500 Hz MuJoCo 端到端评测与 Jetson Orin NX 部署（ONNX / TensorRT 8.5）**
    - 导出 `depth_tracker_58x87.onnx`、`depth_gen_obs_encoder.onnx` 与 `generator_denoiser_step.onnx`（NumPy DDIM 对齐误差 `2.86e-6`）；真机部署脚本支持 `--perception_mode e2e_depth`，彻底移除 `DepthBoxEstimator` 依赖。
 

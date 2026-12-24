@@ -1,4 +1,4 @@
-# G1 端到端深度感知搬箱可执行实施方案（v2.0 实装版）
+# G1 端到端深度感知搬箱可执行实施方案（v2.1 实装版）
 
 > **仓库与架构**：`misaka142/fusion (v3-carrybox-unified)` × `SuperVisualMimic` × `lhy964183-spec/sugar-g1-carrybox`
 > **服务器隔离路径**：`airsea@222.210.35.205` → `/home/airsea/users/zhangxingming/sugar-supervisualmimic`（分支 `feat/svm-e2e-depth`）
@@ -27,8 +27,8 @@ flowchart LR
 flowchart TB
     D1["Phase 1: 数据修正\nsugar-g1-carrybox (grasp_x=-0.02, z=-0.05, palm_y=-0.027)\n-> import_carrybox_unified -> CarryBoxUnified_DeepGrasp (310/47/31)"] --> P12
 
-    subgraph WM1["Phase 2-3: 151-D SDF 世界模型 + 零渲染器融合解析深度相机"]
-        WM_N["JointWorldModel (151-D + 38-D xi)\n7接触球可微6-DoF箱体SDF (+28D)\n+ 显式动作延迟通道 (+1D)"]
+    subgraph WM1["Phase 2-3: 183-D 全身 15 球 SDF 世界模型 + 零渲染器融合解析深度相机"]
+        WM_N["JointWorldModel (183-D + 38-D xi)\n15接触球可微6-DoF箱体SDF (+60D: 上肢7球+下肢双膝/小腿/前脚掌/脚跟8球)\n+ 显式动作延迟通道 (+1D)"]
         RAY["DynamicBoxDepthCamera (零存图 / dynamic=True 单核编译)\n6-DoF OBB + 3随机干扰箱 + 10肢体胶囊自遮挡\n+ D435i DepthNoise + ±15%箱体尺寸DR + DepthPoseRing(lag 2~3, ZOH 2)"]
         WM_N -->|"每想象步 (robot, box)"| RAY
     end
@@ -75,7 +75,7 @@ flowchart TB
       │   └── CarryBoxUnified_DeepGrasp_test/# 31 test
       ├── scripts/server/train_svm_e2e_depth.sh  # 一键全流程脚本 (stage1/rollout/generator/eval/export/all)
       └── outputs/
-          ├── CarryBox_svm_e2e_depth/       # 正式训练/采样/评测/导出输出
+          ├── CarryBox_svm_e2e_depth_183d/  # 新版 15 球 183-D 正式训练/采样/评测/导出输出
           └── baseline_disturbance_eval/    # 原版 fusion v6.0 箱体扰动对比评测与视频
   ```
 - **EPYC 192 核关键规范**：运行任何 CPU/PyTorch/ONNX 脚本前必须限制 `OMP_NUM_THREADS=4..8` 与 `MKL_NUM_THREADS=4..8`（已写入 `env.sh`），避免 OpenMP 跨核自旋造成 10× 降速。
@@ -128,7 +128,7 @@ flowchart TB
 ### Phase 3–4：世界模型升级与 `Refiner + Depth-Tracker` 单阶段合训
 
 - **核心模块**：
-  - `source/sugar_rl/sugar_rl/supermimic/hoi_task.py`：7 球解析 6-DoF 箱体 SDF（`WM_BOX_SDF_DIM=28` → `151-D`）、可配置 `history_len=10`、`build_pure_proprio_history`（term-major `10×93=930-D`）、`XI_DELAY_DIM=38`。
+  - `source/sugar_rl/sugar_rl/supermimic/hoi_task.py`：15 球全身解析 6-DoF 箱体 SDF（`WM_BOX_SDF_NUM_SPHERES=15`, `WM_BOX_SDF_DIM=60` → **`183-D`**；上肢/胸前 7 球 + 下肢双膝/双小腿/双前脚掌/双脚跟 8 球，零额外 FK）、可配置 `history_len=10`、`build_pure_proprio_history`（term-major `10×93=930-D`）、`XI_DELAY_DIM=38`。
   - `source/sugar_rl/sugar_rl/supermimic/networks.py`：`DepthGoalEncoder`（4 层 Conv2d `1→16→32→64→64` + LayerNorm/SiLU 投影 `128-D` + MLP）、`MultiEncoderDepthPolicy`、`StandaloneDepthTrackerPolicy`（部署 3 输入 `(depth_58x87, cmd_36, proprio_930) → action_29`）。
   - `source/sugar_rl/sugar_rl/supermimic/trainer.py` & `scripts/supermimic/train.py`：`stage="unified_depth"`、`anchor_warmup_iters=450` 后切 50/50 混训 + detached-history Latent BC、每次保存自动导出 `*_depth_tracker.pt` 与 `depth_tracker_latest.pt`。
 - **单测与回归命令**：
@@ -138,7 +138,7 @@ flowchart TB
   ```
 - **正式训练命令（Step A，已封装进 `scripts/server/train_svm_e2e_depth.sh`）**：
   ```bash
-  bash scripts/server/train_svm_e2e_depth.sh stage1 7
+  OUT_ROOT=outputs/CarryBox_svm_e2e_depth_183d bash scripts/server/train_svm_e2e_depth.sh stage1 7
   ```
   等价核心参数：`--task Sugar-G129dof-CarryBox-Refiner --stage unified_depth --policy_arch multi_enc_depth --motion_folder data/CarryBoxUnified_DeepGrasp --num_envs 2048 --wm_batch_size 1024 --policy_batch_size 1024 --history_len 10 --use_box_sdf --use_delay_xi --max_iterations 3001 --wm_warmup_iters 32 --anchor_warmup_iters 450 --anchor_mix_frac 0.50 --latent_bc_weight 0.25 --action_delay_prob 0.50 --action_delay2_prob 0.25 --delay_warmup_iters 600 --depth_lag_min 2 --depth_lag_max 3 --depth_zoh_period 2 --depth_bg_boxes 3 --depth_box_size_rand 0.15 --stand_still_weight 0.8 --stand_still_ratio 0.18 --flat_feet_weight 12.0 --palm_slip_weight 0.35 --cmd_noise_scale 2.0 --save_interval 500 --compile --auto_resume --headless`。
 
@@ -171,8 +171,8 @@ flowchart TB
   MUJOCO_GL=egl python -u tests/test_phase6_e2e_depth.py
   bash scripts/server/train_svm_e2e_depth.sh eval 7
   bash scripts/server/train_svm_e2e_depth.sh export 7
-  # 或一键串联 Step A -> B -> C -> D：
-  bash scripts/server/train_svm_e2e_depth.sh all 7
+  # 或一键串联 Step A -> B -> C -> D（15 球 183-D 全新目录）：
+  OUT_ROOT=outputs/CarryBox_svm_e2e_depth_183d bash scripts/server/train_svm_e2e_depth.sh all 7
   ```
 
 ---

@@ -1,9 +1,9 @@
 # 执行日志与任务追踪（G1 端到端深度感知搬箱）
 
-> **最后更新**：2026-12-24 17:25 (CST)
+> **最后更新**：2026-12-24 19:08 (CST)
 > **服务器工作区**：`airsea@222.210.35.205` → `/home/airsea/users/zhangxingming/sugar-supervisualmimic/fusion`
-> **Git 分支 / 提交**：`feat/svm-e2e-depth` @ `b498626` + 扰动评测器提交
-> **活跃训练会话**：`tmux` 会话 `svm_e2e_depth`（GPU 7，RTX 4090 48 GB；优化后稳态 **`3,100–3,572 FPS`**、`t(w)=1.5s`、`wm_pos=3.0mm`、`wm_obj=0.4mm`、`24.6 GB` 显存余量）
+> **Git 仓库与分支**：`fighting-all-life/SUGAR-supervisualmimic`（`main` / `feat/svm-e2e-depth` vs 原版基线 `v3-carrybox-unified`）
+> **当前状态**：已完成 15 球全身 Box-SDF（`183-D` WM，含双膝/双小腿/双前脚掌/双脚跟下肢探针）升级与全量验证，待用户在 `tmux` 启动新版 `svm_e2e_depth_183d` 全流程训练
 
 ---
 
@@ -18,9 +18,10 @@
 - [x] **Phase 2：零渲染器融合解析深度相机 & 板端预处理**
   - 实现 `depth_camera.py`（相机局部系预变换 + 单核融合 6-DoF OBB + 3 干扰箱 + 10 肢体胶囊 + D435i `DepthNoise` + `DepthPoseRing`）与 `depth_processor.py`（`424×240→58×87` 中位数重采样 + `FrameBuffer`）。
   - `tests/test_depth_camera.py` 全通过：对比 MuJoCo OpenGL `d435_depth` **全局中位误差 `0.56 cm`、目标箱前景中位误差 `0.35 cm`**；RTX 4090 `B=2048` 含噪声渲染耗时 **`4.09 ms`**（优化前 `21.73 ms`，加速 `5.3×`）。
-- [x] **Phase 3–4：151-D SDF 世界模型 + 单阶段统一 `Refiner + Depth-Tracker`**
-  - 升级 `hoi_task.py`（7 球解析箱体 SDF `+28D` → `151-D`、`XI_DELAY_DIM=38`、`history_len=10`）、`replay.py`、`env_bridge.py`、`networks.py`（`DepthGoalEncoder`、`MultiEncoderDepthPolicy`、`StandaloneDepthTrackerPolicy`）、`trainer.py`、`train.py`。
-  - `tests/test_unified_depth_policy.py` 通过；**旧版 30/30 全量回归测试** `tests/test_supermimic_fusion.py` 全通过；真实 **IsaacLab 5-iter 无头冒烟测试**通过（奖励/终止 `0` 偏差、观测对齐误差 `4e-6`、自动导出 `26 MB` 独立 `depth_tracker_latest.pt`）。
+- [x] **Phase 3–4：183-D 全身 15 球 SDF 世界模型 + 单阶段统一 `Refiner + Depth-Tracker`**
+  - 升级 `hoi_task.py`（从初版 7 球 `151-D` 进一步扩展为 **15 球全身解析箱体 SDF `+60D` → `183-D`**：上肢/胸前 7 球 + 下肢双膝/双小腿/双前脚掌/双脚跟 8 球，零额外 FK；`XI_DELAY_DIM=38`、`history_len=10`）、`replay.py`、`env_bridge.py`、`networks.py`（`DepthGoalEncoder`、`MultiEncoderDepthPolicy`、`StandaloneDepthTrackerPolicy`）、`trainer.py`（消除 `151` 硬编码，统一引用 `WM_STATE_FEAT_SDF_DIM`）、`train.py`。
+  - 15 球物理坐标与编译核验通过：`torch.compile(fullgraph=True)` 误差 `2.98e-08`，`B=2048` 耗时仅 `0.410 ms/step`；`SE(2)` 误差 `7.30e-07`；膝/脚触箱负余量与下肢 12 关节反向梯度（`leg_grad=155.35`）正常。
+  - `tests/test_unified_depth_policy.py` 全通过；**旧版 30/30 全量回归测试** `tests/test_supermimic_fusion.py` 全通过；真实 **IsaacLab 5-iter 无头冒烟测试**通过（奖励/终止 `0` 偏差、观测对齐误差 `4e-6`、自动导出 `26 MB` 独立 `depth_tracker_latest.pt`）。
 - [x] **Phase 5：深度 Rollout + 零存储 `Depth Diffusion Generator`**
   - 升级 `play.py`、`process_tracker_rollout.py`（Zarr 仅追加 17 维几何浮点）、`generator_dataset.py`、`generator_state_encoder.py`（4 层 CNN）、`generator.py`（GPU 懒加载实时出深度图、零 `state_dict` 污染）、`sugar_il_wrapper.py`、Hydra 配置。
   - `tests/test_depth_generator.py` 全通过（`loss=1.0122`、CNN 梯度 `47.39`、`predict=(2, 36, 36)`）。
@@ -50,7 +51,8 @@
 
 ## 三、 待办清单（TODO / In-Progress）
 
-- [ ] **监控 GPU 7 `svm_e2e_depth` 训练收敛（Step A：`0..3001` iter）**
+- [ ] **启动并监控 GPU 7 `svm_e2e_depth_183d` 新版 15 球全身 SDF 训练收敛（Step A：`0..3001` iter）**
+  - 先停掉旧版 151-D 会话 `svm_e2e_depth`，以全新目录 `OUT_ROOT=outputs/CarryBox_svm_e2e_depth_183d` 启动全流程（避免 `--auto_resume` 冲突）。
   - 检查 `torch.compile` 完成后稳态 FPS、`wm_pos/wm_obj < 3 mm`、`iter 450` 后 50/50 混训 `lbc` 下降以及 `depth_succ` 追平 `t0_succ`。
   - 核查 `model_500_depth_tracker.pt` ~ `model_3000_depth_tracker.pt` 定期落盘。
 - [ ] **Step B & Step C 验收（深度 Rollout + `Depth Diffusion Generator` 601 epoch）**
@@ -71,3 +73,4 @@
 | 12-24 16:37 | `test_depth_generator.py` 报 CPU/CUDA 设备不匹配 | `Generator.set_normalizer()` 加载 CPU 统计量未自动同步模型设备 | 在 `Generator.set_normalizer()` 内自动 `.to(next(self.parameters()).device)` |
 | 12-24 16:55 | EPYC 192 核上 CPU 单测与 ONNX 导出耗时异常拉长 | 未限制 OpenMP 线程数导致 PyTorch 96+ 核线程自旋争抢 | `env.sh` 与脚本默认设置 `OMP_NUM_THREADS=4..8`、`MKL_NUM_THREADS=4..8`（30 项回归测试降至 ~4 分钟） |
 | 12-24 17:06 | 正式训练 iter 1–2 `t(c)=28~31s`、`t(w)=16~19s` | ① `DepthPoseRing.reset_envs` 按动态 `init_ids.numel()` 触发 `torch.compile` 反复重编译；② 脚本漏加 `--compile` | 深度核改为 `torch.compile(..., dynamic=True)` + `render_now=False` 延迟重置渲染 + 启用 `--compile`（提交 `b498626`） |
+| 12-24 19:00 | 原 7 球箱体 SDF 仅覆盖上肢/胸前，存在下肢踢箱/膝顶箱盲区，且 `trainer.py:534` 硬编码 `151` | 下肢双膝/双小腿/双脚缺少解析箱体 SDF clearance 与法向梯度 | 复用已有 FK 扩展为 15 球全身 SDF（`+60D → 183-D`，`0.410 ms @ B=2048`），`trainer.py` 改引 `WM_STATE_FEAT_SDF_DIM`，30+3 项全测通过 |
