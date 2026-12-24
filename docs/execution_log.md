@@ -1,0 +1,73 @@
+# 执行日志与任务追踪（G1 端到端深度感知搬箱）
+
+> **最后更新**：2026-12-24 17:25 (CST)
+> **服务器工作区**：`airsea@222.210.35.205` → `/home/airsea/users/zhangxingming/sugar-supervisualmimic/fusion`
+> **Git 分支 / 提交**：`feat/svm-e2e-depth` @ `b498626` + 扰动评测器提交
+> **活跃训练会话**：`tmux` 会话 `svm_e2e_depth`（GPU 7，RTX 4090 48 GB；优化后稳态 **`3,100–3,572 FPS`**、`t(w)=1.5s`、`wm_pos=3.0mm`、`wm_obj=0.4mm`、`24.6 GB` 显存余量）
+
+---
+
+## 一、 完成清单（Completed Checklist）
+
+- [x] **服务器隔离环境搭建**
+  - 独立目录 `/home/airsea/users/zhangxingming/sugar-supervisualmimic`，只读软链 `descriptions`，独立 `env.sh` 复用 `yxm_fusion` 并前置隔离 `PYTHONPATH` + `OMP_NUM_THREADS=8`。
+- [x] **Phase 1：深中心抓握数据集生成与物理审计**
+  - 修改 `sugar-g1-carrybox`：`grasp_x_off=-0.020`、`grasp_z_frac=-0.05`、`foot/carry_standoff_x=half_x+0.190`、`palm_offset_y=-0.0270`。
+  - 生成并导入 v5 8-regime + 双侧镜像数据集：`CarryBoxUnified_DeepGrasp`（`310 train` / `47 val` / `31 test`）。
+  - 500 Hz MuJoCo 自由箱物理审计对比原版 `CarryBoxUnified`：**开环抬箱率 `100.0%`（3/3，最高 `0.73 m`） vs 原版 `0.0%`**；`pinch_ratio = 0.83` vs `0.00`；掌心深度深入 `5 cm`（`X=-1.91 cm`）。
+- [x] **Phase 2：零渲染器融合解析深度相机 & 板端预处理**
+  - 实现 `depth_camera.py`（相机局部系预变换 + 单核融合 6-DoF OBB + 3 干扰箱 + 10 肢体胶囊 + D435i `DepthNoise` + `DepthPoseRing`）与 `depth_processor.py`（`424×240→58×87` 中位数重采样 + `FrameBuffer`）。
+  - `tests/test_depth_camera.py` 全通过：对比 MuJoCo OpenGL `d435_depth` **全局中位误差 `0.56 cm`、目标箱前景中位误差 `0.35 cm`**；RTX 4090 `B=2048` 含噪声渲染耗时 **`4.09 ms`**（优化前 `21.73 ms`，加速 `5.3×`）。
+- [x] **Phase 3–4：151-D SDF 世界模型 + 单阶段统一 `Refiner + Depth-Tracker`**
+  - 升级 `hoi_task.py`（7 球解析箱体 SDF `+28D` → `151-D`、`XI_DELAY_DIM=38`、`history_len=10`）、`replay.py`、`env_bridge.py`、`networks.py`（`DepthGoalEncoder`、`MultiEncoderDepthPolicy`、`StandaloneDepthTrackerPolicy`）、`trainer.py`、`train.py`。
+  - `tests/test_unified_depth_policy.py` 通过；**旧版 30/30 全量回归测试** `tests/test_supermimic_fusion.py` 全通过；真实 **IsaacLab 5-iter 无头冒烟测试**通过（奖励/终止 `0` 偏差、观测对齐误差 `4e-6`、自动导出 `26 MB` 独立 `depth_tracker_latest.pt`）。
+- [x] **Phase 5：深度 Rollout + 零存储 `Depth Diffusion Generator`**
+  - 升级 `play.py`、`process_tracker_rollout.py`（Zarr 仅追加 17 维几何浮点）、`generator_dataset.py`、`generator_state_encoder.py`（4 层 CNN）、`generator.py`（GPU 懒加载实时出深度图、零 `state_dict` 污染）、`sugar_il_wrapper.py`、Hydra 配置。
+  - `tests/test_depth_generator.py` 全通过（`loss=1.0122`、CNN 梯度 `47.39`、`predict=(2, 36, 36)`）。
+- [x] **Phase 6：500 Hz MuJoCo 端到端深度评测 + ONNX/TRT8.5 导出 + 板端控制器**
+  - 实现 `eval_depth_e2e_mujoco.py`（`S1~S8` 零位姿估计器/零 FSM）、扩展 `export_policy_onnx.py` / `export_onboard_models.py` / `generator_numpy_runtime.py` / `policy_runtime.py` / `deploy_g1_onboard.py --perception_mode e2e_depth`。
+  - `tests/test_phase6_e2e_depth.py` 全通过：ONNX + TorchScript 导出通过、`NumpyDDIMGeneratorRuntime` 误差 **`2.86e-6`**、Onboard `e2e_depth` 预热通过、500 Hz MuJoCo（`0.88x` 箱体 + 2 干扰箱）闭环跑通。
+- [x] **服务器一键流水线启动与性能热修（提交 `b498626`）**
+  - 创建 `scripts/server/train_svm_e2e_depth.sh` 并在 **GPU 7** `tmux` 会话 `svm_e2e_depth` 启动 Step A→D 全流程；修复动态 batch 重复编译（`dynamic=True` + 延迟 reset 渲染 + `--compile`）。
+  - **实测提速验证（iter 1–5）**：`t(w)` 由 `19.0 s` 骤降至 **`1.5 s`**（**12.7× 提速**），稳态吞吐达 **`3,140–3,572 FPS`**，5 步内 `wm_pos` 降至 `3.0 mm`、`wm_obj` 降至 `0.4 mm`，GPU 7 剩余显存 `24.6 GB`。
+- [x] **原版 `fusion v6.0` 接近期箱体扰动基线评测与 MP4 录制（用于修改前后对比）**
+  - 编写统一扰动对比评测器 `scripts/sim2real/eval_box_disturbance_video.py`（同时支持 `--mode legacy_pose` 与 `--mode e2e_depth`，内置第三视角 + 实时 D435i 深度画中画 + HUD 告警条）。
+  - 评测只读基线权重 `/home/airsea/YXM/fusion/outputs/releases/v6.0-carrybox-sim2real/ckpts/{tracker.pt, generator_54d_v4.ckpt}`：**总通过率 `3/5`**；已生成单场景 MP4 × 5 + 合集视频 [baseline_v6_disturbance_comparison.mp4](file:///C:/Users/Lenovo/.gemini/antigravity/brain/e9b29506-b3cb-42d4-aaa1-3dbd6dad9ab6/baseline_v6_disturbance_comparison.mp4)（`6.3 MB`）与结构化指标 [baseline_v6_disturbance_results.json](file:///C:/Users/Lenovo/.gemini/antigravity/brain/e9b29506-b3cb-42d4-aaa1-3dbd6dad9ab6/baseline_v6_disturbance_results.json)。
+
+---
+
+## 二、 原版 `fusion v6.0` 接近期箱体扰动基线实测结果
+
+| 场景 ID | 扰动设定（G1 走向箱子期间触发） | 结果 | 抬起箱体 | 最终落点误差 | 视觉中位误差 | 故障/现象分析 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`D0_nominal`** | 无扰动（基准对照） | **PASS** | 是 (`0.71m`) | `9.7 cm` | `2.18 cm` | 正常完成搬运并稳态锁存 (`pel_z=0.75m`) |
+| **`D1_lateral_shift`** | 距箱 `0.64m` 时侧推 `+18cm Y, +15°` | **PASS** | 是 (`0.70m`) | `2.5 cm` | `1.72 cm` | 2.5 Hz Generator 重规划成功追上并精准放下 |
+| **`D2_push_back_yaw`** | 距箱 `0.62m` 时后推 `+16cm X, -6cm Y, +25°` | **FAIL** | 是 (`0.72m`) | **`67.8 cm`** | `3.08 cm` | 追上并抱起箱子，但大偏航扰动导致末端**始终抱箱悬空 (`z=0.65m`) 未能放置** |
+| **`D3_double_nudge`** | 连续双推：`+16cm Y/+15°` → `+10cm X/-15cm Y/-20°` | **PASS** | 是 (`0.70m`) | `16.9 cm` | `3.28 cm` | 两次推箱后仍完成搬运，但估计误差与落点误差显著放大 |
+| **`D4_oob_size_clutter`** | `0.88×` 异尺寸箱 + 2 干扰箱 + 侧推 `+14cm Y` | **FAIL** | **否 (`0.12m`)** | **`72.3 cm`** | `2.17 cm` | **仅 `3.4 s` 即触发 `vision_timeout` 中止**——暴露了 `DepthBoxEstimator` 写死尺寸/单箱假设在动态+干扰场景的致命失效 |
+
+---
+
+## 三、 待办清单（TODO / In-Progress）
+
+- [ ] **监控 GPU 7 `svm_e2e_depth` 训练收敛（Step A：`0..3001` iter）**
+  - 检查 `torch.compile` 完成后稳态 FPS、`wm_pos/wm_obj < 3 mm`、`iter 450` 后 50/50 混训 `lbc` 下降以及 `depth_succ` 追平 `t0_succ`。
+  - 核查 `model_500_depth_tracker.pt` ~ `model_3000_depth_tracker.pt` 定期落盘。
+- [ ] **Step B & Step C 验收（深度 Rollout + `Depth Diffusion Generator` 601 epoch）**
+  - 确认 17 浮点 Zarr 成功率与容量（确认无图像膨胀），监控 `Depth Generator` 验证集 `val_loss < 0.005`。
+- [ ] **Step D：修改前后同场景扰动对比验收（新模型 vs 原版 `v6.0`）**
+  - 用完全相同的 `eval_box_disturbance_video.py` 扰动脚本评测训练完成的 `depth_tracker_latest.pt + depth_generator`，生成同视角并排/同场景对比视频与成功率/落点误差对比表。
+- [ ] **板端 ONNX / TensorRT 8.5 打包交付**
+  - 对最终达标权重执行 `export_onboard_models.py` 生成最终 `export_e2e_depth/`（含 `depth_tracker_58x87.onnx`、`depth_gen_obs_encoder.onnx`、`generator_denoiser_step.onnx`、`build_trt85_engines.sh`），准备实机 `deploy_g1_onboard.py --perception_mode e2e_depth` 上机验收。
+
+---
+
+## 四、 关键调试与工程优化记录
+
+| 时间 | 问题现象 | 根因定位 | 修复方案与收益 |
+| :--- | :--- | :--- | :--- |
+| 12-24 14:30 | `DynamicBoxDepthCamera` 初始耗时 `21.73 ms` (`B=2048`) | 逐箱 `torch.bmm` 写回全局显存阻断 Inductor 跨图元融合 | 改为相机系预变换 + 单核融合 `_fused_raycast_scene` + 注册噪声缓冲 → **`4.09 ms` (`5.3×` 提速)** |
+| 12-24 15:15 | `audit_reference_dataset.py` 静态穿模审计报 `hand_pen=36.26 mm` | `left_rubber_hand.STL` 内弯拇指网格固有特征（旧版基线亦为 `34.97 mm`） | 改以 500 Hz MuJoCo 自由箱物理试抓验证：新数据 **100% 抬箱** vs 旧版 **0%** |
+| 12-24 16:37 | `test_depth_generator.py` 报 CPU/CUDA 设备不匹配 | `Generator.set_normalizer()` 加载 CPU 统计量未自动同步模型设备 | 在 `Generator.set_normalizer()` 内自动 `.to(next(self.parameters()).device)` |
+| 12-24 16:55 | EPYC 192 核上 CPU 单测与 ONNX 导出耗时异常拉长 | 未限制 OpenMP 线程数导致 PyTorch 96+ 核线程自旋争抢 | `env.sh` 与脚本默认设置 `OMP_NUM_THREADS=4..8`、`MKL_NUM_THREADS=4..8`（30 项回归测试降至 ~4 分钟） |
+| 12-24 17:06 | 正式训练 iter 1–2 `t(c)=28~31s`、`t(w)=16~19s` | ① `DepthPoseRing.reset_envs` 按动态 `init_ids.numel()` 触发 `torch.compile` 反复重编译；② 脚本漏加 `--compile` | 深度核改为 `torch.compile(..., dynamic=True)` + `render_now=False` 延迟重置渲染 + 启用 `--compile`（提交 `b498626`） |
