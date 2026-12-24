@@ -45,6 +45,7 @@ from .hoi_task import (
     RefFutureWindow,
     TRACKER_OBS_DIM,
     TrackerHistoryState,
+    WM_STATE_FEAT_SDF_DIM,
     XI_DELAY_DIM,
     XI_DIM,
     resolve_task_profile,
@@ -150,7 +151,7 @@ class SuperMimicTrainCfg:
 
     # SuperVisualMimic-style Unified Single-Stage Depth (`stage="unified_depth"`, `policy_arch="multi_enc_depth"`)
     history_len: int = HISTORY_LEN                   # 5 for legacy Tracker, 10 for unified_depth
-    use_box_sdf: bool = False                        # Append 7-sphere analytical 6-DoF box SDF (+28D -> 151D) to WM
+    use_box_sdf: bool = False                        # Append 15-sphere analytical 6-DoF box SDF (+60D -> 183D) to WM
     use_delay_xi: bool = False                       # Append explicit actuator delay level (+1D -> 38D) to WM xi
     depth_feat_dim: int = 128                        # CNN depth embedding dimension
     depth_hidden_dims: tuple[int, ...] = (1024, 512, 256)
@@ -531,7 +532,7 @@ class SuperMimicTrainer:
         self.task.palm_slip_weight = float(self.cfg.palm_slip_weight)
         if self.cfg.use_box_sdf:
             self.task.use_box_sdf = True
-            self.task.wm_state_feat_dim = 151
+            self.task.wm_state_feat_dim = WM_STATE_FEAT_SDF_DIM
         self.task.history_len = max(1, int(self.cfg.history_len))
 
         # Auto-detect Refiner vs Tracker vs Unified-Depth

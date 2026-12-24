@@ -62,8 +62,9 @@ OBJ_DELTA_DIM = 12     # dobj_p_h_res(3) + dobj_theta_b_res(3) + dobj_v_h(3) + d
 DELTA_DIM = ROBOT_DELTA_DIM + OBJ_DELTA_DIM  # 82
 
 WM_STATE_FEAT_DIM = 123  # robot(71) + obj_rel(16) + contact_pts_in_obj(21) + anticol_pts_in_obj(15)
-WM_BOX_SDF_DIM = 28      # 7 key spheres x [clearance_norm(1) + faded_normal_h(3)] to 6-DoF dynamic box
-WM_STATE_FEAT_SDF_DIM = WM_STATE_FEAT_DIM + WM_BOX_SDF_DIM  # 151
+WM_BOX_SDF_NUM_SPHERES = 15  # 7 upper (L/R palm, wrist, forearm, chest) + 8 lower (L/R knee, shin, forefoot, heel)
+WM_BOX_SDF_DIM = 4 * WM_BOX_SDF_NUM_SPHERES  # 60: 15 spheres x [clearance_norm(1) + faded_normal_h(3)] to 6-DoF box
+WM_STATE_FEAT_SDF_DIM = WM_STATE_FEAT_DIM + WM_BOX_SDF_DIM  # 183
 TERM_FEAT_DIM = 9        # [d_anc_pos(1), d_anc_ori(1), ee_err(4), d_obj_pos(1), d_obj_ori(1), ref_anc_z(1)]
 CONTACT_DIM = 5          # [hoi_obj, feet_obj, left_foot_gnd, right_foot_gnd, undesired]
 
@@ -300,11 +301,21 @@ class SugarHOITask:
         dev = fk.default_joint_pos.device
         self._box_half = torch.tensor(box_half_extents, dtype=torch.float32, device=dev)
         self._sdf_sphere_radii = torch.tensor(
-            [0.030, 0.030, 0.035, 0.035, 0.045, 0.045, 0.110],
+            [
+                # Upper body (7): L/R palm, L/R wrist_yaw, L/R forearm midpoint, torso chest
+                0.030, 0.030, 0.035, 0.035, 0.045, 0.045, 0.110,
+                # Lower body (8): L/R knee (patella), L/R shin midpoint, L/R forefoot (toe), L/R heel
+                0.055, 0.055, 0.045, 0.045, 0.028, 0.028, 0.028, 0.028,
+            ],
             dtype=torch.float32,
             device=dev,
         )
         self._chest_local_offset = torch.tensor([0.06, 0.0, 0.08], dtype=torch.float32, device=dev)
+        # Anterior patella cap offset in `*_knee_link` frame (idx [2, 5])
+        self._knee_local_offset = torch.tensor([0.025, 0.0, -0.020], dtype=torch.float32, device=dev)
+        # Forefoot (toe) and heel offsets in `*_ankle_roll_link` frame (idx [3, 6], sole x in [-0.05..+0.12], z=-0.035)
+        self._forefoot_local_offset = torch.tensor([0.092, 0.0, -0.015], dtype=torch.float32, device=dev)
+        self._heel_local_offset = torch.tensor([-0.032, 0.0, -0.015], dtype=torch.float32, device=dev)
         # Left / right inner rubber-palm contact centers relative to wrist_yaw_link (tracked indices [10, 13])
         self._palm_local_offset_from_wrist = torch.tensor(
             [[0.1065, -0.019, 0.0], [0.1065, 0.019, 0.0]],
@@ -331,6 +342,9 @@ class SugarHOITask:
         self._box_half = self._box_half.to(dev)
         self._sdf_sphere_radii = self._sdf_sphere_radii.to(dev)
         self._chest_local_offset = self._chest_local_offset.to(dev)
+        self._knee_local_offset = self._knee_local_offset.to(dev)
+        self._forefoot_local_offset = self._forefoot_local_offset.to(dev)
+        self._heel_local_offset = self._heel_local_offset.to(dev)
         self._palm_local_offset_from_wrist = self._palm_local_offset_from_wrist.to(dev)
         self._box_center_from_palm_mid = self._box_center_from_palm_mid.to(dev)
         self._extra_torque_weights = self._extra_torque_weights.to(dev)
@@ -434,15 +448,17 @@ class SugarHOITask:
         R_h_inv: Tensor,
         reach: float = 0.25,
     ) -> Tensor:
-        """Differentiable 7-sphere analytical OBB SDF `(B, 28)` adapted from SuperVisualMimic `TerrainProbe`.
+        """Differentiable 15-sphere analytical OBB SDF `(B, 60)` adapted from SuperVisualMimic `TerrainProbe`.
 
-        Spheres: L/R rubber palm, L/R wrist_yaw, L/R forearm midpoints, and torso chest.
+        Upper body (7): L/R rubber palm, L/R wrist_yaw, L/R forearm midpoints, torso chest.
+        Lower body (8): L/R knee (patella), L/R shin midpoints, L/R forefoot (toe), L/R heel.
         Returns `[clearance / reach (1), faded_outward_normal_in_heading_frame (3)]` per sphere.
         """
         B = obj_pos.shape[0]
         tp = fk_res.tracked_pos_w
         tm = fk_res.tracked_rotmat_w
 
+        # Upper-body probes (7)
         palm_off = self._palm_local_offset_from_wrist.to(obj_pos.device).unsqueeze(0)
         palms_w = tp[:, [10, 13]] + mat_vec(tm[:, [10, 13]], palm_off)       # (B, 2, 3)
         wrists_w = tp[:, [10, 13]]                                           # (B, 2, 3)
@@ -450,29 +466,40 @@ class SugarHOITask:
         chest_off = self._chest_local_offset.to(obj_pos.device).unsqueeze(0).expand(B, -1)
         chest_w = (fk_res.anchor_pos_w + mat_vec(fk_res.anchor_rotmat_w, chest_off)).unsqueeze(1)  # (B, 1, 3)
 
-        centers_w = torch.cat([palms_w, wrists_w, forearms_w, chest_w], dim=1)  # (B, 7, 3)
-        p_loc = mat_t_vec(R_obj.unsqueeze(1), centers_w - obj_pos.unsqueeze(1))  # (B, 7, 3)
+        # Lower-body probes (8): reuse already-computed knee [2, 5] & ankle_roll [3, 6] FK (zero extra FK)
+        knee_off = self._knee_local_offset.to(obj_pos.device).view(1, 1, 3)
+        knees_w = tp[:, [2, 5]] + mat_vec(tm[:, [2, 5]], knee_off)           # (B, 2, 3)
+        shins_w = 0.5 * (tp[:, [2, 5]] + tp[:, [3, 6]])                      # (B, 2, 3)
+        forefoot_off = self._forefoot_local_offset.to(obj_pos.device).view(1, 1, 3)
+        forefeet_w = tp[:, [3, 6]] + mat_vec(tm[:, [3, 6]], forefoot_off)    # (B, 2, 3)
+        heel_off = self._heel_local_offset.to(obj_pos.device).view(1, 1, 3)
+        heels_w = tp[:, [3, 6]] + mat_vec(tm[:, [3, 6]], heel_off)           # (B, 2, 3)
+
+        centers_w = torch.cat(
+            [palms_w, wrists_w, forearms_w, chest_w, knees_w, shins_w, forefeet_w, heels_w], dim=1
+        )  # (B, 15, 3)
+        p_loc = mat_t_vec(R_obj.unsqueeze(1), centers_w - obj_pos.unsqueeze(1))  # (B, 15, 3)
 
         h = self._box_half.to(obj_pos.device).view(1, 1, 3)
-        radii = self._sdf_sphere_radii.to(obj_pos.device).view(1, 7)
-        q = p_loc.abs() - h                                                  # (B, 7, 3)
+        radii = self._sdf_sphere_radii.to(obj_pos.device).view(1, WM_BOX_SDF_NUM_SPHERES)
+        q = p_loc.abs() - h                                                  # (B, 15, 3)
         q_pos = q.clamp_min(0.0)
-        d_out = torch.sqrt((q_pos * q_pos).sum(dim=-1) + 1e-12)              # (B, 7) NaN-safe at 0
+        d_out = torch.sqrt((q_pos * q_pos).sum(dim=-1) + 1e-12)              # (B, 15) NaN-safe at 0
         q_max, q_argmax = q.max(dim=-1)
         d_in = q_max.clamp_max(0.0)
-        sdf = d_out + d_in - radii                                           # (B, 7)
+        sdf = d_out + d_in - radii                                           # (B, 15)
 
         signs = torch.where(p_loc >= 0.0, 1.0, -1.0)
         n_out = signs * q_pos / torch.sqrt((q_pos * q_pos).sum(dim=-1, keepdim=True) + 1e-8)
         n_in = signs * F.one_hot(q_argmax, num_classes=3).to(dtype=p_loc.dtype)
-        n_loc = torch.where((q_max > 0.0).unsqueeze(-1), n_out, n_in)        # (B, 7, 3)
+        n_loc = torch.where((q_max > 0.0).unsqueeze(-1), n_out, n_in)        # (B, 15, 3)
 
         R_h_obj = mat_mul(R_h_inv, R_obj)                                    # (B, 3, 3)
-        n_h = mat_vec(R_h_obj.unsqueeze(1), n_loc)                           # (B, 7, 3)
+        n_h = mat_vec(R_h_obj.unsqueeze(1), n_loc)                           # (B, 15, 3)
 
         inv_r = 1.0 / float(reach)
-        c_norm = (sdf * inv_r).clamp(-1.0, 1.0).unsqueeze(-1)                # (B, 7, 1)
-        fade = (1.0 - sdf.clamp(0.0, float(reach)) * inv_r).unsqueeze(-1)    # (B, 7, 1)
+        c_norm = (sdf * inv_r).clamp(-1.0, 1.0).unsqueeze(-1)                # (B, 15, 1)
+        fade = (1.0 - sdf.clamp(0.0, float(reach)) * inv_r).unsqueeze(-1)    # (B, 15, 1)
         return torch.cat([c_norm, n_h * fade], dim=-1).reshape(B, WM_BOX_SDF_DIM)
 
     def state_features(
@@ -481,7 +508,7 @@ class SugarHOITask:
         fk_res: FKResult | None = None,
         obj_rotmat_w: Tensor | None = None,
     ) -> Tensor:
-        """Extract 123-D (or 151-D with `use_box_sdf=True`) SE(2)-invariant feature vector for `JointWorldModel`."""
+        """Extract 123-D (or 183-D with `use_box_sdf=True`) SE(2)-invariant feature vector for `JointWorldModel`."""
         if fk_res is None:
             fk_res = self.run_fk(s_flat, with_quat=False, with_anchor_quat=False)
         (

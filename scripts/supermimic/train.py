@@ -92,7 +92,7 @@ parser.add_argument(
     help="Training stage override ('unified_depth' merges Stage 1 Refiner + Stage 3 Depth Tracker).",
 )
 parser.add_argument("--history_len", type=int, default=5, help="Proprioception history window length (10 for unified_depth).")
-parser.add_argument("--use_box_sdf", action="store_true", default=False, help="Enable 7-sphere analytical 6-DoF box SDF (+28D) in WM.")
+parser.add_argument("--use_box_sdf", action="store_true", default=False, help="Enable 15-sphere full-body analytical 6-DoF box SDF (+60D -> 183D) in WM.")
 parser.add_argument("--use_delay_xi", action="store_true", default=False, help="Enable explicit actuator delay channel (+1D) in WM xi.")
 parser.add_argument("--depth_feat_dim", type=int, default=128, help="Depth CNN feature dimension for unified_depth.")
 parser.add_argument("--depth_hidden", type=str, default="1024,512,256", help="DepthGoalEncoder MLP hidden widths.")

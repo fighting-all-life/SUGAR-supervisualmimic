@@ -4,6 +4,7 @@ Phase 4 (SuperVisualMimic Unified Anchor+Depth Policy & Trainer).
 
 from __future__ import annotations
 
+import math
 import pathlib
 import sys
 import tempfile
@@ -54,34 +55,68 @@ def _make_dummy_state(B: int, fk: FastTreeKinematics, device: torch.device) -> t
     return SugarHOITask.pack_state(rp, rq, q, rv, rw, qd, op, oq, ov, ow)
 
 
-def test_1_box_sdf_and_wm_151_xi38() -> None:
+def test_1_box_sdf_and_wm_183_xi38() -> None:
     fk = FastTreeKinematics(env_joint_names=G1_29DOF_SDK_JOINT_NAMES, device=DEVICE)
     task = SugarHOITask(fk, "CarryBox", use_box_sdf=True, history_len=10)
-    assert task.wm_state_feat_dim == WM_STATE_FEAT_SDF_DIM == 151
+    assert task.wm_state_feat_dim == WM_STATE_FEAT_SDF_DIM == 183
 
     B = 8
     s = _make_dummy_state(B, fk, DEVICE).requires_grad_(True)
-    # Put box right on palm / inside surface for half batch to stress-test zero-distance gradient safety!
+    # Put box right on wrist/knee/forefoot for slices of batch to stress-test zero-distance gradient safety!
     fk0 = task.run_fk(s.detach(), with_quat=False, with_anchor_quat=False)
-    s_mod = s.clone()
     s_mod_val = s.detach().clone()
-    s_mod_val[:4, 71:74] = fk0.tracked_pos_w[:4, 10]  # Exact overlap with left wrist_yaw
+    s_mod_val[:2, 71:74] = fk0.tracked_pos_w[:2, 10]   # Exact overlap with left wrist_yaw
+    s_mod_val[2:4, 71:74] = fk0.tracked_pos_w[2:4, 2]  # Exact overlap with left knee
+    s_mod_val[4:6, 71:74] = fk0.tracked_pos_w[4:6, 3]  # Exact overlap with left ankle/foot
     s_mod = s_mod_val.requires_grad_(True)
 
     feat = task.state_features(s_mod)
-    assert feat.shape == (B, 151), f"Expected (8, 151), got {tuple(feat.shape)}"
+    assert feat.shape == (B, 183), f"Expected (8, 183), got {tuple(feat.shape)}"
     assert torch.isfinite(feat).all(), "Non-finite WM SDF features!"
+
+    # Verify lower-body probes (indices 7..14: knee, shin, forefoot, heel) react to box proximity and are SE(2)-invariant
+    sdf_feat = feat[:, 123:].view(B, 15, 4)
+    # Slice [2:4] has box on left knee -> left knee probe (idx 7) clearance must be negative (penetration)
+    assert (sdf_feat[2:4, 7, 0] < 0.0).all(), f"Expected negative knee clearance, got {sdf_feat[2:4, 7, 0]}"
+    # Slice [4:6] has box on left ankle -> left forefoot (idx 11) and heel (idx 13) clearance must be negative
+    assert (sdf_feat[4:6, 11, 0] < 0.0).all(), f"Expected negative forefoot clearance, got {sdf_feat[4:6, 11, 0]}"
+    assert (sdf_feat[4:6, 13, 0] < 0.0).all(), f"Expected negative heel clearance, got {sdf_feat[4:6, 13, 0]}"
+
+    # Check exact SE(2) invariance (arbitrary XY translation + yaw rotation of robot & box together)
+    with torch.no_grad():
+        s_se2 = s_mod_val.clone()
+        dyaw = 1.234
+        c, sn = math.cos(dyaw), math.sin(dyaw)
+        R_z = torch.tensor([[c, -sn, 0.0], [sn, c, 0.0], [0.0, 0.0, 1.0]], device=DEVICE)
+        q_z = torch.tensor([[math.cos(0.5 * dyaw), 0.0, 0.0, math.sin(0.5 * dyaw)]], device=DEVICE).expand(B, -1)
+        shift = torch.tensor([[2.5, -1.7, 0.0]], device=DEVICE)
+        from sugar_rl.supermimic.rotations import quat_mul
+        s_se2[:, 0:3] = (s_se2[:, 0:3] @ R_z.T) + shift
+        s_se2[:, 3:7] = quat_mul(q_z, s_se2[:, 3:7])
+        s_se2[:, 36:39] = s_se2[:, 36:39] @ R_z.T
+        s_se2[:, 39:42] = s_se2[:, 39:42] @ R_z.T
+        s_se2[:, 71:74] = (s_se2[:, 71:74] @ R_z.T) + shift
+        s_se2[:, 74:78] = quat_mul(q_z, s_se2[:, 74:78])
+        s_se2[:, 78:81] = s_se2[:, 78:81] @ R_z.T
+        s_se2[:, 81:84] = s_se2[:, 81:84] @ R_z.T
+        feat_se2 = task.state_features(s_se2)
+        se2_err = (feat.detach() - feat_se2).abs().max().item()
+        assert se2_err < 1e-4, f"15-sphere Box SDF broke SE(2) invariance! max_err={se2_err}"
+
     feat.sum().backward()
     assert s_mod.grad is not None and torch.isfinite(s_mod.grad).all(), "NaN gradient in 6-DoF box SDF!"
+    # Confirm non-zero gradient flows into leg joints (hip/knee/ankle, indices 7..19 in s_flat)
+    leg_grad_norm = s_mod.grad[:, 7:19].abs().sum().item()
+    assert leg_grad_norm > 0.0, f"Expected non-zero SDF gradient on leg joints, got {leg_grad_norm}"
 
-    wm = JointWorldModel(state_feat_dim=151, xi_dim=XI_DELAY_DIM).to(DEVICE)
+    wm = JointWorldModel(state_feat_dim=WM_STATE_FEAT_SDF_DIM, xi_dim=XI_DELAY_DIM).to(DEVICE)
     act = torch.randn(B, 29, device=DEVICE) * 0.1
     xi38 = torch.zeros(B, XI_DELAY_DIM, device=DEVICE)
     xi38[:, 37] = 0.5
     s_next, c_logits = wm.step(task, s_mod.detach(), act, xi38, prev_raw_action=act)
     assert s_next.shape == (B, SDIM) and c_logits.shape == (B, CONTACT_DIM)
     assert torch.isfinite(s_next).all() and torch.isfinite(c_logits).all()
-    print("[PASS] Test 1: 7-sphere analytical 6-DoF Box SDF (151-D) + Delay xi (38-D) + WM NaN-free grads")
+    print(f"[PASS] Test 1: 15-sphere full-body Box SDF (183-D, SE2_err={se2_err:.2e}, leg_grad={leg_grad_norm:.2f}) + Delay xi (38-D)")
 
 
 def test_2_multi_encoder_latent_bc_isolation_and_onnx() -> None:
@@ -354,7 +389,7 @@ def test_3_unified_trainer_e2e_and_checkpoint() -> None:
 
 
 if __name__ == "__main__":
-    test_1_box_sdf_and_wm_151_xi38()
+    test_1_box_sdf_and_wm_183_xi38()
     test_2_multi_encoder_latent_bc_isolation_and_onnx()
     test_3_unified_trainer_e2e_and_checkpoint()
     print("=== ALL UNIFIED DEPTH POLICY TESTS PASSED ===")
