@@ -31,17 +31,29 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
+from .depth_camera import (
+    DepthNoiseCfg,
+    DepthPoseRing,
+    DynamicBoxDepthCamera,
+    G1DepthCameraCfg,
+    extract_g1_capsules_from_fk,
+)
 from .hoi_task import (
+    HISTORY_LEN,
     PRIVILEGED_OBS_DIM,
     RefFrame,
     RefFutureWindow,
     TRACKER_OBS_DIM,
     TrackerHistoryState,
+    XI_DELAY_DIM,
+    XI_DIM,
     resolve_task_profile,
 )
 from .networks import (
     EncDecSuperMimicPolicy,
     JointWorldModel,
+    MultiEncoderDepthPolicy,
+    StandaloneDepthTrackerPolicy,
     SuperMimicCritic,
     SuperMimicPolicy,
 )
@@ -135,6 +147,24 @@ class SuperMimicTrainCfg:
     bc_init_coef: float = 1.0
     bc_min_coef: float = 0.0
     bc_anneal_iters: int = 3500                      # Reaches bc_min_coef=0.0 at 70% of standard 5001-iter run
+
+    # SuperVisualMimic-style Unified Single-Stage Depth (`stage="unified_depth"`, `policy_arch="multi_enc_depth"`)
+    history_len: int = HISTORY_LEN                   # 5 for legacy Tracker, 10 for unified_depth
+    use_box_sdf: bool = False                        # Append 7-sphere analytical 6-DoF box SDF (+28D -> 151D) to WM
+    use_delay_xi: bool = False                       # Append explicit actuator delay level (+1D -> 38D) to WM xi
+    depth_feat_dim: int = 128                        # CNN depth embedding dimension
+    depth_hidden_dims: tuple[int, ...] = (1024, 512, 256)
+    anchor_warmup_iters: int = 450                   # Initial 100% Anchor warmup before 50/50 Anchor+Depth mix
+    anchor_mix_frac: float = 0.50                    # Fraction of envs using AnchorEncoder after warmup
+    latent_bc_weight: float = 0.25                   # ||z_depth - sg(z_anchor)||^2 weight on depth slice
+    depth_lag_min: int = 2                           # Minimum D435i transport lag in 50Hz steps (40ms)
+    depth_lag_max: int = 3                           # Maximum D435i transport lag in 50Hz steps (60ms)
+    depth_zoh_period: int = 2                        # Camera refresh cadence (2 = 25Hz ZOH)
+    depth_bg_boxes: int = 3                          # Random clutter boxes in analytical depth camera
+    depth_box_size_rand: float = 0.15                # +-15% target box size randomization in depth camera
+    depth_noise_enabled: bool = True                 # Enable realistic D435i Sobel/hole/Gaussian noise
+    depth_sees_robot: bool = True                    # Render G1 10-limb self-occlusion capsules in depth
+    compile_depth_camera: bool = True                # Compile fused analytical ray-cast + noise kernels
 
     # Checkpointing, compilation & 2-GPU async Actor-Learner pipeline
     max_grad_norm: float = 1.0
@@ -297,7 +327,7 @@ def _build_optimizer(
         if isinstance(sub, nn.Module):
             for p in sub.parameters():
                 excluded_ids.add(id(p))
-    for seq_attr in ("backbone", "encoder", "decoder", "trunk"):
+    for seq_attr in ("backbone", "encoder", "decoder", "trunk", "anchor_encoder", "shared_decoder"):
         seq = getattr(module, seq_attr, None)
         if isinstance(seq, nn.Sequential) and len(seq) > 0:
             # Exclude first input projection (`seq[0]`) and final linear head if `seq[-1]` is `nn.Linear`
@@ -305,6 +335,20 @@ def _build_optimizer(
                 excluded_ids.add(id(p))
             if isinstance(seq[-1], nn.Linear):
                 for p in seq[-1].parameters():
+                    excluded_ids.add(id(p))
+    depth_enc = getattr(module, "depth_encoder", None)
+    if depth_enc is not None:
+        for sub_name in ("cnn", "depth_proj"):
+            sub = getattr(depth_enc, sub_name, None)
+            if isinstance(sub, nn.Module):
+                for p in sub.parameters():
+                    excluded_ids.add(id(p))
+        d_mlp = getattr(depth_enc, "mlp", None)
+        if isinstance(d_mlp, nn.Sequential) and len(d_mlp) > 0:
+            for p in d_mlp[0].parameters():
+                excluded_ids.add(id(p))
+            if isinstance(d_mlp[-1], nn.Linear):
+                for p in d_mlp[-1].parameters():
                     excluded_ids.add(id(p))
 
     muon_params: list[nn.Parameter] = []
@@ -344,23 +388,62 @@ def _compat_policy_state_dict(
 
 def load_supermimic_policy(
     ckpt_path: str | Path, device: torch.device | str = "cuda"
-) -> SuperMimicPolicy | EncDecSuperMimicPolicy:
-    """Load a self-contained v2 (`SuperMimicPolicy`) or v3 (`EncDecSuperMimicPolicy`) checkpoint."""
+) -> SuperMimicPolicy | EncDecSuperMimicPolicy | MultiEncoderDepthPolicy | StandaloneDepthTrackerPolicy:
+    """Load a self-contained v2 (`SuperMimicPolicy`), v3 (`EncDecSuperMimicPolicy`),
+    unified (`MultiEncoderDepthPolicy`), or standalone (`StandaloneDepthTrackerPolicy`) checkpoint.
+    """
     payload = torch.load(str(ckpt_path), map_location=device, weights_only=False)
     if not isinstance(payload, dict) or "policy_state_dict" not in payload:
         raise ValueError(
             f"Checkpoint '{ckpt_path}' is not a SuperMimic checkpoint (missing 'policy_state_dict')."
         )
     clean_sd = _strip_compiled_prefix(payload["policy_state_dict"])
-    inferred_arch = "enc_dec" if any(k.startswith("encoder.") for k in clean_sd) else "mlp"
+    if any(k.startswith("anchor_encoder.") for k in clean_sd):
+        inferred_arch = "multi_enc_depth"
+    elif any(k.startswith("depth_encoder.") for k in clean_sd):
+        inferred_arch = "depth_tracker"
+    elif any(k.startswith("encoder.") for k in clean_sd):
+        inferred_arch = "enc_dec"
+    else:
+        inferred_arch = "mlp"
     arch = str(payload.get("policy_arch", inferred_arch)).lower()
     has_mask = any(k.endswith("residual_mask") for k in clean_sd)
     legs_res = bool(payload.get("legs_use_residual", not has_mask))
 
-    if arch == "enc_dec":
+    if arch == "multi_enc_depth":
+        policy: nn.Module = MultiEncoderDepthPolicy(
+            priv_obs_dim=int(payload.get("obs_dim", PRIVILEGED_OBS_DIM)),
+            cmd_dim=int(payload.get("cmd_dim", 36)),
+            history_len=int(payload.get("history_len", 10)),
+            action_dim=int(payload.get("action_dim", 29)),
+            depth_shape=tuple(payload.get("depth_shape", (58, 87))),
+            depth_feat_dim=int(payload.get("depth_feat_dim", 128)),
+            latent_dim=int(payload.get("latent_dim", 32)),
+            anchor_hidden_dims=tuple(payload.get("anchor_hidden_dims", (2048, 1024, 512, 256))),
+            depth_hidden_dims=tuple(payload.get("depth_hidden_dims", (1024, 512, 256))),
+            dec_hidden_dims=tuple(payload.get("dec_hidden_dims", payload.get("hidden_dims", (2048, 1024, 512, 256)))),
+            use_ref_residual=bool(payload.get("use_ref_residual", False)),
+            joint_names=payload.get("joint_names"),
+            legs_use_residual=legs_res,
+        ).to(device)
+    elif arch == "depth_tracker":
+        policy = StandaloneDepthTrackerPolicy(
+            cmd_dim=int(payload.get("cmd_dim", 36)),
+            history_len=int(payload.get("history_len", 10)),
+            action_dim=int(payload.get("action_dim", 29)),
+            depth_shape=tuple(payload.get("depth_shape", (58, 87))),
+            depth_feat_dim=int(payload.get("depth_feat_dim", 128)),
+            latent_dim=int(payload.get("latent_dim", 32)),
+            depth_hidden_dims=tuple(payload.get("depth_hidden_dims", (1024, 512, 256))),
+            dec_hidden_dims=tuple(payload.get("dec_hidden_dims", payload.get("hidden_dims", (2048, 1024, 512, 256)))),
+            use_ref_residual=bool(payload.get("use_ref_residual", False)),
+            joint_names=payload.get("joint_names"),
+            legs_use_residual=legs_res,
+        ).to(device)
+    elif arch == "enc_dec":
         enc_dims = tuple(payload.get("enc_hidden_dims", payload.get("hidden_dims", (2048, 1024, 512, 256))))
         dec_dims = tuple(payload.get("dec_hidden_dims", payload.get("hidden_dims", (2048, 1024, 512, 256))))
-        policy: SuperMimicPolicy | EncDecSuperMimicPolicy = EncDecSuperMimicPolicy(
+        policy = EncDecSuperMimicPolicy(
             obs_dim=int(payload["obs_dim"]),
             action_dim=int(payload.get("action_dim", 29)),
             goal_dim=payload.get("goal_dim"),
@@ -387,7 +470,7 @@ def load_supermimic_policy(
     policy.eval()
     for p in policy.parameters():
         p.requires_grad_(False)
-    return policy
+    return policy  # type: ignore[return-value]
 
 
 def _freeze_params(module: nn.Module, freeze: bool) -> None:
@@ -446,11 +529,17 @@ class SuperMimicTrainer:
         self.task.flat_feet_weight = float(self.cfg.flat_feet_weight)
         self.task.cmd_noise_scale = float(self.cfg.cmd_noise_scale)
         self.task.palm_slip_weight = float(self.cfg.palm_slip_weight)
+        if self.cfg.use_box_sdf:
+            self.task.use_box_sdf = True
+            self.task.wm_state_feat_dim = 151
+        self.task.history_len = max(1, int(self.cfg.history_len))
 
-        # Auto-detect Refiner vs Tracker strictly from policy observation dimension
+        # Auto-detect Refiner vs Tracker vs Unified-Depth
         obs_policy_sample = bridge.current_obs_dict["policy"]
         policy_obs_dim = int(obs_policy_sample.shape[-1])
-        if self.cfg.stage == "auto":
+        if str(self.cfg.policy_arch).lower() == "multi_enc_depth" or self.cfg.stage == "unified_depth":
+            self.stage = "unified_depth"
+        elif self.cfg.stage == "auto":
             if policy_obs_dim == TRACKER_OBS_DIM:
                 self.stage = "tracker"
             elif policy_obs_dim == PRIVILEGED_OBS_DIM:
@@ -483,10 +572,37 @@ class SuperMimicTrainer:
         self.joint_weights = self.fk.compute_joint_weights().to(self.device)
 
         # Build World Model on Actor GPU (`self.device`), and Policy + Critic on Learner GPU (`self.learner_device`)
-        self._raw_world_model = JointWorldModel(hidden_dims=self.cfg.wm_hidden_dims).to(self.device)
+        self._xi_dim = XI_DELAY_DIM if self.cfg.use_delay_xi else XI_DIM
+        self._raw_world_model = JointWorldModel(
+            state_feat_dim=self.task.wm_state_feat_dim,
+            xi_dim=self._xi_dim,
+            hidden_dims=self.cfg.wm_hidden_dims,
+        ).to(self.device)
         pol_arch = str(self.cfg.policy_arch).lower()
-        if pol_arch == "enc_dec":
-            self._raw_policy: SuperMimicPolicy | EncDecSuperMimicPolicy = EncDecSuperMimicPolicy(
+        if self.stage == "unified_depth":
+            pol_arch = "multi_enc_depth"
+            self.cfg.policy_arch = "multi_enc_depth"
+        if pol_arch == "multi_enc_depth":
+            self._raw_policy: nn.Module = MultiEncoderDepthPolicy(
+                priv_obs_dim=PRIVILEGED_OBS_DIM,
+                cmd_dim=36,
+                history_len=self.cfg.history_len,
+                action_dim=29,
+                depth_shape=(58, 87),
+                depth_feat_dim=self.cfg.depth_feat_dim,
+                latent_dim=self.cfg.actor_latent_dim,
+                anchor_hidden_dims=self.cfg.actor_hidden_dims,
+                depth_hidden_dims=self.cfg.depth_hidden_dims,
+                dec_hidden_dims=self.cfg.actor_hidden_dims,
+                default_joint_pos=self.fk.default_joint_pos,
+                action_scale=self.fk.action_scale,
+                use_ref_residual=self.cfg.use_ref_residual,
+                joint_names=self.fk.env_joint_names,
+                legs_use_residual=self.cfg.legs_use_residual,
+                init_std=self.cfg.init_noise_std,
+            ).to(self.learner_device)
+        elif pol_arch == "enc_dec":
+            self._raw_policy = EncDecSuperMimicPolicy(
                 obs_dim=policy_obs_dim,
                 action_dim=29,
                 latent_dim=self.cfg.actor_latent_dim,
@@ -512,7 +628,10 @@ class SuperMimicTrainer:
                 init_std=self.cfg.init_noise_std,
             ).to(self.learner_device)
         else:
-            raise ValueError(f"Unsupported policy_arch='{self.cfg.policy_arch}' (expected 'enc_dec' or 'mlp').")
+            raise ValueError(
+                f"Unsupported policy_arch='{self.cfg.policy_arch}' "
+                "(expected 'multi_enc_depth', 'enc_dec', or 'mlp')."
+            )
         self._raw_critic = SuperMimicCritic(
             obs_dim=critic_obs_dim,
             hidden_dims=self.cfg.critic_hidden_dims,
@@ -637,9 +756,58 @@ class SuperMimicTrainer:
         self.replay = HOIReplayBuffer(
             capacity=self.cfg.replay_capacity,
             num_envs=self.num_envs,
+            xi_dim=self._xi_dim,
             device=self.device,
         )
-        self.replay.set_env_xi(self.bridge.extract_xi())
+        raw_xi = self.bridge.extract_xi().to(self.device)
+        if raw_xi.shape[-1] < self._xi_dim:
+            pad = torch.zeros((raw_xi.shape[0], self._xi_dim - raw_xi.shape[-1]), dtype=raw_xi.dtype, device=self.device)
+            raw_xi = torch.cat([raw_xi, pad], dim=-1)
+        elif raw_xi.shape[-1] > self._xi_dim:
+            raw_xi = raw_xi[:, : self._xi_dim]
+        self.replay.set_env_xi(raw_xi)
+
+        # Analytical D435i depth cameras & Actor proprio/depth rings for `unified_depth`
+        self._actor_depth_cam: DynamicBoxDepthCamera | None = None
+        self._learner_depth_cam: DynamicBoxDepthCamera | None = None
+        self._actor_depth_ring: DepthPoseRing | None = None
+        self._actor_depth_ctx: Any = None
+        self._actor_hist_states: Tensor | None = None
+        self._actor_hist_actions: Tensor | None = None
+        self._actor_hist_ready: Tensor | None = None
+        if self.stage == "unified_depth":
+            cam_cfg = G1DepthCameraCfg(
+                sees_robot=bool(self.cfg.depth_sees_robot),
+                num_bg_boxes=int(self.cfg.depth_bg_boxes),
+                box_size_rand_scale=float(self.cfg.depth_box_size_rand),
+                noise=DepthNoiseCfg(enabled=bool(self.cfg.depth_noise_enabled)),
+            )
+            use_comp = bool(self.cfg.compile_depth_camera) and (self.device.type == "cuda") and _has_triton()
+            self._actor_depth_cam = DynamicBoxDepthCamera(cam_cfg, compile_kernels=use_comp).to(self.device)
+            if self.pipeline_active:
+                self._learner_depth_cam = DynamicBoxDepthCamera(cam_cfg, compile_kernels=use_comp).to(
+                    self.learner_device
+                )
+            else:
+                self._learner_depth_cam = self._actor_depth_cam
+            self._actor_depth_ring = DepthPoseRing(
+                self.num_envs,
+                self._actor_depth_cam,
+                lag_min=self.cfg.depth_lag_min,
+                lag_max=self.cfg.depth_lag_max,
+                zoh_period=self.cfg.depth_zoh_period,
+                device=self.device,
+            )
+            self._actor_depth_ctx = self._actor_depth_cam.sample_episode_context(
+                self.num_envs, device=self.device
+            )
+            self._actor_hist_states = torch.zeros(
+                (self.num_envs, self.cfg.history_len, 84), dtype=torch.float32, device=self.device
+            )
+            self._actor_hist_actions = torch.zeros(
+                (self.num_envs, self.cfg.history_len, 29), dtype=torch.float32, device=self.device
+            )
+            self._actor_hist_ready = torch.zeros((self.num_envs,), dtype=torch.bool, device=self.device)
 
         # Bind Actor-side (`self.device`) & Learner-side (`self.learner_device`) execution contexts:
         # zero extra allocation when `pipeline=False`; isolated double-buffered replicas when `pipeline=True`.
@@ -659,6 +827,7 @@ class SuperMimicTrainer:
             self._learner_replay = HOIReplayBuffer(
                 capacity=self.cfg.replay_capacity,
                 num_envs=self.num_envs,
+                xi_dim=self._xi_dim,
                 device=self.learner_device,
             )
             self._learner_replay.set_env_xi(self.replay.env_xi.to(self.learner_device))
@@ -757,9 +926,17 @@ class SuperMimicTrainer:
             p_ema.lerp_(p_live, 1.0 - d)
         self._sync_ema_buffers()
 
+    def current_anchor_frac(self, iteration: int) -> float:
+        """Return fraction of envs/batch driven by `AnchorEncoder` (`1.0` during warmup, else `anchor_mix_frac`)."""
+        if self.stage != "unified_depth":
+            return 1.0
+        if int(iteration) < int(self.cfg.anchor_warmup_iters):
+            return 1.0
+        return max(0.0, min(1.0, float(self.cfg.anchor_mix_frac)))
+
     def current_delay_probs(self, iteration: int) -> tuple[float, float]:
         """Return causal 1-step & 2-step delay probs, with optional linear ramp over `delay_warmup_iters`."""
-        if self.stage != "tracker":
+        if self.stage not in ("tracker", "unified_depth"):
             return 0.0, 0.0
         p1 = float(self.cfg.action_delay_prob)
         p2 = float(self.cfg.action_delay2_prob)
@@ -919,6 +1096,18 @@ class SuperMimicTrainer:
         proxy_done = torch.zeros((), device=self.device)
         proxy_succ = torch.zeros((), device=self.device)
         proxy_prog = torch.zeros((), device=self.device)
+        is_unified_depth = self.stage == "unified_depth"
+        anchor_frac_cur = self.current_anchor_frac(iteration) if is_unified_depth else 1.0
+        anchor_n_cur = int(round(N * anchor_frac_cur)) if is_unified_depth else N
+        depth_env_mask = (self._env_index_vec >= anchor_n_cur) if (is_unified_depth and anchor_n_cur < N) else None
+        depth_det_n = max(1, int(round((N - anchor_n_cur) * self.cfg.collect_det_frac))) if (is_unified_depth and anchor_n_cur < N) else 0
+        is_depth_det = (
+            (self._env_index_vec >= anchor_n_cur) & (self._env_index_vec < (anchor_n_cur + depth_det_n))
+            if depth_det_n > 0
+            else None
+        )
+        depth_proxy_done = torch.zeros((), device=self.device)
+        depth_proxy_succ = torch.zeros((), device=self.device)
         log_sums: dict[str, Tensor] = {}
         log_counts: dict[str, int] = {}
 
@@ -932,28 +1121,138 @@ class SuperMimicTrainer:
             m_id, t_step = self.bridge.get_motion_cursor()
             feet_air = get_air_fn() if callable(get_air_fn) else None
 
-            # Update running normalizers with fresh on-policy simulator observations (Actor GPU)
-            self._actor_live_policy.update_obs_rms(obs_pol)
-            if not self.pipeline_active:
-                self._sync_ema_buffers()
-            elif self._actor_ema_policy is not None:
-                for b_e, b_l in zip(self._actor_ema_policy.buffers(), self._actor_live_policy.buffers()):
-                    b_e.copy_(b_l)
-            update_crit_here = (not self.cfg.on_manifold_critic) or (iteration < self.cfg.wm_warmup_iters)
-            v_pred = self._actor_critic(obs_crit, update_rms=update_crit_here, pessimistic=False)
-
-            # Mixed deterministic (first 25% init_pool protectors via smooth EMA policy) + annealed exploration
             det_pol = self._actor_ema_policy if self._actor_ema_policy is not None else self._actor_live_policy
-            if self.det_env_count >= N:
-                action = det_pol.forward_mean(obs_pol, update_rms=False)
-            elif self.det_env_count > 0:
-                act_det_head = det_pol.forward_mean(obs_pol[: self.det_env_count], update_rms=False)
-                act_live_tail = self._actor_live_policy.forward_mean(obs_pol[self.det_env_count :], update_rms=False)
-                noise = torch.randn_like(act_live_tail) * explore_std_cur
-                action = torch.cat([act_det_head, act_live_tail + noise], dim=0)
+            if is_unified_depth:
+                assert (
+                    self._actor_hist_states is not None
+                    and self._actor_hist_actions is not None
+                    and self._actor_hist_ready is not None
+                    and self._actor_depth_ring is not None
+                    and self._actor_depth_cam is not None
+                    and self._actor_depth_ctx is not None
+                )
+                fk_pre = self.task.run_fk(s_pre, with_quat=False, with_anchor_quat=False)
+                R_obj_pre = quat_to_rotmat(s_pre[:, 74:78])
+                need_init = ~self._actor_hist_ready
+                if bool(need_init.any().item()):
+                    init_ids = torch.nonzero(need_init, as_tuple=False).squeeze(-1)
+                    self._actor_hist_states[init_ids] = s_pre[init_ids].unsqueeze(1)
+                    self._actor_hist_actions[init_ids] = prev_act[init_ids].unsqueeze(1)
+                    self._actor_hist_ready[init_ids] = True
+                    sub_ctx = self._actor_depth_cam.sample_episode_context(
+                        int(init_ids.numel()),
+                        fk_pre.anchor_pos_w[init_ids],
+                        s_pre[init_ids, 71:74],
+                        device=self.device,
+                    )
+                    self._actor_depth_ctx.copy_from_(init_ids, sub_ctx)
+                    self._actor_depth_ring.reset_envs(
+                        init_ids,
+                        fk_pre,
+                        s_pre[:, 71:74],
+                        R_obj_pre,
+                        self._actor_depth_ctx,
+                    )
+                cont_mask = ~need_init
+                if bool(cont_mask.any().item()):
+                    self._actor_hist_states[cont_mask, :-1] = self._actor_hist_states[cont_mask, 1:].clone()
+                    self._actor_hist_states[cont_mask, -1] = s_pre[cont_mask]
+                    self._actor_hist_actions[cont_mask, :-1] = self._actor_hist_actions[cont_mask, 1:].clone()
+                    self._actor_hist_actions[cont_mask, -1] = prev_act[cont_mask]
+
+                hist_actor = self.task.init_tracker_history_from_states(
+                    self._actor_hist_states,
+                    self._actor_hist_actions,
+                    xi=self.replay.env_xi,
+                    add_noise=False,
+                )
+                prop_hist = self.task.build_pure_proprio_history(hist_actor, add_noise=False)
+                cmd_36 = self.bridge.motion_ref.get_frame(m_id, t_step).tracker_command_36()
+                q_ref_pre = cmd_36[:, :29]
+
+                self._actor_live_policy.update_unified_rms(
+                    obs_priv=obs_crit, cmd_36=cmd_36, proprio_hist=prop_hist
+                )
+                if not self.pipeline_active:
+                    self._sync_ema_buffers()
+                elif self._actor_ema_policy is not None:
+                    for b_e, b_l in zip(self._actor_ema_policy.buffers(), self._actor_live_policy.buffers()):
+                        b_e.copy_(b_l)
+                update_crit_here = (not self.cfg.on_manifold_critic) or (iteration < self.cfg.wm_warmup_iters)
+                v_pred = self._actor_critic(obs_crit, update_rms=update_crit_here, pessimistic=False)
+
+                if anchor_n_cur >= N:
+                    if self.det_env_count >= N:
+                        action = det_pol.forward_anchor(obs_crit, prop_hist, q_ref=q_ref_pre)[0]
+                    elif self.det_env_count > 0:
+                        a_det = det_pol.forward_anchor(
+                            obs_crit[: self.det_env_count], prop_hist[: self.det_env_count], q_ref=q_ref_pre[: self.det_env_count]
+                        )[0]
+                        a_exp = self._actor_live_policy.forward_anchor(
+                            obs_crit[self.det_env_count :], prop_hist[self.det_env_count :], q_ref=q_ref_pre[self.det_env_count :]
+                        )[0]
+                        action = torch.cat([a_det, a_exp + torch.randn_like(a_exp) * explore_std_cur], dim=0)
+                    else:
+                        a_exp = self._actor_live_policy.forward_anchor(obs_crit, prop_hist, q_ref=q_ref_pre)[0]
+                        action = a_exp + torch.randn_like(a_exp) * explore_std_cur
+                else:
+                    # Render lagged + ZOH depth ONLY for depth slice `[anchor_n_cur:]`
+                    depth_all = self._actor_depth_ring.step_and_render(
+                        fk_pre, s_pre[:, 71:74], R_obj_pre, self._actor_depth_ctx, env_mask=depth_env_mask
+                    )
+                    action = torch.empty((N, 29), dtype=torch.float32, device=self.device)
+                    # 1. Anchor slice `[:anchor_n_cur]`
+                    a_det_n = min(self.det_env_count, anchor_n_cur)
+                    if a_det_n > 0:
+                        action[:a_det_n] = det_pol.forward_anchor(
+                            obs_crit[:a_det_n], prop_hist[:a_det_n], q_ref=q_ref_pre[:a_det_n]
+                        )[0]
+                    if a_det_n < anchor_n_cur:
+                        a_exp = self._actor_live_policy.forward_anchor(
+                            obs_crit[a_det_n:anchor_n_cur],
+                            prop_hist[a_det_n:anchor_n_cur],
+                            q_ref=q_ref_pre[a_det_n:anchor_n_cur],
+                        )[0]
+                        action[a_det_n:anchor_n_cur] = a_exp + torch.randn_like(a_exp) * explore_std_cur
+                    # 2. End-to-end Depth slice `[anchor_n_cur:]`
+                    d_end_det = anchor_n_cur + depth_det_n
+                    if depth_det_n > 0:
+                        action[anchor_n_cur:d_end_det] = det_pol.forward_depth(
+                            depth_all[anchor_n_cur:d_end_det],
+                            cmd_36[anchor_n_cur:d_end_det],
+                            prop_hist[anchor_n_cur:d_end_det],
+                            q_ref=q_ref_pre[anchor_n_cur:d_end_det],
+                        )[0]
+                    if d_end_det < N:
+                        d_exp = self._actor_live_policy.forward_depth(
+                            depth_all[d_end_det:],
+                            cmd_36[d_end_det:],
+                            prop_hist[d_end_det:],
+                            q_ref=q_ref_pre[d_end_det:],
+                        )[0]
+                        action[d_end_det:] = d_exp + torch.randn_like(d_exp) * explore_std_cur
             else:
-                act_live = self._actor_live_policy.forward_mean(obs_pol, update_rms=False)
-                action = act_live + torch.randn_like(act_live) * explore_std_cur
+                # Update running normalizers with fresh on-policy simulator observations (Actor GPU)
+                self._actor_live_policy.update_obs_rms(obs_pol)
+                if not self.pipeline_active:
+                    self._sync_ema_buffers()
+                elif self._actor_ema_policy is not None:
+                    for b_e, b_l in zip(self._actor_ema_policy.buffers(), self._actor_live_policy.buffers()):
+                        b_e.copy_(b_l)
+                update_crit_here = (not self.cfg.on_manifold_critic) or (iteration < self.cfg.wm_warmup_iters)
+                v_pred = self._actor_critic(obs_crit, update_rms=update_crit_here, pessimistic=False)
+
+                # Mixed deterministic (first 25% init_pool protectors via smooth EMA policy) + annealed exploration
+                if self.det_env_count >= N:
+                    action = det_pol.forward_mean(obs_pol, update_rms=False)
+                elif self.det_env_count > 0:
+                    act_det_head = det_pol.forward_mean(obs_pol[: self.det_env_count], update_rms=False)
+                    act_live_tail = self._actor_live_policy.forward_mean(obs_pol[self.det_env_count :], update_rms=False)
+                    noise = torch.randn_like(act_live_tail) * explore_std_cur
+                    action = torch.cat([act_det_head, act_live_tail + noise], dim=0)
+                else:
+                    act_live = self._actor_live_policy.forward_mean(obs_pol, update_rms=False)
+                    action = act_live + torch.randn_like(act_live) * explore_std_cur
 
             _, sim_rew, dones, timeouts, pushed, extras = self.bridge.step(action)
             s_post = get_pre_s_fn() if callable(get_pre_s_fn) else self.bridge.get_joint_state()
@@ -1016,6 +1315,8 @@ class SuperMimicTrainer:
             # Advance episode IDs ONLY for environments that actually reset (`dones`), with zero GPU-CPU sync
             self._ep_step_counter += N
             self.env_ep_ids = torch.where(dones, self._env_index_vec + self._ep_step_counter, self.env_ep_ids)
+            if is_unified_depth and self._actor_hist_ready is not None and bool(dones.any().item()):
+                self._actor_hist_ready[dones.bool()] = False
 
             # Read-only rollout proxy on deterministic t=0 envs:
             # Require clean timeout (not failed termination) AND upright terminal standing when reference ends upright!
@@ -1034,6 +1335,10 @@ class SuperMimicTrainer:
             proxy_succ = proxy_succ + (p_done * timeouts.float() * post_upright_ok.float()).sum()
             prog = ((t_step + 1).float() / lengths[m_id].clamp_min(1).float()).clamp(max=1.0)
             proxy_prog = proxy_prog + (p_done * prog).sum()
+            if is_depth_det is not None:
+                dp_done = (dones & is_depth_det).float()
+                depth_proxy_done = depth_proxy_done + dp_done.sum()
+                depth_proxy_succ = depth_proxy_succ + (dp_done * timeouts.float() * post_upright_ok.float()).sum()
 
             log_obj = extras.get("log") if isinstance(extras, dict) else None
             if isinstance(log_obj, dict) and log_obj is not self._last_log_obj:
@@ -1073,6 +1378,10 @@ class SuperMimicTrainer:
             stats["rollout_proxy/det_t0_success_rate"] = float(proxy_succ.item()) / n_done
             stats["rollout_proxy/det_t0_progress"] = float(proxy_prog.item()) / n_done
             stats["rollout_proxy/det_t0_episodes"] = n_done
+        n_d_done = float(depth_proxy_done.item())
+        if n_d_done > 0:
+            stats["rollout_proxy/det_depth_success_rate"] = float(depth_proxy_succ.item()) / n_d_done
+            stats["rollout_proxy/det_depth_episodes"] = n_d_done
         for key, val in log_sums.items():
             stats[f"env/{key}"] = float((val / log_counts[key]).item())
         return critic_obs_buf.reshape(T * N, -1), returns_buf.reshape(T * N), stats
@@ -1952,7 +2261,662 @@ class SuperMimicTrainer:
         self.critic.eval()
         return c_loss_sum / float(max(1, c_steps))
 
+    def _update_policy_unified_depth(self, iteration: int) -> dict[str, float]:
+        """Single-stage SuperVisualMimic-style 32-step WM-BPTT + Latent BC for `MultiEncoderDepthPolicy`."""
+        ldev = self.learner_device
+        l_fk = self._learner_fk
+        l_task = self._learner_task
+        l_replay = self._learner_replay
+        l_wm = self._learner_world_model
+        l_mref = self._learner_motion_ref
+        l_cam = self._learner_depth_cam
+        assert isinstance(self._raw_policy, MultiEncoderDepthPolicy) and l_cam is not None
+
+        if l_replay.size < 2:
+            return {}
+        if iteration < self.cfg.wm_warmup_iters:
+            return {"policy/warmup_skip": 1.0}
+
+        self.policy.train()
+        l_wm.eval()
+        self.critic.eval()
+        _freeze_params(l_wm, True)
+        _freeze_params(self._raw_critic, True)
+
+        H = self.cfg.imagination_horizon
+        K = l_mref.future_frames
+        v_min, v_max = self.cfg.value_clip_range
+        has_slice_api = hasattr(l_mref, "get_imagination_slice")
+        num_mb = max(1, int(self.cfg.imag_microbatches))
+        mb_batch_size = max(1, self.cfg.policy_batch_size // num_mb)
+        anchor_frac = self.current_anchor_frac(iteration)
+        lbc_w = float(self.cfg.latent_bc_weight)
+
+        ret_accum = torch.zeros((), dtype=torch.float32, device=ldev)
+        lbc_accum = torch.zeros((), dtype=torch.float32, device=ldev)
+        surv_accum = torch.zeros((), dtype=torch.float32, device=ldev)
+        obj_rew_accum = torch.zeros((), dtype=torch.float32, device=ldev)
+        res_jerk_accum = torch.zeros((), dtype=torch.float32, device=ldev)
+        img_crit_loss_accum = torch.zeros((), dtype=torch.float32, device=ldev)
+        img_crit_updates = 0
+
+        try:
+            for _ in range(self.cfg.policy_updates_per_iter):
+                self.policy_opt.zero_grad(set_to_none=True)
+                cached_rollouts: list[tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]] = []
+                mb_ret_sum = torch.zeros((), dtype=torch.float32, device=ldev)
+                mb_lbc_sum = torch.zeros((), dtype=torch.float32, device=ldev)
+                mb_surv_sum = torch.zeros((), dtype=torch.float32, device=ldev)
+                mb_obj_sum = torch.zeros((), dtype=torch.float32, device=ldev)
+                mb_jerk_sum = torch.zeros((), dtype=torch.float32, device=ldev)
+
+                for _mb_i in range(num_mb):
+                    starts = l_replay.sample_imagination_starts(
+                        mb_batch_size,
+                        need_history=True,
+                        frontier_frac=self.cfg.frontier_sample_frac,
+                        motion_lengths=l_mref.lengths,
+                        horizon=H,
+                        history_len=self.cfg.history_len,
+                    )
+                    B = starts.states.shape[0]
+                    anchor_n = int(round(B * anchor_frac))
+                    depth_n = B - anchor_n
+
+                    s_cur = starts.states
+                    prev_a = starts.prev_actions
+                    prev2_a = (
+                        starts.hist_last_actions[:, -2]
+                        if (starts.hist_last_actions is not None and starts.hist_last_actions.shape[1] >= 2)
+                        else prev_a
+                    )
+                    m_ids = starts.motion_ids
+                    t_0 = starts.time_steps
+                    xi = starts.xi.clone()
+                    feet_air_cur = starts.feet_air_time
+                    prev_feet_gnd = (feet_air_cur <= 1e-4).float()
+
+                    # Causal 0/1/2-step actuator delay (+ optional explicit delay channel in xi[:, 37])
+                    p_d1, p_d2 = self.current_delay_probs(iteration)
+                    if p_d1 > 0.0 or p_d2 > 0.0:
+                        u_delay = torch.rand((B, 1), device=ldev)
+                        d1_mask: Tensor | None = (u_delay < p_d1).float() if p_d1 > 0.0 else None
+                        d2_mask: Tensor | None = (
+                            ((u_delay >= p_d1) & (u_delay < (p_d1 + p_d2))).float() if p_d2 > 0.0 else None
+                        )
+                        if self.cfg.use_delay_xi and xi.shape[-1] >= XI_DELAY_DIM:
+                            d_lvl = torch.zeros((B, 1), dtype=xi.dtype, device=ldev)
+                            if d1_mask is not None:
+                                d_lvl = d_lvl + 0.5 * d1_mask
+                            if d2_mask is not None:
+                                d_lvl = d_lvl + 1.0 * d2_mask
+                            xi[:, XI_DELAY_DIM - 1] = d_lvl.squeeze(-1)
+                    else:
+                        d1_mask = None
+                        d2_mask = None
+
+                    grav_bias = (
+                        (torch.rand((B, 3), device=ldev) * 2.0 - 1.0) * float(self.cfg.grav_bias_lim)
+                        if float(self.cfg.grav_bias_lim) > 0.0
+                        else None
+                    )
+                    hist_cur = l_task.init_tracker_history_from_states(
+                        starts.hist_states,
+                        starts.hist_last_actions,
+                        xi=xi,
+                        add_noise=True,
+                        grav_bias=grav_bias,
+                    )
+                    fk_cur = l_task.run_fk(s_cur, with_quat=False, with_anchor_quat=False)
+
+                    # Pre-fill lagged DepthPoseRing for depth slice `[anchor_n:]` from real history frames
+                    depth_ring: DepthPoseRing | None = None
+                    d_ctx: Any = None
+                    if depth_n > 0:
+                        d_ctx = l_cam.sample_episode_context(
+                            depth_n,
+                            fk_cur.anchor_pos_w[anchor_n:],
+                            s_cur[anchor_n:, 71:74],
+                            device=ldev,
+                        )
+                        depth_ring = DepthPoseRing(
+                            depth_n,
+                            l_cam,
+                            lag_min=self.cfg.depth_lag_min,
+                            lag_max=self.cfg.depth_lag_max,
+                            zoh_period=self.cfg.depth_zoh_period,
+                            device=ldev,
+                        )
+                        sync_ph = (
+                            int(torch.randint(0, self.cfg.depth_zoh_period, (1,)).item())
+                            if self.cfg.depth_zoh_period > 1
+                            else 0
+                        )
+                        all_d_ids = torch.arange(depth_n, dtype=torch.long, device=ldev)
+                        with torch.no_grad():
+                            hs_d = starts.hist_states[anchor_n:]  # (depth_n, L, 84)
+                            r_len = depth_ring.ring_len
+                            seed_len = min(r_len, hs_d.shape[1])
+                            s_seed0 = hs_d[:, -seed_len]
+                            fk_seed0 = l_task.run_fk(s_seed0, with_quat=False, with_anchor_quat=False)
+                            depth_ring.reset_envs(
+                                all_d_ids,
+                                fk_seed0,
+                                s_seed0[:, 71:74],
+                                quat_to_rotmat(s_seed0[:, 74:78]),
+                                d_ctx,
+                                sync_zoh_phase=sync_ph,
+                            )
+                            for k_s in range(1, seed_len):
+                                s_k = hs_d[:, -seed_len + k_s]
+                                fk_k = l_task.run_fk(s_k, with_quat=False, with_anchor_quat=False)
+                                # Fill ring history slots without triggering unnecessary renders until final slot
+                                depth_ring._head = (depth_ring._head + 1) % r_len
+                                cap_sk, cap_ek = extract_g1_capsules_from_fk(fk_k)
+                                depth_ring._torso_pos[depth_ring._head, all_d_ids] = fk_k.anchor_pos_w
+                                depth_ring._torso_rot[depth_ring._head, all_d_ids] = fk_k.anchor_rotmat_w
+                                depth_ring._obj_pos[depth_ring._head, all_d_ids] = s_k[:, 71:74]
+                                depth_ring._obj_rot[depth_ring._head, all_d_ids] = quat_to_rotmat(s_k[:, 74:78])
+                                depth_ring._cap_s[depth_ring._head, all_d_ids] = cap_sk
+                                depth_ring._cap_e[depth_ring._head, all_d_ids] = cap_ek
+                            # Render initial lagged depth frame at tau=0
+                            slot0 = (depth_ring._head - depth_ring._lag) % r_len
+                            depth_ring._cached_img = l_cam.render_from_poses(
+                                depth_ring._torso_pos[slot0, all_d_ids],
+                                depth_ring._torso_rot[slot0, all_d_ids],
+                                depth_ring._obj_pos[slot0, all_d_ids],
+                                depth_ring._obj_rot[slot0, all_d_ids],
+                                depth_ring._cap_s[slot0, all_d_ids],
+                                depth_ring._cap_e[slot0, all_d_ids],
+                                d_ctx,
+                            )
+
+                    if has_slice_api:
+                        ref_slice = l_mref.get_imagination_slice(m_ids, t_0, H, need_ref_cur=True)
+                        done_taus = set(
+                            torch.nonzero(ref_slice.traj_done.any(dim=0), as_tuple=False).flatten().tolist()
+                        )
+                    else:
+                        ref_slice = None
+                        done_taus = set()
+
+                    def _bh_to_hb(t_bh: Tensor | None, slice_h: int) -> Tensor | None:
+                        if t_bh is None:
+                            return None
+                        sub = t_bh[:, :slice_h].transpose(0, 1).contiguous()
+                        return sub.reshape(slice_h * B, *sub.shape[2:])
+
+                    if ref_slice is not None:
+                        ref_jpos_hb = _bh_to_hb(ref_slice.fut_joint_pos, H)
+                        ref_jvel_hb = _bh_to_hb(ref_slice.fut_joint_vel, H)
+                        ref_bpos_hb = _bh_to_hb(ref_slice.body_pos_w, H)
+                        ref_bquat_hb = _bh_to_hb(ref_slice.body_quat_w, H)
+                        ref_brot_hb = _bh_to_hb(ref_slice.body_rotmat_w, H)
+                        ref_bv_hb = _bh_to_hb(ref_slice.body_lin_vel_w, H)
+                        ref_bw_hb = _bh_to_hb(ref_slice.body_ang_vel_w, H)
+                        ref_opos_hb = _bh_to_hb(ref_slice.fut_obj_pos_w, H)
+                        ref_oquat_hb = _bh_to_hb(ref_slice.fut_obj_quat_w, H)
+                        ref_orot_hb = _bh_to_hb(ref_slice.fut_obj_rotmat_w, H)
+                        ref_ov_hb = _bh_to_hb(ref_slice.fut_obj_lin_vel_w, H)
+                        ref_ow_hb = _bh_to_hb(ref_slice.fut_obj_ang_vel_w, H)
+                        ref_contact_hb = _bh_to_hb(ref_slice.contact_label, H)
+                        ref_o2b_pos_hb = _bh_to_hb(ref_slice.o2b_pos_ref, H)
+                        ref_o2b_rot_hb = _bh_to_hb(ref_slice.o2b_rotmat_ref, H)
+                        ref_anc_pg_z_hb = _bh_to_hb(ref_slice.anc_pg_z_ref, H)
+                    else:
+                        tau_offs = torch.arange(H, device=ldev, dtype=t_0.dtype).unsqueeze(1)
+                        t_hb_grid = (t_0.unsqueeze(0) + tau_offs).reshape(H * B)
+                        m_hb_grid = m_ids.unsqueeze(0).expand(H, B).reshape(H * B)
+                        rc_hb = l_mref.get_frame(m_hb_grid, t_hb_grid)
+                        ref_jpos_hb, ref_jvel_hb = rc_hb.joint_pos, rc_hb.joint_vel
+                        ref_bpos_hb, ref_bquat_hb, ref_brot_hb = rc_hb.body_pos_w, rc_hb.body_quat_w, rc_hb.body_rotmat_w
+                        ref_bv_hb, ref_bw_hb = rc_hb.body_lin_vel_w, rc_hb.body_ang_vel_w
+                        ref_opos_hb, ref_oquat_hb, ref_orot_hb = rc_hb.obj_pos_w, rc_hb.obj_quat_w, rc_hb.obj_rotmat_w
+                        ref_ov_hb, ref_ow_hb = rc_hb.obj_lin_vel_w, rc_hb.obj_ang_vel_w
+                        ref_contact_hb = rc_hb.contact_label
+                        ref_o2b_pos_hb, ref_o2b_rot_hb, ref_anc_pg_z_hb = (
+                            rc_hb.o2b_pos_ref, rc_hb.o2b_rotmat_ref, rc_hb.anc_pg_z_ref
+                        )
+
+                    if self.cfg.on_manifold_critic:
+                        crit_obs_seq = torch.empty((H, B, PRIVILEGED_OBS_DIM), dtype=torch.float32, device=ldev)
+                        rew_seq = torch.empty((H, B), dtype=torch.float32, device=ldev)
+                        p_term_seq = torch.empty((H, B), dtype=torch.float32, device=ldev)
+                        traj_done_seq = torch.zeros((H, B), dtype=torch.bool, device=ldev)
+                        done_v_seq = torch.zeros((H, B), dtype=torch.float32, device=ldev)
+                    else:
+                        crit_obs_seq = rew_seq = p_term_seq = traj_done_seq = done_v_seq = None
+
+                    prev_res = torch.zeros_like(prev_a)
+                    prev2_res = torch.zeros_like(prev_a)
+                    prev_exec_a = (
+                        prev_a
+                        if d2_mask is None
+                        else ((1.0 - d2_mask) * prev_a + d2_mask * prev2_a)
+                    )
+                    anc_i = l_fk.anchor_tracked_idx
+                    alpha = self.cfg.bptt_grad_decay
+
+                    s_prev_list: list[Tensor] = []
+                    s_next_list: list[Tensor] = []
+                    a_cur_list: list[Tensor] = []
+                    prev_a_list: list[Tensor] = []
+                    c_logits_list: list[Tensor] = []
+                    air_before_list: list[Tensor] = []
+                    pfg_before_list: list[Tensor] = []
+                    t_cur_list: list[Tensor] = []
+                    fk_tpos_list: list[Tensor] = []
+                    fk_tmat_list: list[Tensor] = []
+                    fk_tvel_list: list[Tensor] = []
+                    fk_tang_list: list[Tensor] = []
+                    fk_cpos_list: list[Tensor] = []
+                    fk_cvel_list: list[Tensor] = []
+                    fk_rmat_list: list[Tensor] = []
+                    step_lbc_list: list[Tensor] = []
+                    step_rate_list: list[Tensor] = []
+                    step_jerk_list: list[Tensor] = []
+
+                    for tau in range(H):
+                        t_cur = t_0 + tau
+                        if ref_slice is not None:
+                            ref_jpos = ref_slice.fut_joint_pos[:, tau]
+                            ref_jvel = ref_slice.fut_joint_vel[:, tau]
+                            ref_cur = RefFrame(
+                                joint_pos=ref_jpos,
+                                joint_vel=ref_jvel,
+                                body_pos_w=ref_slice.body_pos_w[:, tau],
+                                body_quat_w=ref_slice.body_quat_w[:, tau],
+                                body_lin_vel_w=ref_slice.body_lin_vel_w[:, tau],
+                                body_ang_vel_w=ref_slice.body_ang_vel_w[:, tau],
+                                obj_pos_w=ref_slice.fut_obj_pos_w[:, tau],
+                                obj_quat_w=ref_slice.fut_obj_quat_w[:, tau],
+                                obj_lin_vel_w=ref_slice.fut_obj_lin_vel_w[:, tau],
+                                obj_ang_vel_w=ref_slice.fut_obj_ang_vel_w[:, tau],
+                                contact_label=ref_slice.contact_label[:, tau],
+                                body_rotmat_w=(
+                                    ref_slice.body_rotmat_w[:, tau] if ref_slice.body_rotmat_w is not None else None
+                                ),
+                                obj_rotmat_w=(
+                                    ref_slice.fut_obj_rotmat_w[:, tau] if ref_slice.fut_obj_rotmat_w is not None else None
+                                ),
+                            )
+                            ref_fut_cur = RefFutureWindow(
+                                joint_pos=ref_slice.fut_joint_pos[:, tau : tau + K],
+                                joint_vel=ref_slice.fut_joint_vel[:, tau : tau + K],
+                                anchor_pos_w=ref_slice.fut_anchor_pos_w[:, tau : tau + K],
+                                anchor_quat_w=ref_slice.fut_anchor_quat_w[:, tau : tau + K],
+                                obj_pos_w=ref_slice.fut_obj_pos_w[:, tau : tau + K],
+                                obj_quat_w=ref_slice.fut_obj_quat_w[:, tau : tau + K],
+                                obj_lin_vel_w=ref_slice.fut_obj_lin_vel_w[:, tau : tau + K],
+                                obj_ang_vel_w=ref_slice.fut_obj_ang_vel_w[:, tau : tau + K],
+                                anchor_rotmat_w=(
+                                    ref_slice.fut_anchor_rotmat_w[:, tau : tau + K]
+                                    if ref_slice.fut_anchor_rotmat_w is not None
+                                    else None
+                                ),
+                                obj_rotmat_w=(
+                                    ref_slice.fut_obj_rotmat_w[:, tau : tau + K]
+                                    if ref_slice.fut_obj_rotmat_w is not None
+                                    else None
+                                ),
+                            )
+                        else:
+                            ref_cur = l_mref.get_frame(m_ids, t_cur)
+                            ref_fut_cur = l_mref.get_future_window(m_ids, t_cur)
+                            ref_jpos, ref_jvel = ref_cur.joint_pos, ref_cur.joint_vel
+
+                        R_obj_cur = quat_to_rotmat(s_cur[..., 74:78])
+                        obs_priv_cur = l_task.build_privileged_obs(
+                            s_cur, prev_a, ref_fut_cur, fk_res=fk_cur, xi=xi, obj_rotmat_w=R_obj_cur
+                        )
+                        prop_hist_cur = l_task.build_pure_proprio_history(hist_cur, add_noise=True)
+
+                        if depth_n > 0 and depth_ring is not None:
+                            if tau == 0:
+                                depth_img_d: Tensor | None = depth_ring._cached_img
+                            else:
+                                fk_d = FKResult(
+                                    tracked_pos_w=fk_cur.tracked_pos_w[anchor_n:].detach(),
+                                    tracked_rotmat_w=fk_cur.tracked_rotmat_w[anchor_n:].detach(),
+                                    tracked_quat_w=None,
+                                    tracked_lin_vel_w=fk_cur.tracked_lin_vel_w[anchor_n:].detach(),
+                                    tracked_ang_vel_w=fk_cur.tracked_ang_vel_w[anchor_n:].detach(),
+                                    contact_pos_w=fk_cur.contact_pos_w[anchor_n:].detach(),
+                                    contact_lin_vel_w=fk_cur.contact_lin_vel_w[anchor_n:].detach(),
+                                    anchor_pos_w=fk_cur.anchor_pos_w[anchor_n:].detach(),
+                                    anchor_quat_w=None,
+                                    anchor_rotmat_w=fk_cur.anchor_rotmat_w[anchor_n:].detach(),
+                                    anchor_lin_vel_w=fk_cur.anchor_lin_vel_w[anchor_n:].detach(),
+                                    anchor_ang_vel_w=fk_cur.anchor_ang_vel_w[anchor_n:].detach(),
+                                    root_rotmat_w=fk_cur.root_rotmat_w[anchor_n:].detach(),
+                                )
+                                depth_img_d = depth_ring.step_and_render(
+                                    fk_d,
+                                    s_cur[anchor_n:, 71:74].detach(),
+                                    R_obj_cur[anchor_n:].detach(),
+                                    d_ctx,
+                                    batch_sync_zoh=True,
+                                )
+                            cmd_36_d: Tensor | None = l_task.corrupt_tracker_cmd(
+                                ref_cur.tracker_command_36()[anchor_n:], add_noise=True
+                            )
+                        else:
+                            depth_img_d = None
+                            cmd_36_d = None
+
+                        a_cur, res_cur, step_lbc = self._raw_policy.forward_unified(
+                            obs_priv_cur,
+                            depth_img_d,
+                            cmd_36_d,
+                            prop_hist_cur,
+                            anchor_count=anchor_n,
+                            q_ref=ref_jpos,
+                            compute_latent_bc=(depth_n > 0),
+                        )
+
+                        step0_f = 1.0 if tau == 0 else 0.0
+                        step_ge2_f = 1.0 if tau >= 2 else 0.0
+                        if self._raw_policy.use_ref_residual:
+                            rate_diff = res_cur - prev_res
+                        else:
+                            ref_da = (ref_jvel * l_task.step_dt) / l_fk.action_scale.clamp_min(1e-4).unsqueeze(0)
+                            rate_diff = (res_cur - prev_res) - ref_da
+                        step_res_rate = (rate_diff ** 2).sum(dim=-1) * (1.0 - step0_f)
+                        step_res_jerk = ((res_cur - 2.0 * prev_res + prev2_res) ** 2).sum(dim=-1) * step_ge2_f
+                        prev2_res = prev_res
+                        prev_res = res_cur.detach() if tau == 0 else res_cur
+
+                        if d1_mask is not None and d2_mask is not None:
+                            w0 = (1.0 - d1_mask - d2_mask).clamp_min(0.0)
+                            a_exec = w0 * a_cur + d1_mask * prev_a + d2_mask * prev2_a
+                        elif d1_mask is not None:
+                            a_exec = (1.0 - d1_mask) * a_cur + d1_mask * prev_a
+                        elif d2_mask is not None:
+                            a_exec = (1.0 - d2_mask) * a_cur + d2_mask * prev2_a
+                        else:
+                            a_exec = a_cur
+
+                        s_next_raw, c_logits_cur = l_wm.step(
+                            l_task,
+                            s_cur,
+                            a_exec,
+                            xi,
+                            fk_res=fk_cur,
+                            obj_rotmat_w=R_obj_cur,
+                            update_rms=False,
+                            prev_raw_action=prev_exec_a,
+                        )
+                        fk_next = l_task.run_fk(s_next_raw, with_quat=False, with_anchor_quat=False)
+                        curr_feet_gnd = torch.sigmoid(c_logits_cur[:, 2:4])
+                        next_feet_air = (feet_air_cur + l_task.step_dt) * (1.0 - curr_feet_gnd)
+
+                        s_prev_list.append(s_cur)
+                        s_next_list.append(s_next_raw)
+                        a_cur_list.append(a_cur)
+                        prev_a_list.append(prev_a)
+                        c_logits_list.append(c_logits_cur)
+                        air_before_list.append(feet_air_cur)
+                        pfg_before_list.append(prev_feet_gnd)
+                        t_cur_list.append(t_cur)
+                        fk_tpos_list.append(fk_next.tracked_pos_w)
+                        fk_tmat_list.append(fk_next.tracked_rotmat_w)
+                        fk_tvel_list.append(fk_next.tracked_lin_vel_w)
+                        fk_tang_list.append(fk_next.tracked_ang_vel_w)
+                        fk_cpos_list.append(fk_next.contact_pos_w)
+                        fk_cvel_list.append(fk_next.contact_lin_vel_w)
+                        fk_rmat_list.append(fk_next.root_rotmat_w)
+                        step_lbc_list.append(step_lbc)
+                        step_rate_list.append(step_res_rate)
+                        step_jerk_list.append(step_res_jerk)
+                        if crit_obs_seq is not None:
+                            crit_obs_seq[tau].copy_(obs_priv_cur.detach())
+
+                        hist_cur = l_task.advance_tracker_history(
+                            hist_cur,
+                            s_next_raw,
+                            a_cur,
+                            xi=xi,
+                            root_rotmat_w=fk_next.root_rotmat_w,
+                            add_noise=True,
+                            grav_bias=grav_bias,
+                        )
+                        prev2_a = prev_a
+                        prev_a = a_cur
+                        prev_exec_a = a_exec
+                        feet_air_cur = next_feet_air
+                        prev_feet_gnd = curr_feet_gnd
+                        if alpha < 1.0 - 1e-6:
+                            s_cur = s_next_raw * alpha + s_next_raw.detach() * (1.0 - alpha)
+                            fk_cur = fk_next.scale_grad(alpha, anc_i)
+                        else:
+                            s_cur = s_next_raw
+                            fk_cur = fk_next
+
+                    # Single vectorized `(H * B)` reward & termination pass
+                    s_next_hb = torch.cat(s_next_list, dim=0)
+                    xi_hb = xi.unsqueeze(0).expand(H, B, -1).reshape(H * B, -1)
+                    r_hb, p_term_hb, mean_obj_rew = self._batch_rew_term_fn(
+                        torch.cat(s_prev_list, dim=0),
+                        s_next_hb,
+                        torch.cat(a_cur_list, dim=0),
+                        torch.cat(prev_a_list, dim=0),
+                        torch.cat(c_logits_list, dim=0),
+                        torch.cat(fk_tpos_list, dim=0),
+                        torch.cat(fk_tmat_list, dim=0),
+                        torch.cat(fk_tvel_list, dim=0),
+                        torch.cat(fk_tang_list, dim=0),
+                        torch.cat(fk_cpos_list, dim=0),
+                        torch.cat(fk_cvel_list, dim=0),
+                        torch.cat(fk_rmat_list, dim=0),
+                        torch.cat(air_before_list, dim=0),
+                        torch.cat(pfg_before_list, dim=0),
+                        torch.cat(t_cur_list, dim=0),
+                        xi_hb,
+                        ref_jpos_hb,
+                        ref_jvel_hb,
+                        ref_bpos_hb,
+                        ref_bquat_hb,
+                        ref_brot_hb,
+                        ref_bv_hb,
+                        ref_bw_hb,
+                        ref_opos_hb,
+                        ref_oquat_hb,
+                        ref_orot_hb,
+                        ref_ov_hb,
+                        ref_ow_hb,
+                        ref_contact_hb,
+                        ref_o2b_pos_hb,
+                        ref_o2b_rot_hb,
+                        ref_anc_pg_z_hb,
+                    )
+                    r_seq_grad = r_hb.reshape(H, B)
+                    p_term_seq_grad = p_term_hb.reshape(H, B)
+                    step_obj_rew_sum = mean_obj_rew * float(H)
+                    if rew_seq is not None and p_term_seq is not None:
+                        rew_seq.copy_(r_seq_grad.detach())
+                        p_term_seq.copy_(p_term_seq_grad.detach())
+
+                    imagined_return = torch.zeros(B, dtype=torch.float32, device=ldev)
+                    lbc_loss_sum = torch.zeros((), dtype=torch.float32, device=ldev)
+                    res_smooth_sum = torch.zeros((), dtype=torch.float32, device=ldev)
+                    res_jerk_sum = torch.zeros((), dtype=torch.float32, device=ldev)
+                    discount_weight = torch.ones(B, dtype=torch.float32, device=ldev)
+
+                    for tau in range(H):
+                        r_step = r_seq_grad[tau]
+                        p_term = p_term_seq_grad[tau]
+                        s_next_raw = s_next_list[tau]
+                        a_at_tau = a_cur_list[tau]
+                        t_cur = t_cur_list[tau]
+
+                        if depth_n > 0:
+                            lbc_loss_sum = lbc_loss_sum + (
+                                discount_weight[anchor_n:].detach() * step_lbc_list[tau][anchor_n:]
+                            ).mean()
+                        res_smooth_sum = res_smooth_sum + (discount_weight.detach() * step_rate_list[tau]).mean()
+                        res_jerk_sum = res_jerk_sum + (discount_weight.detach() * step_jerk_list[tau]).mean()
+                        imagined_return = imagined_return + discount_weight * r_step
+
+                        if ref_slice is not None:
+                            if tau in done_taus:
+                                traj_done = ref_slice.traj_done[:, tau]
+                                ref_fut_done = RefFutureWindow(
+                                    joint_pos=ref_slice.fut_joint_pos[:, tau + 1 : tau + 1 + K],
+                                    joint_vel=ref_slice.fut_joint_vel[:, tau + 1 : tau + 1 + K],
+                                    anchor_pos_w=ref_slice.fut_anchor_pos_w[:, tau + 1 : tau + 1 + K],
+                                    anchor_quat_w=ref_slice.fut_anchor_quat_w[:, tau + 1 : tau + 1 + K],
+                                    obj_pos_w=ref_slice.fut_obj_pos_w[:, tau + 1 : tau + 1 + K],
+                                    obj_quat_w=ref_slice.fut_obj_quat_w[:, tau + 1 : tau + 1 + K],
+                                    obj_lin_vel_w=ref_slice.fut_obj_lin_vel_w[:, tau + 1 : tau + 1 + K],
+                                    obj_ang_vel_w=ref_slice.fut_obj_ang_vel_w[:, tau + 1 : tau + 1 + K],
+                                    anchor_rotmat_w=(
+                                        ref_slice.fut_anchor_rotmat_w[:, tau + 1 : tau + 1 + K]
+                                        if ref_slice.fut_anchor_rotmat_w is not None
+                                        else None
+                                    ),
+                                    obj_rotmat_w=(
+                                        ref_slice.fut_obj_rotmat_w[:, tau + 1 : tau + 1 + K]
+                                        if ref_slice.fut_obj_rotmat_w is not None
+                                        else None
+                                    ),
+                                )
+                                fk_done = l_task.run_fk(s_next_raw, with_quat=False, with_anchor_quat=False)
+                                obs_crit_done = l_task.build_privileged_obs(
+                                    s_next_raw, a_at_tau, ref_fut_done, fk_res=fk_done, xi=xi
+                                )
+                                v_done_heads = self._raw_critic.forward_all(obs_crit_done, update_rms=False)
+                                v_done = v_done_heads.min(dim=0).values.clamp(v_min, v_max)
+                                if traj_done_seq is not None:
+                                    v_done_critic = v_done_heads.mean(dim=0).clamp(v_min, v_max)
+                                    traj_done_seq[tau].copy_(traj_done)
+                                    done_v_seq[tau].copy_(v_done_critic.detach())
+                                imagined_return = (
+                                    imagined_return
+                                    + discount_weight * self.cfg.gamma * (1.0 - p_term) * v_done * traj_done.float()
+                                )
+                                discount_weight = (
+                                    discount_weight * self.cfg.gamma * (1.0 - p_term) * (~traj_done).float()
+                                )
+                            else:
+                                discount_weight = discount_weight * self.cfg.gamma * (1.0 - p_term)
+                        else:
+                            t_next = t_cur + 1
+                            traj_done = l_mref.is_done(m_ids, t_next)
+                            if traj_done.any():
+                                ref_fut_done = l_mref.get_future_window(m_ids, t_next)
+                                fk_done = l_task.run_fk(s_next_raw, with_quat=False, with_anchor_quat=False)
+                                obs_crit_done = l_task.build_privileged_obs(
+                                    s_next_raw, a_at_tau, ref_fut_done, fk_res=fk_done, xi=xi
+                                )
+                                v_done_heads = self._raw_critic.forward_all(obs_crit_done, update_rms=False)
+                                v_done = v_done_heads.min(dim=0).values.clamp(v_min, v_max)
+                                if traj_done_seq is not None:
+                                    v_done_critic = v_done_heads.mean(dim=0).clamp(v_min, v_max)
+                                    traj_done_seq[tau].copy_(traj_done)
+                                    done_v_seq[tau].copy_(v_done_critic.detach())
+                                imagined_return = (
+                                    imagined_return
+                                    + discount_weight * self.cfg.gamma * (1.0 - p_term) * v_done * traj_done.float()
+                                )
+                            discount_weight = (
+                                discount_weight * self.cfg.gamma * (1.0 - p_term) * (~traj_done).float()
+                            )
+
+                    if ref_slice is not None:
+                        ref_fut_tail = RefFutureWindow(
+                            joint_pos=ref_slice.fut_joint_pos[:, H : H + K],
+                            joint_vel=ref_slice.fut_joint_vel[:, H : H + K],
+                            anchor_pos_w=ref_slice.fut_anchor_pos_w[:, H : H + K],
+                            anchor_quat_w=ref_slice.fut_anchor_quat_w[:, H : H + K],
+                            obj_pos_w=ref_slice.fut_obj_pos_w[:, H : H + K],
+                            obj_quat_w=ref_slice.fut_obj_quat_w[:, H : H + K],
+                            obj_lin_vel_w=ref_slice.fut_obj_lin_vel_w[:, H : H + K],
+                            obj_ang_vel_w=ref_slice.fut_obj_ang_vel_w[:, H : H + K],
+                            anchor_rotmat_w=(
+                                ref_slice.fut_anchor_rotmat_w[:, H : H + K]
+                                if ref_slice.fut_anchor_rotmat_w is not None
+                                else None
+                            ),
+                            obj_rotmat_w=(
+                                ref_slice.fut_obj_rotmat_w[:, H : H + K]
+                                if ref_slice.fut_obj_rotmat_w is not None
+                                else None
+                            ),
+                        )
+                    else:
+                        ref_fut_tail = l_mref.get_future_window(m_ids, t_0 + H)
+                    obs_tail = l_task.build_privileged_obs(s_cur, prev_a, ref_fut_tail, fk_res=fk_cur, xi=xi)
+                    v_tail = self.critic(obs_tail, update_rms=False, pessimistic=True).clamp(v_min, v_max)
+                    imagined_return = imagined_return + discount_weight * v_tail
+
+                    denom_h = float(max(1, H))
+                    lbc_term = lbc_loss_sum / denom_h
+                    res_rate_loss = (self.cfg.residual_rate_weight * l_task.step_dt * res_smooth_sum) / denom_h
+                    res_jerk_loss = (self.cfg.residual_jerk_weight * l_task.step_dt * res_jerk_sum) / denom_h
+                    actor_obj = -imagined_return.mean() / denom_h
+                    policy_loss = (actor_obj + lbc_w * lbc_term + res_rate_loss + res_jerk_loss) / float(num_mb)
+                    policy_loss.backward()
+
+                    if crit_obs_seq is not None:
+                        cached_rollouts.append(
+                            (crit_obs_seq, obs_tail.detach(), rew_seq, p_term_seq, traj_done_seq, done_v_seq)
+                        )
+
+                    mb_ret_sum = mb_ret_sum + imagined_return.mean().detach()
+                    mb_lbc_sum = mb_lbc_sum + lbc_term.detach()
+                    mb_surv_sum = mb_surv_sum + discount_weight.mean().detach()
+                    mb_obj_sum = mb_obj_sum + (step_obj_rew_sum / denom_h).detach()
+                    mb_jerk_sum = mb_jerk_sum + (res_jerk_sum / denom_h).detach()
+
+                gn_pol = self._clip_and_step_opt(self._raw_policy, self.policy_opt)
+                if torch.isfinite(gn_pol):
+                    self._update_ema_policy()
+
+                if self.cfg.on_manifold_critic and cached_rollouts:
+                    _freeze_params(self._raw_critic, False)
+                    try:
+                        c_obs_cat = torch.cat([x[0] for x in cached_rollouts], dim=1)
+                        o_tail_cat = torch.cat([x[1] for x in cached_rollouts], dim=0)
+                        r_cat = torch.cat([x[2] for x in cached_rollouts], dim=1)
+                        pt_cat = torch.cat([x[3] for x in cached_rollouts], dim=1)
+                        td_cat = torch.cat([x[4] for x in cached_rollouts], dim=1)
+                        dv_cat = torch.cat([x[5] for x in cached_rollouts], dim=1)
+                        c_loss = self._fit_critic_on_imagined_rollout(
+                            c_obs_cat, o_tail_cat, r_cat, pt_cat, td_cat, dv_cat
+                        )
+                        img_crit_loss_accum = img_crit_loss_accum + c_loss
+                        img_crit_updates += 1
+                    finally:
+                        _freeze_params(self._raw_critic, True)
+
+                inv_mb = 1.0 / float(num_mb)
+                ret_accum = ret_accum + mb_ret_sum * inv_mb
+                lbc_accum = lbc_accum + mb_lbc_sum * inv_mb
+                surv_accum = surv_accum + mb_surv_sum * inv_mb
+                obj_rew_accum = obj_rew_accum + mb_obj_sum * inv_mb
+                res_jerk_accum = res_jerk_accum + mb_jerk_sum * inv_mb
+        finally:
+            if not self.pipeline_active:
+                _freeze_params(l_wm, False)
+            _freeze_params(self._raw_critic, False)
+
+        denom = float(max(1, self.cfg.policy_updates_per_iter))
+        metrics = {
+            "policy/imagined_return": float((ret_accum / denom).item()),
+            "policy/tail_survival_weight": float((surv_accum / denom).item()),
+            "policy/imagined_obj_rew": float((obj_rew_accum / denom).item()),
+            "policy/res_jerk": float((res_jerk_accum / denom).item()),
+            "policy/action_std": float(self._raw_policy.std().mean().detach().item()),
+            "policy/latent_bc": float((lbc_accum / denom).item()),
+            "policy/anchor_frac": float(anchor_frac),
+        }
+        if img_crit_updates > 0:
+            metrics["critic/imagined_loss"] = float((img_crit_loss_accum / float(img_crit_updates)).item())
+        return metrics
+
     def update_policy(self, iteration: int) -> dict[str, float]:
+        if self.stage == "unified_depth":
+            return self._update_policy_unified_depth(iteration)
         ldev = self.learner_device
         l_fk = self._learner_fk
         l_task = self._learner_task
@@ -2773,10 +3737,20 @@ class SuperMimicTrainer:
         raw_pol.sync_actuator_buffers(self._learner_fk.default_joint_pos, self._learner_fk.action_scale)
         self._sync_ema_buffers()
         export_pol = self.ema_policy if self.ema_policy is not None else raw_pol
+        is_multi_depth = isinstance(raw_pol, MultiEncoderDepthPolicy)
         is_enc_dec = isinstance(raw_pol, EncDecSuperMimicPolicy)
+        if is_multi_depth:
+            fmt_str = "supervisualmimic_sugar_v4"
+            arch_str = "multi_enc_depth"
+        elif is_enc_dec:
+            fmt_str = "supermimic_sugar_v3"
+            arch_str = "enc_dec"
+        else:
+            fmt_str = "supermimic_sugar_v2"
+            arch_str = "mlp"
         payload = {
-            "format": "supermimic_sugar_v3" if is_enc_dec else "supermimic_sugar_v2",
-            "policy_arch": "enc_dec" if is_enc_dec else "mlp",
+            "format": fmt_str,
+            "policy_arch": arch_str,
             "stage": self.stage,
             "task_name": self.task.profile.task_name,
             "joint_names": list(self.fk.env_joint_names),
@@ -2805,7 +3779,18 @@ class SuperMimicTrainer:
                 "critic_consec_skips": self._critic_consec_skips,
             },
         }
-        if is_enc_dec:
+        if is_multi_depth:
+            payload["cmd_dim"] = raw_pol.cmd_dim
+            payload["history_len"] = raw_pol.history_len
+            payload["depth_shape"] = raw_pol.depth_shape
+            payload["depth_feat_dim"] = raw_pol.depth_feat_dim
+            payload["latent_dim"] = raw_pol.latent_dim
+            payload["anchor_hidden_dims"] = raw_pol.anchor_hidden_dims
+            payload["depth_hidden_dims"] = raw_pol.depth_hidden_dims
+            payload["dec_hidden_dims"] = raw_pol.dec_hidden_dims
+            payload["use_box_sdf"] = bool(self.task.use_box_sdf)
+            payload["xi_dim"] = int(self._xi_dim)
+        elif is_enc_dec:
             payload["goal_dim"] = raw_pol.goal_dim
             payload["latent_dim"] = raw_pol.latent_dim
             payload["enc_hidden_dims"] = raw_pol.enc_hidden_dims
@@ -2836,6 +3821,39 @@ class SuperMimicTrainer:
         tmp_path = f"{path}.tmp"
         torch.save(payload, tmp_path)
         os.replace(tmp_path, str(path))
+
+        # Auto-export lightweight standalone `StandaloneDepthTrackerPolicy` (zero privileged inputs!)
+        if is_multi_depth and isinstance(export_pol, MultiEncoderDepthPolicy):
+            p_obj = Path(path)
+            dt_path = (
+                p_obj.with_name("depth_tracker_latest.pt")
+                if p_obj.name == "model_latest.pt"
+                else p_obj.with_name(f"{p_obj.stem}_depth_tracker.pt")
+            )
+            dt_payload = {
+                "format": "supervisualmimic_depth_tracker_v4",
+                "policy_arch": "depth_tracker",
+                "stage": "depth_tracker",
+                "task_name": self.task.profile.task_name,
+                "joint_names": list(self.fk.env_joint_names),
+                "iteration": iteration,
+                "cmd_dim": raw_pol.cmd_dim,
+                "history_len": raw_pol.history_len,
+                "obs_dim": raw_pol.cmd_dim + raw_pol.proprio_dim,
+                "action_dim": raw_pol.action_dim,
+                "depth_shape": raw_pol.depth_shape,
+                "depth_feat_dim": raw_pol.depth_feat_dim,
+                "latent_dim": raw_pol.latent_dim,
+                "depth_hidden_dims": raw_pol.depth_hidden_dims,
+                "dec_hidden_dims": raw_pol.dec_hidden_dims,
+                "hidden_dims": raw_pol.dec_hidden_dims,
+                "use_ref_residual": raw_pol.use_ref_residual,
+                "legs_use_residual": raw_pol.legs_use_residual,
+                "policy_state_dict": _strip_compiled_prefix(export_pol.export_depth_tracker_state_dict()),
+            }
+            dt_tmp = f"{dt_path}.tmp"
+            torch.save(dt_payload, dt_tmp)
+            os.replace(dt_tmp, str(dt_path))
 
     def load_checkpoint(
         self, path: str | Path, *, reset_iter: bool = False, load_optimizers: bool = True
@@ -2973,10 +3991,17 @@ class SuperMimicTrainer:
             bc_str = (
                 f" | bc={pol_stats.get('policy/bc_loss', 0.0):.4f} (w={pol_stats.get('policy/bc_coef', 0.0):.2f})"
                 if "policy/bc_loss" in pol_stats
-                else ""
+                else (
+                    f" | lbc={pol_stats.get('policy/latent_bc', 0.0):.4f} (anc={pol_stats.get('policy/anchor_frac', 1.0):.2f})"
+                    if "policy/latent_bc" in pol_stats
+                    else ""
+                )
             )
             proxy = c_stats.get("rollout_proxy/det_t0_success_rate")
+            d_proxy = c_stats.get("rollout_proxy/det_depth_success_rate")
             proxy_str = f" | t0_succ={proxy:.2f}" if proxy is not None else ""
+            if d_proxy is not None:
+                proxy_str += f" | depth_succ={d_proxy:.2f}"
             pipe_str = (
                 f" | 2gpu={perf_stats['perf/actor_gpu0_s']:.1f}||{perf_stats['perf/learner_gpu1_s']:.1f}s"
                 if "perf/actor_gpu0_s" in perf_stats

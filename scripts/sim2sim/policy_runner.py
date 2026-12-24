@@ -146,11 +146,30 @@ def load_tracker_checkpoint(
         raise ValueError(f"Invalid checkpoint file (expected dict): {ckpt_path}")
 
     if "policy_state_dict" in payload:
+        from sugar_rl.supermimic.networks import MultiEncoderDepthPolicy, StandaloneDepthTrackerPolicy
+
         pol = load_supermimic_policy(ckpt_path, device=dev)
-        if pol.obs_dim != TRACKER_OBS_DIM:
+        if isinstance(pol, MultiEncoderDepthPolicy):
+            dep_pol = StandaloneDepthTrackerPolicy(
+                cmd_dim=pol.cmd_dim,
+                history_len=pol.history_len,
+                action_dim=pol.action_dim,
+                depth_shape=pol.depth_shape,
+                depth_feat_dim=pol.depth_feat_dim,
+                latent_dim=pol.latent_dim,
+                depth_hidden_dims=pol.depth_hidden_dims,
+                dec_hidden_dims=pol.dec_hidden_dims,
+                use_ref_residual=pol.use_ref_residual,
+                joint_names=pol.joint_names,
+                legs_use_residual=pol.legs_use_residual,
+            ).to(dev)
+            dep_pol.load_state_dict(pol.export_depth_tracker_state_dict(), strict=True)
+            dep_pol.eval()
+            pol = dep_pol
+        elif not isinstance(pol, StandaloneDepthTrackerPolicy) and pol.obs_dim != TRACKER_OBS_DIM:
             raise ValueError(
                 f"Checkpoint '{ckpt_path}' has obs_dim={pol.obs_dim} (likely a Stage 1 Refiner checkpoint of 890-D). "
-                f"Sim-to-Sim requires a 510-D Stage 2 Tracker checkpoint (`tracker.pt`)."
+                f"Sim-to-Sim requires a 510-D Tracker or StandaloneDepthTrackerPolicy checkpoint."
             )
         j_names = getattr(pol, "joint_names", None)
         if not j_names or len(j_names) != 29:
@@ -158,7 +177,7 @@ def load_tracker_checkpoint(
         act_params = build_g1_actuator_params(j_names, device=dev)
         return LoadedTrackerBundle(
             policy=pol,
-            ckpt_format="supermimic",
+            ckpt_format="supermimic_depth" if isinstance(pol, StandaloneDepthTrackerPolicy) else "supermimic",
             joint_names=list(j_names),
             default_joint_pos=pol.default_joint_pos.detach().clone().to(dev),
             action_scale=pol.action_scale.detach().clone().to(dev),

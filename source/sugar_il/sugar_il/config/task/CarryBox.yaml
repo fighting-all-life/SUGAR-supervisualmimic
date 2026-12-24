@@ -32,5 +32,6 @@ dataset:
   use_last_action: ${use_last_action}
   use_target: ${use_target}
   use_proprio: ${use_proprio}
+  use_depth: ${use_depth}
   terminal_upsample_steps: ${terminal_upsample_steps}
   terminal_upsample_factor: ${terminal_upsample_factor}

@@ -62,12 +62,15 @@ OBJ_DELTA_DIM = 12     # dobj_p_h_res(3) + dobj_theta_b_res(3) + dobj_v_h(3) + d
 DELTA_DIM = ROBOT_DELTA_DIM + OBJ_DELTA_DIM  # 82
 
 WM_STATE_FEAT_DIM = 123  # robot(71) + obj_rel(16) + contact_pts_in_obj(21) + anticol_pts_in_obj(15)
+WM_BOX_SDF_DIM = 28      # 7 key spheres x [clearance_norm(1) + faded_normal_h(3)] to 6-DoF dynamic box
+WM_STATE_FEAT_SDF_DIM = WM_STATE_FEAT_DIM + WM_BOX_SDF_DIM  # 151
 TERM_FEAT_DIM = 9        # [d_anc_pos(1), d_anc_ori(1), ee_err(4), d_obj_pos(1), d_obj_ori(1), ref_anc_z(1)]
 CONTACT_DIM = 5          # [hoi_obj, feet_obj, left_foot_gnd, right_foot_gnd, undesired]
 
 # Indices inside `SUGAR_TRACKED_BODY_NAMES` for key anti-collision links:
 # [7]=torso_link, [9]=left_elbow_link, [10]=left_wrist_yaw_link, [12]=right_elbow_link, [13]=right_wrist_yaw_link
 _WM_ANTICOL_TRACKED_INDICES: tuple[int, ...] = (7, 9, 10, 12, 13)
+PROPRIO_STEP_DIM = 93    # ang_vel(3) + q_rel(29) + qd_rel(29) + last_action(29) + proj_grav(3)
 
 PRIVILEGED_OBS_DIM = 890
 TRACKER_OBS_DIM = 510
@@ -103,7 +106,9 @@ PRIVILEGED_OBS_SLICES: tuple[tuple[str, int, int], ...] = (
 # Physical domain randomization context vector xi:
 # [robot_static_fric(1), robot_dyn_fric(1), obj_static_fric(1), obj_dyn_fric(1),
 #  obj_mass_scale(1), joint_default_offset(29), torso_com_offset(3)] = 37
+# Optional 38th channel (`XI_DELAY_DIM`): normalized causal actuator delay level (`delay_steps / 2.0`).
 XI_DIM = 37
+XI_DELAY_DIM = 38
 
 
 @dataclass
@@ -273,6 +278,9 @@ class SugarHOITask:
         flat_feet_weight: float = 0.0,
         cmd_noise_scale: float = 1.0,
         palm_slip_weight: float = 0.35,
+        use_box_sdf: bool = False,
+        box_half_extents: tuple[float, float, float] = (0.17, 0.15, 0.14),
+        history_len: int = HISTORY_LEN,
     ) -> None:
         self.fk = fk
         self.profile = resolve_task_profile(task_name_or_id, stage=stage)
@@ -284,9 +292,19 @@ class SugarHOITask:
         self.flat_feet_weight = float(flat_feet_weight)
         self.cmd_noise_scale = float(cmd_noise_scale)
         self.palm_slip_weight = float(palm_slip_weight)
+        self.use_box_sdf = bool(use_box_sdf)
+        self.history_len = max(1, int(history_len))
+        self.wm_state_feat_dim = WM_STATE_FEAT_SDF_DIM if self.use_box_sdf else WM_STATE_FEAT_DIM
         self.anchor_idx = fk.anchor_tracked_idx  # 7 (`torso_link`)
         self.ee_indices = [SUGAR_TRACKED_BODY_NAMES.index(n) for n in SUGAR_EE_TERMINATION_BODY_NAMES]
         dev = fk.default_joint_pos.device
+        self._box_half = torch.tensor(box_half_extents, dtype=torch.float32, device=dev)
+        self._sdf_sphere_radii = torch.tensor(
+            [0.030, 0.030, 0.035, 0.035, 0.045, 0.045, 0.110],
+            dtype=torch.float32,
+            device=dev,
+        )
+        self._chest_local_offset = torch.tensor([0.06, 0.0, 0.08], dtype=torch.float32, device=dev)
         # Left / right inner rubber-palm contact centers relative to wrist_yaw_link (tracked indices [10, 13])
         self._palm_local_offset_from_wrist = torch.tensor(
             [[0.1065, -0.019, 0.0], [0.1065, 0.019, 0.0]],
@@ -310,6 +328,9 @@ class SugarHOITask:
     def to(self, device: torch.device | str) -> "SugarHOITask":
         """Move all internal task constant buffers onto `device` (used by 2-GPU async pipeline)."""
         dev = torch.device(device)
+        self._box_half = self._box_half.to(dev)
+        self._sdf_sphere_radii = self._sdf_sphere_radii.to(dev)
+        self._chest_local_offset = self._chest_local_offset.to(dev)
         self._palm_local_offset_from_wrist = self._palm_local_offset_from_wrist.to(dev)
         self._box_center_from_palm_mid = self._box_center_from_palm_mid.to(dev)
         self._extra_torque_weights = self._extra_torque_weights.to(dev)
@@ -405,13 +426,62 @@ class SugarHOITask:
     # 2. SE(2)-invariant world model features, delta integration & loss
     # ------------------------------------------------------------------
 
+    def _compute_box_contact_sdf(
+        self,
+        fk_res: FKResult,
+        obj_pos: Tensor,
+        R_obj: Tensor,
+        R_h_inv: Tensor,
+        reach: float = 0.25,
+    ) -> Tensor:
+        """Differentiable 7-sphere analytical OBB SDF `(B, 28)` adapted from SuperVisualMimic `TerrainProbe`.
+
+        Spheres: L/R rubber palm, L/R wrist_yaw, L/R forearm midpoints, and torso chest.
+        Returns `[clearance / reach (1), faded_outward_normal_in_heading_frame (3)]` per sphere.
+        """
+        B = obj_pos.shape[0]
+        tp = fk_res.tracked_pos_w
+        tm = fk_res.tracked_rotmat_w
+
+        palm_off = self._palm_local_offset_from_wrist.to(obj_pos.device).unsqueeze(0)
+        palms_w = tp[:, [10, 13]] + mat_vec(tm[:, [10, 13]], palm_off)       # (B, 2, 3)
+        wrists_w = tp[:, [10, 13]]                                           # (B, 2, 3)
+        forearms_w = 0.5 * (tp[:, [9, 12]] + tp[:, [10, 13]])                # (B, 2, 3)
+        chest_off = self._chest_local_offset.to(obj_pos.device).unsqueeze(0).expand(B, -1)
+        chest_w = (fk_res.anchor_pos_w + mat_vec(fk_res.anchor_rotmat_w, chest_off)).unsqueeze(1)  # (B, 1, 3)
+
+        centers_w = torch.cat([palms_w, wrists_w, forearms_w, chest_w], dim=1)  # (B, 7, 3)
+        p_loc = mat_t_vec(R_obj.unsqueeze(1), centers_w - obj_pos.unsqueeze(1))  # (B, 7, 3)
+
+        h = self._box_half.to(obj_pos.device).view(1, 1, 3)
+        radii = self._sdf_sphere_radii.to(obj_pos.device).view(1, 7)
+        q = p_loc.abs() - h                                                  # (B, 7, 3)
+        q_pos = q.clamp_min(0.0)
+        d_out = torch.sqrt((q_pos * q_pos).sum(dim=-1) + 1e-12)              # (B, 7) NaN-safe at 0
+        q_max, q_argmax = q.max(dim=-1)
+        d_in = q_max.clamp_max(0.0)
+        sdf = d_out + d_in - radii                                           # (B, 7)
+
+        signs = torch.where(p_loc >= 0.0, 1.0, -1.0)
+        n_out = signs * q_pos / torch.sqrt((q_pos * q_pos).sum(dim=-1, keepdim=True) + 1e-8)
+        n_in = signs * F.one_hot(q_argmax, num_classes=3).to(dtype=p_loc.dtype)
+        n_loc = torch.where((q_max > 0.0).unsqueeze(-1), n_out, n_in)        # (B, 7, 3)
+
+        R_h_obj = mat_mul(R_h_inv, R_obj)                                    # (B, 3, 3)
+        n_h = mat_vec(R_h_obj.unsqueeze(1), n_loc)                           # (B, 7, 3)
+
+        inv_r = 1.0 / float(reach)
+        c_norm = (sdf * inv_r).clamp(-1.0, 1.0).unsqueeze(-1)                # (B, 7, 1)
+        fade = (1.0 - sdf.clamp(0.0, float(reach)) * inv_r).unsqueeze(-1)    # (B, 7, 1)
+        return torch.cat([c_norm, n_h * fade], dim=-1).reshape(B, WM_BOX_SDF_DIM)
+
     def state_features(
         self,
         s_flat: Tensor,
         fk_res: FKResult | None = None,
         obj_rotmat_w: Tensor | None = None,
     ) -> Tensor:
-        """Extract 123-D SE(2)-invariant robot-object-contact-anticollision feature vector for `JointWorldModel`."""
+        """Extract 123-D (or 151-D with `use_box_sdf=True`) SE(2)-invariant feature vector for `JointWorldModel`."""
         if fk_res is None:
             fk_res = self.run_fk(s_flat, with_quat=False, with_anchor_quat=False)
         (
@@ -451,23 +521,23 @@ class SugarHOITask:
         rel_pts_w = pts_w - obj_pos.unsqueeze(1)
         rel_pts_obj = mat_t_vec(R_obj.unsqueeze(1), rel_pts_w).reshape(s_flat.shape[0], -1)
 
-        return torch.cat(
-            [
-                z_root,
-                rot6d_root,
-                q,
-                v_h,
-                w_h,
-                qd,
-                obj_pos_h,
-                obj_rel_z,
-                rot6d_obj,
-                obj_v_h,
-                obj_w_h,
-                rel_pts_obj,
-            ],
-            dim=-1,
-        )
+        parts = [
+            z_root,
+            rot6d_root,
+            q,
+            v_h,
+            w_h,
+            qd,
+            obj_pos_h,
+            obj_rel_z,
+            rot6d_obj,
+            obj_v_h,
+            obj_w_h,
+            rel_pts_obj,
+        ]
+        if self.use_box_sdf:
+            parts.append(self._compute_box_contact_sdf(fk_res, obj_pos, R_obj, R_h_inv))
+        return torch.cat(parts, dim=-1)
 
     @staticmethod
     def compute_state_delta(
@@ -955,11 +1025,11 @@ class SugarHOITask:
         add_noise: bool = False,
         grav_bias: Tensor | None = None,
     ) -> TrackerHistoryState:
-        """Build 5-frame `TrackerHistoryState` from state history `(B, 5, 84)` and actions `(B, 5, 29)`."""
+        """Build L-frame `TrackerHistoryState` from state history `(B, L, 84)` and actions `(B, L, 29)`."""
         B, L, _ = s_seq.shape
-        assert L == HISTORY_LEN
+        assert L >= 1
         xi_flat = (
-            xi.unsqueeze(1).expand(-1, L, -1).reshape(B * L, XI_DIM)
+            xi.unsqueeze(1).expand(-1, L, -1).reshape(B * L, xi.shape[-1])
             if xi is not None
             else None
         )
@@ -983,6 +1053,26 @@ class SugarHOITask:
             project_gravity=p_grav.reshape(B, L, 3),
             is_noisy=bool(add_noise),
         )
+
+    def build_pure_proprio_history(
+        self,
+        hist: TrackerHistoryState,
+        add_noise: bool = False,
+    ) -> Tensor:
+        """Construct pure proprioceptive history `(B, L * 93)` WITHOUT any explicit object pose."""
+        B = hist.base_ang_vel.shape[0]
+        b_ang = hist.base_ang_vel.reshape(B, -1)
+        j_pos = hist.joint_pos_rel.reshape(B, -1)
+        j_vel = hist.joint_vel_rel.reshape(B, -1)
+        acts = hist.actions.reshape(B, -1)
+        p_grav = hist.project_gravity.reshape(B, -1)
+        if add_noise and not hist.is_noisy:
+            _u = self._uniform_noise
+            b_ang = _u(b_ang, 0.20)
+            j_pos = _u(j_pos, 0.01)
+            j_vel = _u(j_vel, 0.50)
+            p_grav = _u(p_grav, 0.08)
+        return torch.cat([b_ang, j_pos, j_vel, acts, p_grav], dim=-1)
 
     def advance_tracker_history(
         self,

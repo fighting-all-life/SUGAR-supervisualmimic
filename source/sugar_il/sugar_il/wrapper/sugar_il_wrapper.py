@@ -22,14 +22,14 @@ DOWNSAMPLE_RATE = 5
 @dataclass
 class GeneratorObs:
 
-    obj_pos_b: torch.Tensor          # (num_envs, n_obs_steps, 3)
-    obj_ori_b: torch.Tensor          # (num_envs, n_obs_steps, 4) quaternion wxyz
-    joint_pos: torch.Tensor          # (num_envs, n_obs_steps, 29)
-    project_gravity: torch.Tensor    # (num_envs, n_obs_steps, 3)
-    target_obj_pos_b: torch.Tensor   # (num_envs, n_obs_steps, 3)
-    target_obj_ori_b: torch.Tensor   # (num_envs, n_obs_steps, 4) quaternion wxyz
-    last_command: torch.Tensor
-
+    obj_pos_b: Optional[torch.Tensor] = None       # (num_envs, T, 3) (unused when use_depth=True)
+    obj_ori_b: Optional[torch.Tensor] = None       # (num_envs, T, 4) quaternion wxyz (unused when use_depth=True)
+    joint_pos: Optional[torch.Tensor] = None       # (num_envs, T, 29)
+    project_gravity: Optional[torch.Tensor] = None # (num_envs, T, 3)
+    target_obj_pos_b: Optional[torch.Tensor] = None # (num_envs, T, 3)
+    target_obj_ori_b: Optional[torch.Tensor] = None # (num_envs, T, 4) quaternion wxyz
+    last_command: Optional[torch.Tensor] = None     # (num_envs, T, 36)
+    depth_img: Optional[torch.Tensor] = None        # (num_envs, T, 1, 58, 87) when use_depth=True
 
 
 class GeneratorWrapper:
@@ -41,6 +41,7 @@ class GeneratorWrapper:
                 use_last_action: bool,
                 use_target: bool,
                 use_proprio: bool = False,
+                use_depth: bool = False,
                 device: str = "cuda"):
 
         self.policy = policy
@@ -53,6 +54,7 @@ class GeneratorWrapper:
         self.use_last_action = use_last_action
         self.use_target = use_target
         self.use_proprio = bool(use_proprio)
+        self.use_depth = bool(use_depth)
 
     
     @classmethod
@@ -82,6 +84,7 @@ class GeneratorWrapper:
         # Extract policy config
         policy_cfg = cfg.policy
         use_proprio = bool(cfg.get("use_proprio", policy_cfg.get("use_proprio", False)))
+        use_depth = bool(cfg.get("use_depth", policy_cfg.obs_encoder.get("use_depth", False)))
         last_action_drop_prob = policy_cfg.get("last_action_drop_prob", None)
         
         # Build shape_meta (需要包含obs和action)
@@ -101,6 +104,7 @@ class GeneratorWrapper:
             use_last_action=use_last_action,
             use_target=use_target,
             use_proprio=use_proprio,
+            use_depth=use_depth,
         )
         
         # Create noise scheduler matching training config (DDIMScheduler by default; backward-compatible with DDPMScheduler)
@@ -154,12 +158,13 @@ class GeneratorWrapper:
         print(f"  n_obs_steps: {cfg.n_obs_steps}")
         print(f"  n_action_steps: {cfg.n_action_steps}")
         print(f"  horizon: {cfg.n_obs_steps + cfg.n_action_steps - 1}")
-        print(f"  action_dim: {policy.action_dim} | use_proprio: {use_proprio} | ema: {use_ema_ckpt}")
+        print(f"  action_dim: {policy.action_dim} | use_proprio: {use_proprio} | use_depth: {use_depth} | ema: {use_ema_ckpt}")
         
         return cls(policy, cfg, 
                    use_last_action=use_last_action,
                    use_target=use_target,
                    use_proprio=use_proprio,
+                   use_depth=use_depth,
                    device = device)
     
     @staticmethod
@@ -247,35 +252,40 @@ class GeneratorWrapper:
 
     
     def _prepare_obs_dict(self, obs: GeneratorObs) -> Dict[str, torch.Tensor]:
-        """
-        Convert GeneratorObs to model input format.
-        
-        Converts quaternions to 6D rotation.
-        Input already has time dimension: (num_envs, n_obs_steps, dim)
-        """
-        # Convert quaternions to 6D rotation: (num_envs, n_obs_steps, 4) -> (num_envs, n_obs_steps, 6)
-        obj_ori_6d = self.quat_to_6d_rotation_col(obs.obj_ori_b)
-        target_obj_ori_6d = self.quat_to_6d_rotation_col(obs.target_obj_ori_b)
-        # Already have time dimension: (num_envs, n_obs_steps, dim)
+        """Convert GeneratorObs to model input format (supports both legacy state-pose and end-to-end depth)."""
+        def _ds(x: torch.Tensor) -> torch.Tensor:
+            if x.shape[1] == self.n_obs_steps:
+                return x
+            return x[:, ::DOWNSAMPLE_RATE]
 
-        obs_dict = {
-                'obj_pos_b': obs.obj_pos_b[:,::DOWNSAMPLE_RATE],               # (B, T, 3)
-                'obj_ori_b': obj_ori_6d[:,::DOWNSAMPLE_RATE],                  # (B, T, 6)
-        }
+        obs_dict: Dict[str, torch.Tensor] = {}
+        if self.use_depth:
+            assert obs.depth_img is not None, "Depth Generator requires `GeneratorObs.depth_img`!"
+            obs_dict['depth_img'] = _ds(obs.depth_img)
+        else:
+            assert obs.obj_pos_b is not None and obs.obj_ori_b is not None
+            obj_ori_6d = self.quat_to_6d_rotation_col(obs.obj_ori_b)
+            obs_dict['obj_pos_b'] = _ds(obs.obj_pos_b)
+            obs_dict['obj_ori_b'] = _ds(obj_ori_6d)
+
         if self.use_target:
-            obs_dict['target_obj_pos_b'] = obs.target_obj_pos_b[:,::DOWNSAMPLE_RATE] # (B, T, 3)
-            obs_dict['target_obj_ori_b'] = target_obj_ori_6d[:,::DOWNSAMPLE_RATE]    # (B, T, 6)
+            assert obs.target_obj_pos_b is not None and obs.target_obj_ori_b is not None
+            target_obj_ori_6d = self.quat_to_6d_rotation_col(obs.target_obj_ori_b)
+            obs_dict['target_obj_pos_b'] = _ds(obs.target_obj_pos_b)
+            obs_dict['target_obj_ori_b'] = _ds(target_obj_ori_6d)
 
         if self.use_last_action:
-            obs_dict['last_action'] = obs.last_command[:,::DOWNSAMPLE_RATE]
+            assert obs.last_command is not None
+            obs_dict['last_action'] = _ds(obs.last_command)
             if self.use_proprio:
-                obs_dict['joint_pos'] = obs.joint_pos[:,::DOWNSAMPLE_RATE]
-                obs_dict['project_gravity'] = obs.project_gravity[:,::DOWNSAMPLE_RATE]
+                assert obs.joint_pos is not None and obs.project_gravity is not None
+                obs_dict['joint_pos'] = _ds(obs.joint_pos)
+                obs_dict['project_gravity'] = _ds(obs.project_gravity)
         else:
-            obs_dict['joint_pos'] = obs.joint_pos[:,::DOWNSAMPLE_RATE]
-            obs_dict['project_gravity'] = obs.project_gravity[:,::DOWNSAMPLE_RATE]
-        
-        
+            assert obs.joint_pos is not None and obs.project_gravity is not None
+            obs_dict['joint_pos'] = _ds(obs.joint_pos)
+            obs_dict['project_gravity'] = _ds(obs.project_gravity)
+
         return obs_dict
     
     def _parse_action(self, action: torch.Tensor):

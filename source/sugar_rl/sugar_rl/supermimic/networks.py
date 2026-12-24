@@ -40,6 +40,7 @@ from .hoi_task import (
     CONTACT_DIM,
     DELTA_DIM,
     PRIVILEGED_OBS_DIM,
+    PROPRIO_STEP_DIM,
     RefFrame,
     SugarHOITask,
     TERM_FEAT_DIM,
@@ -146,6 +147,7 @@ class JointWorldModel(nn.Module):
         super().__init__()
         self.state_feat_dim = state_feat_dim
         self.action_dim = action_dim
+        self.xi_dim = xi_dim
         self.term_feat_dim = term_feat_dim
         self.hidden_dims = tuple(hidden_dims)
         self.term_hidden_dims = tuple(term_hidden_dims)
@@ -567,6 +569,382 @@ class EncDecSuperMimicPolicy(nn.Module):
     @torch.no_grad()
     def act_inference(self, obs_raw: Tensor) -> Tensor:
         return self.forward_mean(obs_raw, update_rms=False)
+
+
+class DepthGoalEncoder(nn.Module):
+    """Strided CNN (`58x87` depth -> `128-D`) + MLP (`[128 || cmd_36 || proprio_hist]` -> `32-D` tanh latent)."""
+
+    def __init__(
+        self,
+        cmd_dim: int = TRACKER_CMD_DIM,
+        proprio_dim: int = 10 * PROPRIO_STEP_DIM,
+        depth_shape: tuple[int, int] = (58, 87),
+        depth_feat_dim: int = 128,
+        hidden_dims: Sequence[int] = (1024, 512, 256),
+        latent_dim: int = 32,
+    ) -> None:
+        super().__init__()
+        self.cmd_dim = int(cmd_dim)
+        self.proprio_dim = int(proprio_dim)
+        self.depth_shape = (int(depth_shape[0]), int(depth_shape[1]))
+        self.depth_feat_dim = int(depth_feat_dim)
+        self.hidden_dims = tuple(int(h) for h in hidden_dims)
+        self.latent_dim = int(latent_dim)
+
+        self.cnn = nn.Sequential(
+            nn.Conv2d(1, 16, kernel_size=5, stride=2, padding=2),
+            nn.ELU(),
+            nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
+            nn.ELU(),
+            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
+            nn.ELU(),
+            nn.Conv2d(64, 64, kernel_size=3, stride=2, padding=1),
+            nn.ELU(),
+            nn.Flatten(1),
+        )
+        with torch.no_grad():
+            dummy = torch.zeros((1, 1, self.depth_shape[0], self.depth_shape[1]))
+            flat_dim = int(self.cnn(dummy).shape[-1])
+        proj_lin = nn.Linear(flat_dim, self.depth_feat_dim)
+        nn.init.orthogonal_(proj_lin.weight, gain=1.414)
+        nn.init.zeros_(proj_lin.bias)
+        self.depth_proj = nn.Sequential(proj_lin, nn.LayerNorm(self.depth_feat_dim), nn.SiLU())
+
+        self.mlp = _build_mlp(
+            self.depth_feat_dim + self.cmd_dim + self.proprio_dim,
+            self.hidden_dims,
+            out_dim=self.latent_dim,
+            out_gain=1.0,
+        )
+
+    def embed_depth(self, depth_img: Tensor) -> Tensor:
+        """Encode `(B, 1, H, W)` normalized depth image into `(B, depth_feat_dim)`."""
+        if depth_img.ndim == 3:
+            depth_img = depth_img.unsqueeze(1)
+        with _autocast_ctx(depth_img):
+            h = self.cnn(depth_img)
+            emb = self.depth_proj(h)
+        return emb.float()
+
+    def head(self, depth_emb: Tensor, cmd_n: Tensor, proprio_n: Tensor) -> Tensor:
+        """Fuse depth embedding + normalized command + normalized proprio history into `32-D` tanh latent."""
+        x = torch.cat([depth_emb, cmd_n, proprio_n], dim=-1)
+        with _autocast_ctx(x):
+            z = torch.tanh(self.mlp(x))
+        return z.float()
+
+    def forward(self, depth_img: Tensor, cmd_n: Tensor, proprio_n: Tensor) -> Tensor:
+        return self.head(self.embed_depth(depth_img), cmd_n, proprio_n)
+
+
+class MultiEncoderDepthPolicy(nn.Module):
+    """SuperVisualMimic-style All-in-One Policy (`AnchorEncoder` + `DepthGoalEncoder` -> `SharedDecoder`).
+
+    Merges Stage 1 Refiner (`anchor_encoder` reading 890-D privileged state/future) and Stage 3
+    End-to-End Depth Tracker (`depth_encoder` reading `58x87` depth + 36-D cmd + L-step pure proprio)
+    onto a single shared motor `shared_decoder([z(32) || pure_proprio_hist(L*93)] -> 29-D action)`.
+    """
+
+    policy_arch: str = "multi_enc_depth"
+
+    def __init__(
+        self,
+        priv_obs_dim: int = PRIVILEGED_OBS_DIM,
+        cmd_dim: int = TRACKER_CMD_DIM,
+        history_len: int = 10,
+        action_dim: int = 29,
+        depth_shape: tuple[int, int] = (58, 87),
+        depth_feat_dim: int = 128,
+        latent_dim: int = 32,
+        anchor_hidden_dims: Sequence[int] = (2048, 1024, 512, 256),
+        depth_hidden_dims: Sequence[int] = (1024, 512, 256),
+        dec_hidden_dims: Sequence[int] = (2048, 1024, 512, 256),
+        default_joint_pos: Tensor | None = None,
+        action_scale: Tensor | None = None,
+        use_ref_residual: bool = False,
+        joint_names: Sequence[str] | None = None,
+        legs_use_residual: bool = False,
+        init_std: float = 0.20,
+        min_std: float = 0.02,
+        max_std: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self.priv_obs_dim = int(priv_obs_dim)
+        self.obs_dim = self.priv_obs_dim
+        self.cmd_dim = int(cmd_dim)
+        self.history_len = max(1, int(history_len))
+        self.proprio_dim = self.history_len * PROPRIO_STEP_DIM
+        self.action_dim = int(action_dim)
+        self.depth_shape = (int(depth_shape[0]), int(depth_shape[1]))
+        self.depth_feat_dim = int(depth_feat_dim)
+        self.latent_dim = int(latent_dim)
+        self.anchor_hidden_dims = tuple(int(h) for h in anchor_hidden_dims)
+        self.depth_hidden_dims = tuple(int(h) for h in depth_hidden_dims)
+        self.dec_hidden_dims = tuple(int(h) for h in dec_hidden_dims)
+        self.hidden_dims = self.dec_hidden_dims
+        self.use_ref_residual = bool(use_ref_residual)
+        self.joint_names = list(joint_names) if joint_names is not None else None
+        self.legs_use_residual = bool(legs_use_residual)
+        self.min_std = float(min_std)
+        self.max_std = float(max_std)
+
+        self.priv_rms = RunningMeanStd(self.priv_obs_dim)
+        self.cmd_rms = RunningMeanStd(self.cmd_dim)
+        self.proprio_rms = RunningMeanStd(self.proprio_dim)
+
+        self.anchor_encoder = _build_mlp(
+            self.priv_obs_dim, self.anchor_hidden_dims, out_dim=self.latent_dim, out_gain=1.0
+        )
+        self.depth_encoder = DepthGoalEncoder(
+            cmd_dim=self.cmd_dim,
+            proprio_dim=self.proprio_dim,
+            depth_shape=self.depth_shape,
+            depth_feat_dim=self.depth_feat_dim,
+            hidden_dims=self.depth_hidden_dims,
+            latent_dim=self.latent_dim,
+        )
+        self.shared_decoder = _build_mlp(
+            self.latent_dim + self.proprio_dim,
+            self.dec_hidden_dims,
+            out_dim=self.action_dim,
+            out_gain=0.01,
+        )
+        last_lin = self.shared_decoder[-1]
+        assert isinstance(last_lin, nn.Linear)
+        with torch.no_grad():
+            last_lin.bias.mul_(0.01)
+
+        init_log_std = float(torch.tensor(init_std).log().item())
+        self.log_std = nn.Parameter(torch.full((self.action_dim,), init_log_std, dtype=torch.float32))
+
+        if default_joint_pos is None:
+            default_joint_pos = torch.zeros(self.action_dim, dtype=torch.float32)
+        if action_scale is None:
+            action_scale = torch.ones(self.action_dim, dtype=torch.float32)
+        self.register_buffer("default_joint_pos", default_joint_pos.clone().float())
+        self.register_buffer("action_scale", action_scale.clone().float())
+        self.register_buffer(
+            "residual_mask",
+            build_residual_mask(joint_names, action_dim=self.action_dim, legs_use_residual=legs_use_residual),
+        )
+
+    def sync_actuator_buffers(self, default_joint_pos: Tensor, action_scale: Tensor) -> None:
+        self.default_joint_pos.copy_(default_joint_pos.to(self.default_joint_pos.device))
+        self.action_scale.copy_(action_scale.to(self.action_scale.device))
+
+    def std(self) -> Tensor:
+        return self.log_std.exp().clamp(self.min_std, self.max_std)
+
+    @torch.no_grad()
+    def update_unified_rms(
+        self,
+        obs_priv: Tensor | None = None,
+        cmd_36: Tensor | None = None,
+        proprio_hist: Tensor | None = None,
+    ) -> None:
+        if obs_priv is not None and obs_priv.shape[0] >= 2:
+            self.priv_rms.update(obs_priv)
+        if cmd_36 is not None and cmd_36.shape[0] >= 2:
+            self.cmd_rms.update(cmd_36)
+        if proprio_hist is not None and proprio_hist.shape[0] >= 2:
+            self.proprio_rms.update(proprio_hist)
+
+    def encode_anchor(self, obs_priv: Tensor) -> Tensor:
+        priv_n = self.priv_rms(obs_priv)
+        with _autocast_ctx(priv_n):
+            z = torch.tanh(self.anchor_encoder(priv_n))
+        return z.float()
+
+    def encode_depth(self, depth_img: Tensor, cmd_36: Tensor, proprio_hist: Tensor) -> Tensor:
+        cmd_n = self.cmd_rms(cmd_36)
+        prop_n = self.proprio_rms(proprio_hist)
+        return self.depth_encoder(depth_img, cmd_n, prop_n)
+
+    def decode(self, z: Tensor, proprio_hist: Tensor, q_ref: Tensor | None = None) -> tuple[Tensor, Tensor]:
+        prop_n = self.proprio_rms(proprio_hist)
+        dec_in = torch.cat([z, prop_n], dim=-1)
+        with _autocast_ctx(dec_in):
+            h = self.shared_decoder[:-1](dec_in)
+        raw_out = self.shared_decoder[-1](h.float())
+        if self.use_ref_residual and q_ref is not None:
+            ref_bias = (q_ref - self.default_joint_pos) / self.action_scale.clamp_min(1e-6)
+            return ref_bias * self.residual_mask + raw_out, raw_out
+        return raw_out, raw_out
+
+    def forward_anchor(
+        self, obs_priv: Tensor, proprio_hist: Tensor, q_ref: Tensor | None = None
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        z_a = self.encode_anchor(obs_priv)
+        a_mean, raw_out = self.decode(z_a, proprio_hist, q_ref=q_ref)
+        return a_mean, raw_out, z_a
+
+    def forward_depth(
+        self, depth_img: Tensor, cmd_36: Tensor, proprio_hist: Tensor, q_ref: Tensor | None = None
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        z_d = self.encode_depth(depth_img, cmd_36, proprio_hist)
+        a_mean, raw_out = self.decode(z_d, proprio_hist, q_ref=q_ref)
+        return a_mean, raw_out, z_d
+
+    def forward_unified(
+        self,
+        obs_priv: Tensor,
+        depth_img_d: Tensor | None,
+        cmd_36_d: Tensor | None,
+        proprio_hist: Tensor,
+        anchor_count: int,
+        *,
+        q_ref: Tensor | None = None,
+        compute_latent_bc: bool = True,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Run `[:anchor_count]` via `AnchorEncoder` and `[anchor_count:]` via `DepthGoalEncoder`
+        through ONE batched `SharedDecoder`, plus detached-history Latent BC on the depth slice.
+        """
+        B = obs_priv.shape[0]
+        a_n = max(0, min(B, int(anchor_count)))
+        d_n = B - a_n
+        latent_bc = torch.zeros(B, dtype=torch.float32, device=obs_priv.device)
+
+        if d_n == 0:
+            z = self.encode_anchor(obs_priv)
+        elif a_n == 0:
+            assert depth_img_d is not None and cmd_36_d is not None
+            d_emb = self.depth_encoder.embed_depth(depth_img_d)
+            cmd_n = self.cmd_rms(cmd_36_d)
+            prop_n = self.proprio_rms(proprio_hist)
+            z = self.depth_encoder.head(d_emb, cmd_n, prop_n)
+            if compute_latent_bc:
+                with torch.no_grad():
+                    z_tgt = self.encode_anchor(obs_priv.detach())
+                z_bc = self.depth_encoder.head(d_emb, cmd_n, prop_n.detach())
+                latent_bc = ((z_bc - z_tgt) ** 2).mean(dim=-1)
+        else:
+            assert depth_img_d is not None and cmd_36_d is not None
+            z_a = self.encode_anchor(obs_priv[:a_n])
+            d_emb = self.depth_encoder.embed_depth(depth_img_d)
+            cmd_n_d = self.cmd_rms(cmd_36_d)
+            prop_n_d = self.proprio_rms(proprio_hist[a_n:])
+            z_d = self.depth_encoder.head(d_emb, cmd_n_d, prop_n_d)
+            z = torch.cat([z_a, z_d], dim=0)
+            if compute_latent_bc:
+                with torch.no_grad():
+                    z_tgt = self.encode_anchor(obs_priv[a_n:].detach())
+                z_d_bc = self.depth_encoder.head(d_emb, cmd_n_d, prop_n_d.detach())
+                bc_d = ((z_d_bc - z_tgt) ** 2).mean(dim=-1)
+                latent_bc = torch.cat([torch.zeros(a_n, dtype=torch.float32, device=obs_priv.device), bc_d], dim=0)
+
+        a_mean, raw_out = self.decode(z, proprio_hist, q_ref=q_ref)
+        return a_mean, raw_out, latent_bc
+
+    @torch.no_grad()
+    def act_inference_depth(self, depth_img: Tensor, cmd_36: Tensor, proprio_hist: Tensor) -> Tensor:
+        return self.forward_depth(depth_img, cmd_36, proprio_hist, q_ref=cmd_36[..., : self.action_dim])[0]
+
+    def export_depth_tracker_state_dict(self) -> dict[str, Tensor]:
+        """Extract standalone `StandaloneDepthTrackerPolicy` weights (drops `anchor_encoder` & `priv_rms`)."""
+        keep_prefixes = (
+            "cmd_rms.",
+            "proprio_rms.",
+            "depth_encoder.",
+            "shared_decoder.",
+            "log_std",
+            "default_joint_pos",
+            "action_scale",
+            "residual_mask",
+        )
+        return {
+            k: v.detach().clone()
+            for k, v in self.state_dict().items()
+            if k.startswith(keep_prefixes)
+        }
+
+
+class StandaloneDepthTrackerPolicy(nn.Module):
+    """Deployment-only End-to-End Depth Tracker (`DepthGoalEncoder + SharedDecoder`, zero privileged inputs).
+
+    Clean 3-tensor forward signature `(depth_58x87, cmd_36, proprio_hist) -> action_29` for ONNX/TensorRT.
+    """
+
+    policy_arch: str = "depth_tracker"
+
+    def __init__(
+        self,
+        cmd_dim: int = TRACKER_CMD_DIM,
+        history_len: int = 10,
+        action_dim: int = 29,
+        depth_shape: tuple[int, int] = (58, 87),
+        depth_feat_dim: int = 128,
+        latent_dim: int = 32,
+        depth_hidden_dims: Sequence[int] = (1024, 512, 256),
+        dec_hidden_dims: Sequence[int] = (2048, 1024, 512, 256),
+        default_joint_pos: Tensor | None = None,
+        action_scale: Tensor | None = None,
+        use_ref_residual: bool = False,
+        joint_names: Sequence[str] | None = None,
+        legs_use_residual: bool = False,
+        init_std: float = 0.20,
+    ) -> None:
+        super().__init__()
+        self.cmd_dim = int(cmd_dim)
+        self.history_len = max(1, int(history_len))
+        self.proprio_dim = self.history_len * PROPRIO_STEP_DIM
+        self.obs_dim = self.cmd_dim + self.proprio_dim
+        self.action_dim = int(action_dim)
+        self.depth_shape = (int(depth_shape[0]), int(depth_shape[1]))
+        self.depth_feat_dim = int(depth_feat_dim)
+        self.latent_dim = int(latent_dim)
+        self.depth_hidden_dims = tuple(int(h) for h in depth_hidden_dims)
+        self.dec_hidden_dims = tuple(int(h) for h in dec_hidden_dims)
+        self.hidden_dims = self.dec_hidden_dims
+        self.use_ref_residual = bool(use_ref_residual)
+        self.joint_names = list(joint_names) if joint_names is not None else None
+        self.legs_use_residual = bool(legs_use_residual)
+
+        self.cmd_rms = RunningMeanStd(self.cmd_dim)
+        self.proprio_rms = RunningMeanStd(self.proprio_dim)
+        self.depth_encoder = DepthGoalEncoder(
+            cmd_dim=self.cmd_dim,
+            proprio_dim=self.proprio_dim,
+            depth_shape=self.depth_shape,
+            depth_feat_dim=self.depth_feat_dim,
+            hidden_dims=self.depth_hidden_dims,
+            latent_dim=self.latent_dim,
+        )
+        self.shared_decoder = _build_mlp(
+            self.latent_dim + self.proprio_dim,
+            self.dec_hidden_dims,
+            out_dim=self.action_dim,
+            out_gain=0.01,
+        )
+        init_log_std = float(torch.tensor(init_std).log().item())
+        self.log_std = nn.Parameter(torch.full((self.action_dim,), init_log_std, dtype=torch.float32))
+        if default_joint_pos is None:
+            default_joint_pos = torch.zeros(self.action_dim, dtype=torch.float32)
+        if action_scale is None:
+            action_scale = torch.ones(self.action_dim, dtype=torch.float32)
+        self.register_buffer("default_joint_pos", default_joint_pos.clone().float())
+        self.register_buffer("action_scale", action_scale.clone().float())
+        self.register_buffer(
+            "residual_mask",
+            build_residual_mask(joint_names, action_dim=self.action_dim, legs_use_residual=legs_use_residual),
+        )
+
+    def forward(self, depth_img: Tensor, cmd_36: Tensor, proprio_hist: Tensor) -> Tensor:
+        cmd_n = self.cmd_rms(cmd_36)
+        prop_n = self.proprio_rms(proprio_hist)
+        z = self.depth_encoder(depth_img, cmd_n, prop_n)
+        dec_in = torch.cat([z, prop_n], dim=-1)
+        with _autocast_ctx(dec_in):
+            h = self.shared_decoder[:-1](dec_in)
+        raw_out = self.shared_decoder[-1](h.float())
+        if self.use_ref_residual:
+            q_ref = cmd_36[..., : self.action_dim]
+            ref_bias = (q_ref - self.default_joint_pos) / self.action_scale.clamp_min(1e-6)
+            return ref_bias * self.residual_mask + raw_out
+        return raw_out
+
+    @torch.no_grad()
+    def act_inference(self, depth_img: Tensor, cmd_36: Tensor, proprio_hist: Tensor) -> Tensor:
+        return self.forward(depth_img, cmd_36, proprio_hist)
 
 
 class SuperMimicCritic(nn.Module):

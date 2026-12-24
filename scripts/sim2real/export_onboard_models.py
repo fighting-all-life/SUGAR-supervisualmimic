@@ -33,11 +33,47 @@ for _p in (str(_FUSION_ROOT), str(_SUGAR_RL_SRC), str(_SUGAR_IL_SRC)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from scripts.sim2real.depth_processor import DEFAULT_G1_POLICY_CAMERA  # noqa: E402
 from scripts.sim2real.generator_numpy_runtime import NumpyDDIMGeneratorRuntime  # noqa: E402
 from scripts.sim2sim.export_policy_onnx import export_supermimic_onnx  # noqa: E402
 from scripts.sim2sim.policy_runner import load_tracker_checkpoint  # noqa: E402
 from sugar_il.wrapper.sugar_il_wrapper import DOWNSAMPLE_RATE, GeneratorObs, GeneratorWrapper  # noqa: E402
+from sugar_rl.supermimic.networks import StandaloneDepthTrackerPolicy  # noqa: E402
 from sugar_rl.supermimic.urdf_kinematics import build_g1_actuator_params  # noqa: E402
+
+
+class _DepthFlatGeneratorObsEncoderWrapper(nn.Module):
+    """Unpacks `(depth_img (B,T,1,58,87), nobs_flat (B,T,D_flat))` into depth-mode `obs_encoder`."""
+
+    def __init__(self, obs_encoder: nn.Module, use_last_action: bool, use_target: bool, use_proprio: bool) -> None:
+        super().__init__()
+        self.obs_encoder = obs_encoder
+        self.use_last_action = bool(use_last_action)
+        self.use_target = bool(use_target)
+        self.use_proprio = bool(use_proprio)
+
+    def forward(self, depth_img: Tensor, nobs_flat: Tensor) -> Tensor:
+        idx = 0
+        nobs: dict[str, Tensor] = {"depth_img": depth_img}
+        if self.use_last_action:
+            nobs["last_action"] = nobs_flat[..., idx : idx + 36]
+            idx += 36
+        else:
+            nobs["joint_pos"] = nobs_flat[..., idx : idx + 29]
+            idx += 29
+            nobs["project_gravity"] = nobs_flat[..., idx : idx + 3]
+            idx += 3
+        if self.use_target:
+            nobs["target_obj_pos_b"] = nobs_flat[..., idx : idx + 3]
+            idx += 3
+            nobs["target_obj_ori_b"] = nobs_flat[..., idx : idx + 6]
+            idx += 6
+        if self.use_last_action and self.use_proprio:
+            nobs["joint_pos"] = nobs_flat[..., idx : idx + 29]
+            idx += 29
+            nobs["project_gravity"] = nobs_flat[..., idx : idx + 3]
+            idx += 3
+        return self.obs_encoder(nobs, training=False)
 
 
 class _FlatGeneratorObsEncoderWrapper(nn.Module):
@@ -152,8 +188,11 @@ def export_onboard_bundle(
     out_p = Path(out_dir).resolve()
     out_p.mkdir(parents=True, exist_ok=True)
 
-    # 1. Export Tracker 510-D ONNX / JIT + hardware actuator metadata JSON
-    trk_onnx_path = out_p / "tracker_510d.onnx"
+    # 1. Export Tracker (`tracker_510d.onnx` OR `depth_tracker_58x87.onnx`) + hardware actuator metadata JSON
+    trk_bundle = load_tracker_checkpoint(tracker_ckpt, device="cpu")
+    is_depth_trk = isinstance(trk_bundle.policy, StandaloneDepthTrackerPolicy)
+    trk_onnx_name = "depth_tracker_58x87.onnx" if is_depth_trk else "tracker_510d.onnx"
+    trk_onnx_path = out_p / trk_onnx_name
     trk_report = export_supermimic_onnx(
         tracker_ckpt,
         trk_onnx_path,
@@ -161,12 +200,12 @@ def export_onboard_bundle(
         opset_version=opset_version,
         allow_torchscript_fallback=True,
     )
-    trk_bundle = load_tracker_checkpoint(tracker_ckpt, device="cpu")
     act_params = build_g1_actuator_params(trk_bundle.joint_names, soft_limit_factor=0.9, device="cpu")
-    trk_meta = {
+    trk_meta: dict[str, Any] = {
         "ckpt_source": str(Path(tracker_ckpt).resolve()),
         "ckpt_format": trk_bundle.ckpt_format,
-        "obs_dim": 510,
+        "policy_arch": "depth_tracker" if is_depth_trk else trk_report.get("policy_arch", "enc_dec"),
+        "obs_dim": int(trk_bundle.policy.obs_dim),
         "action_dim": 29,
         "opset_version": int(opset_version),
         "joint_names": list(trk_bundle.joint_names),
@@ -178,12 +217,18 @@ def export_onboard_bundle(
         "soft_lower": [float(x) for x in act_params.soft_lower.tolist()],
         "soft_upper": [float(x) for x in act_params.soft_upper.tolist()],
     }
+    if is_depth_trk:
+        trk_meta["history_len"] = int(trk_bundle.policy.history_len)
+        trk_meta["proprio_dim"] = int(trk_bundle.policy.proprio_dim)
+        trk_meta["depth_shape"] = [1, int(trk_bundle.policy.depth_shape[0]), int(trk_bundle.policy.depth_shape[1])]
+        trk_meta["camera_policy_cfg"] = dict(DEFAULT_G1_POLICY_CAMERA)
     meta_json_path = out_p / "tracker_meta.json"
     meta_json_path.write_text(json.dumps(trk_meta, indent=2), encoding="utf-8")
 
     # 2. Load Generator (automatically selects EMA weights when `use_ema=True`) & export normalizer/DDIM config
     gen_wrap = GeneratorWrapper.load(str(generator_ckpt), device="cpu")
     pol = gen_wrap.policy.float().eval()
+    gen_use_depth = bool(getattr(gen_wrap, "use_depth", False) or getattr(pol, "use_depth", False))
     sched_cfg = gen_wrap.cfg.policy.noise_scheduler
 
     npz_dict: dict[str, Any] = {
@@ -196,6 +241,7 @@ def export_onboard_bundle(
         "use_last_action": np.bool_(gen_wrap.use_last_action),
         "use_target": np.bool_(gen_wrap.use_target),
         "use_proprio": np.bool_(gen_wrap.use_proprio),
+        "use_depth": np.bool_(gen_use_depth),
         "supports_stand_start": np.bool_(getattr(gen_wrap.cfg, "supports_stand_start", False)),
         "num_train_timesteps": np.int64(sched_cfg.num_train_timesteps),
         "beta_start": np.float32(sched_cfg.beta_start),
@@ -214,31 +260,50 @@ def export_onboard_bundle(
     norm_npz_path = out_p / "generator_norm_cfg.npz"
     np.savez(str(norm_npz_path), **npz_dict)
 
-    enc_wrap = _FlatGeneratorObsEncoderWrapper(
-        pol.obs_encoder,
-        use_last_action=gen_wrap.use_last_action,
-        use_target=gen_wrap.use_target,
-        use_proprio=gen_wrap.use_proprio,
-    ).eval()
-    den_wrap = _SingleStepDenoiserWrapper(pol.model).eval()
+    if gen_use_depth:
+        enc_wrap: nn.Module = _DepthFlatGeneratorObsEncoderWrapper(
+            pol.obs_encoder,
+            use_last_action=gen_wrap.use_last_action,
+            use_target=gen_wrap.use_target,
+            use_proprio=gen_wrap.use_proprio,
+        ).eval()
+        flat_dim = (36 if gen_wrap.use_last_action else 32) + (9 if gen_wrap.use_target else 0) + (
+            32 if (gen_wrap.use_last_action and gen_wrap.use_proprio) else 0
+        )
+        dummy_depth = torch.zeros(1, int(gen_wrap.n_obs_steps), 1, 58, 87, dtype=torch.float32)
+        dummy_nobs = torch.randn(1, int(gen_wrap.n_obs_steps), flat_dim, dtype=torch.float32)
+        enc_dummy_inputs: tuple[Tensor, ...] = (dummy_depth, dummy_nobs)
+        enc_input_names = ["depth_img", "nobs_flat"]
+        enc_stem = "depth_gen_obs_encoder"
+    else:
+        enc_wrap = _FlatGeneratorObsEncoderWrapper(
+            pol.obs_encoder,
+            use_last_action=gen_wrap.use_last_action,
+            use_target=gen_wrap.use_target,
+            use_proprio=gen_wrap.use_proprio,
+        ).eval()
+        flat_dim = 9 + (36 if gen_wrap.use_last_action else 32) + (9 if gen_wrap.use_target else 0) + (
+            32 if (gen_wrap.use_last_action and gen_wrap.use_proprio) else 0
+        )
+        dummy_nobs = torch.randn(1, int(gen_wrap.n_obs_steps), flat_dim, dtype=torch.float32)
+        enc_dummy_inputs = (dummy_nobs,)
+        enc_input_names = ["nobs_flat"]
+        enc_stem = "generator_obs_encoder"
 
-    flat_dim = 9 + (36 if gen_wrap.use_last_action else 32) + (9 if gen_wrap.use_target else 0) + (
-        32 if (gen_wrap.use_last_action and gen_wrap.use_proprio) else 0
-    )
-    dummy_nobs = torch.randn(1, int(gen_wrap.n_obs_steps), flat_dim, dtype=torch.float32)
+    den_wrap = _SingleStepDenoiserWrapper(pol.model).eval()
     with torch.no_grad():
-        dummy_cond = enc_wrap(dummy_nobs)
+        dummy_cond = enc_wrap(*enc_dummy_inputs)
     dummy_sample = torch.randn(1, int(pol.action_horizon), int(pol.action_dim), dtype=torch.float32)
     dummy_t = torch.tensor([45], dtype=torch.long)
 
     # Always save TorchScript JIT graphs + ONNX (when `onnx` package is installed)
-    enc_jit_p = out_p / "generator_obs_encoder.jit.pt"
+    enc_jit_p = out_p / f"{enc_stem}.jit.pt"
     den_jit_p = out_p / "generator_denoiser_step.jit.pt"
     with torch.no_grad():
-        torch.jit.freeze(torch.jit.trace(enc_wrap, (dummy_nobs,), strict=True)).save(str(enc_jit_p))
+        torch.jit.freeze(torch.jit.trace(enc_wrap, enc_dummy_inputs, strict=True)).save(str(enc_jit_p))
         torch.jit.freeze(torch.jit.trace(den_wrap, (dummy_sample, dummy_t, dummy_cond), strict=True)).save(str(den_jit_p))
 
-    enc_onnx_p = out_p / "generator_obs_encoder.onnx"
+    enc_onnx_p = out_p / f"{enc_stem}.onnx"
     den_onnx_p = out_p / "generator_denoiser_step.onnx"
     has_onnx = _has_onnx()
     onnx_checked = False
@@ -248,9 +313,9 @@ def export_onboard_bundle(
         with torch.no_grad():
             torch.onnx.export(
                 enc_wrap,
-                (dummy_nobs,),
+                enc_dummy_inputs,
                 str(enc_onnx_p),
-                input_names=["nobs_flat"],
+                input_names=enc_input_names,
                 output_names=["cond"],
                 opset_version=int(opset_version),
                 do_constant_folding=True,
@@ -277,21 +342,34 @@ def export_onboard_bundle(
 
     # 4. Emit Jetson Orin NX `trtexec` FP16 engine build script (TensorRT 8.5.2)
     trt_sh = out_p / "build_trt85_engines.sh"
-    trt_sh.write_text(
-        "#!/usr/bin/env bash\n"
-        "# Run directly on Unitree G1 PC2 (Jetson Orin NX, Ubuntu 20.04, TensorRT 8.5.2)\n"
-        "set -euo pipefail\n"
-        "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
-        "TRTEXEC=\"${TRTEXEC:-/usr/src/tensorrt/bin/trtexec}\"\n\n"
-        "echo '[1/2] Compiling generator_obs_encoder.onnx -> FP16 TensorRT 8.5 engine...'\n"
-        "\"${TRTEXEC}\" --onnx=\"${DIR}/generator_obs_encoder.onnx\" \\\n"
-        "  --saveEngine=\"${DIR}/generator_obs_encoder_fp16.engine\" --fp16\n\n"
-        "echo '[2/2] Compiling generator_denoiser_step.onnx -> FP16 TensorRT 8.5 engine...'\n"
-        "\"${TRTEXEC}\" --onnx=\"${DIR}/generator_denoiser_step.onnx\" \\\n"
-        "  --saveEngine=\"${DIR}/generator_denoiser_step_fp16.engine\" --fp16\n\n"
-        "echo '[DONE] All TensorRT 8.5 engines built successfully in '\"${DIR}\"\n",
-        encoding="utf-8",
-    )
+    trt_lines = [
+        "#!/usr/bin/env bash",
+        "# Run directly on Unitree G1 PC2 (Jetson Orin NX, Ubuntu 20.04, TensorRT 8.5.2)",
+        "set -euo pipefail",
+        "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"",
+        "TRTEXEC=\"${TRTEXEC:-/usr/src/tensorrt/bin/trtexec}\"",
+        "",
+    ]
+    if is_depth_trk:
+        trt_lines += [
+            "echo '[1/3] Compiling depth_tracker_58x87.onnx -> FP16 TensorRT 8.5 engine...'",
+            "\"${TRTEXEC}\" --onnx=\"${DIR}/depth_tracker_58x87.onnx\" \\",
+            "  --saveEngine=\"${DIR}/depth_tracker_58x87_fp16.engine\" --fp16",
+            "",
+        ]
+    trt_lines += [
+        f"echo 'Compiling {enc_stem}.onnx -> FP16 TensorRT 8.5 engine...'",
+        f"\"${{TRTEXEC}}\" --onnx=\"${{DIR}}/{enc_stem}.onnx\" \\",
+        f"  --saveEngine=\"${{DIR}}/{enc_stem}_fp16.engine\" --fp16",
+        "",
+        "echo 'Compiling generator_denoiser_step.onnx -> FP16 TensorRT 8.5 engine...'",
+        "\"${TRTEXEC}\" --onnx=\"${DIR}/generator_denoiser_step.onnx\" \\",
+        "  --saveEngine=\"${DIR}/generator_denoiser_step_fp16.engine\" --fp16",
+        "",
+        "echo '[DONE] All TensorRT 8.5 engines built successfully in '\"${DIR}\"",
+        "",
+    ]
+    trt_sh.write_text("\n".join(trt_lines), encoding="utf-8")
 
     return {
         "out_dir": str(out_p),
@@ -323,23 +401,32 @@ def verify_generator_numpy_parity(
         q = rng.standard_normal(shape).astype(np.float32)
         return q / np.maximum(np.linalg.norm(q, axis=-1, keepdims=True), 1e-6)
 
-    raw_buf = {
-        "obj_pos_b": rng.uniform(-0.4, 0.8, size=(1, obs_buf_len, 3)).astype(np.float32),
-        "obj_ori_b": _rand_quat((1, obs_buf_len, 4)),
+    gen_use_depth = bool(getattr(gen_wrap, "use_depth", False) or getattr(gen_wrap.policy, "use_depth", False))
+    raw_buf: dict[str, np.ndarray] = {
         "joint_pos": rng.uniform(-0.5, 0.5, size=(1, obs_buf_len, 29)).astype(np.float32),
         "project_gravity": np.repeat(np.array([[[0.0, 0.0, -1.0]]], dtype=np.float32), obs_buf_len, axis=1),
         "target_obj_pos_b": rng.uniform(0.2, 1.4, size=(1, obs_buf_len, 3)).astype(np.float32),
         "target_obj_ori_b": _rand_quat((1, obs_buf_len, 4)),
         "last_command": rng.uniform(-0.3, 0.3, size=(1, obs_buf_len, 36)).astype(np.float32),
     }
+    if gen_use_depth:
+        raw_buf["depth_img"] = rng.uniform(-0.5, 0.5, size=(1, obs_buf_len, 1, 58, 87)).astype(np.float32)
+    else:
+        raw_buf["obj_pos_b"] = rng.uniform(-0.4, 0.8, size=(1, obs_buf_len, 3)).astype(np.float32)
+        raw_buf["obj_ori_b"] = _rand_quat((1, obs_buf_len, 4))
     init_noise = rng.standard_normal(
         size=(1, int(gen_wrap.policy.action_horizon), int(gen_wrap.policy.action_dim))
     ).astype(np.float32)
 
     # 1. Pure-NumPy pipeline calling traced/wrapped modules
+    enc_fn = (
+        (lambda d, x: enc_wrap(torch.from_numpy(d), torch.from_numpy(x)).numpy())
+        if gen_use_depth
+        else (lambda x: enc_wrap(torch.from_numpy(x)).numpy())
+    )
     np_rt = NumpyDDIMGeneratorRuntime(
         norm_npz_path,
-        encode_fn=lambda x: enc_wrap(torch.from_numpy(x)).numpy(),
+        encode_fn=enc_fn,
         denoise_step_fn=lambda s, t, c: den_wrap(
             torch.from_numpy(s), torch.from_numpy(t), torch.from_numpy(c)
         ).numpy(),
@@ -349,7 +436,10 @@ def verify_generator_numpy_parity(
     # 2. Reference PyTorch `GeneratorWrapper` with identical `init_noise`
     pt_obs = GeneratorObs(**{k: torch.from_numpy(v) for k, v in raw_buf.items()})
     obs_dict = gen_wrap._prepare_obs_dict(pt_obs)
-    nobs = gen_wrap.policy.normalizer.normalize(obs_dict)
+    if gen_use_depth:
+        nobs = gen_wrap.policy._normalize_obs_preserving_depth(obs_dict)
+    else:
+        nobs = gen_wrap.policy.normalizer.normalize(obs_dict)
     cond_pt = gen_wrap.policy.obs_encoder(nobs, training=False)
 
     sched = gen_wrap.policy.noise_scheduler

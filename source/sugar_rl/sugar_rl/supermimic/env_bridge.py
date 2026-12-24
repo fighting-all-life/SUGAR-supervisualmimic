@@ -25,6 +25,7 @@ from torch import Tensor
 from .hoi_task import (
     CONTACT_DIM,
     FUTURE_FRAMES,
+    HISTORY_LEN,
     PRIVILEGED_OBS_DIM,
     PRIVILEGED_OBS_SLICES,
     RefFrame,
@@ -32,6 +33,7 @@ from .hoi_task import (
     SDIM,
     SugarHOITask,
     TRACKER_OBS_DIM,
+    XI_DELAY_DIM,
     XI_DIM,
     resolve_task_profile,
 )
@@ -414,7 +416,11 @@ class SugarEnvBridge:
         obs_verify_atol: float = 5e-3,
         verify_reward_on_init: bool = True,
         rew_verify_atol: float = 2.5e-2,
+        use_box_sdf: bool = False,
+        history_len: int = HISTORY_LEN,
+        use_delay_xi: bool = False,
     ) -> None:
+        self._use_delay_xi = bool(use_delay_xi)
         # Unwrap gym wrappers (e.g. RecordVideo) to reach ManagerBasedRLEnv
         self.wrapped_env = env
         self.env = env.unwrapped
@@ -448,7 +454,13 @@ class SugarEnvBridge:
             except Exception:
                 continue
         self.fk.sync_from_isaaclab_robot(self.robot, action_scale=live_scale)
-        self.task = SugarHOITask(self.fk, task_name_or_id=task_name_or_id, step_dt=self.step_dt)
+        self.task = SugarHOITask(
+            self.fk,
+            task_name_or_id=task_name_or_id,
+            step_dt=self.step_dt,
+            use_box_sdf=use_box_sdf,
+            history_len=history_len,
+        )
         self.profile = self.task.profile
 
         # Reference motion adapters (Teacher adapter only needs anchor poses -> 14x less VRAM)
@@ -702,6 +714,9 @@ class SugarEnvBridge:
         except Exception:
             pass
 
+        if getattr(self, "_use_delay_xi", False):
+            delay_col = torch.zeros((self.num_envs, 1), dtype=torch.float32, device=self.device)
+            xi = torch.cat([xi, delay_col], dim=-1)
         return xi
 
     @torch.no_grad()

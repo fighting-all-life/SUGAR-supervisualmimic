@@ -165,6 +165,7 @@ class NumpyDDIMGeneratorRuntime:
         self.use_last_action = bool(data["use_last_action"])
         self.use_target = bool(data["use_target"])
         self.use_proprio = bool(data["use_proprio"])
+        self.use_depth = bool(data["use_depth"]) if "use_depth" in data.files else False
         self.supports_stand_start = bool(data["supports_stand_start"])
 
         self.scales: dict[str, np.ndarray] = {}
@@ -208,9 +209,11 @@ class NumpyDDIMGeneratorRuntime:
     def pack_normalized_obs(self, gen_obs_buffer: dict[str, np.ndarray]) -> np.ndarray:
         """Convert raw `gen_obs_buffer` (`wxyz` quats) into packed `nobs_flat (B, T_obs, D_flat)`."""
         ds = self.downsample_rate
-        obj_pos = self._norm("obj_pos_b", gen_obs_buffer["obj_pos_b"][:, ::ds, :])
-        obj_ori = self._norm("obj_ori_b", quat_to_6d_rotation_col_np(gen_obs_buffer["obj_ori_b"])[:, ::ds, :])
-        parts = [obj_pos, obj_ori]
+        parts: list[np.ndarray] = []
+        if not self.use_depth:
+            obj_pos = self._norm("obj_pos_b", gen_obs_buffer["obj_pos_b"][:, ::ds, :])
+            obj_ori = self._norm("obj_ori_b", quat_to_6d_rotation_col_np(gen_obs_buffer["obj_ori_b"])[:, ::ds, :])
+            parts.extend([obj_pos, obj_ori])
 
         if self.use_last_action:
             parts.append(self._norm("last_action", gen_obs_buffer["last_command"][:, ::ds, :]))
@@ -242,7 +245,11 @@ class NumpyDDIMGeneratorRuntime:
 
         nobs_flat = self.pack_normalized_obs(gen_obs_buffer)
         B = nobs_flat.shape[0]
-        cond = self.encode_fn(nobs_flat)
+        if self.use_depth:
+            depth_img = np.asarray(gen_obs_buffer["depth_img"][:, :: self.downsample_rate], dtype=np.float32)
+            cond = self.encode_fn(depth_img, nobs_flat)  # type: ignore[call-arg]
+        else:
+            cond = self.encode_fn(nobs_flat)
 
         if initial_noise is not None:
             traj = np.asarray(initial_noise, dtype=np.float32).copy()
@@ -279,6 +286,32 @@ def load_onnxruntime_tracker_fn(onnx_path: str | Path, num_threads: int = 2) -> 
     def _infer(obs_510: np.ndarray) -> np.ndarray:
         x = np.asarray(obs_510, dtype=np.float32).reshape(1, -1)
         return sess.run([out_name], {in_name: x})[0][0]
+
+    return _infer
+
+
+def load_onnxruntime_depth_tracker_fn(
+    onnx_path: str | Path, num_threads: int = 2
+) -> Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]:
+    """Load 3-input `depth_tracker_58x87.onnx` on CPU/ORT (`(depth_img, cmd_36, proprio_hist) -> action_29`)."""
+    import onnxruntime as ort  # type: ignore
+
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = max(1, int(num_threads))
+    so.inter_op_num_threads = 1
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
+    out_name = sess.get_outputs()[0].name
+
+    def _infer(depth_img: np.ndarray, cmd_36: np.ndarray, proprio_hist: np.ndarray) -> np.ndarray:
+        return sess.run(
+            [out_name],
+            {
+                "depth_img": np.asarray(depth_img, dtype=np.float32).reshape(1, 1, 58, 87),
+                "cmd_36": np.asarray(cmd_36, dtype=np.float32).reshape(1, 36),
+                "proprio_hist": np.asarray(proprio_hist, dtype=np.float32).reshape(1, -1),
+            },
+        )[0][0]
 
     return _infer
 

@@ -569,8 +569,8 @@ def Xform "obj_aligned" (
 # -----------------------------------------------------------------------------
 
 
-def _process_single_clip_worker(task: tuple[str, list[int], float, float]) -> dict[str, Any]:
-    cdir_s, sdk_to_bfs_list, squeeze_m, palm_toe_in_deg = task
+def _process_single_clip_worker(task: tuple[str, list[int], float, float, float]) -> dict[str, Any]:
+    cdir_s, sdk_to_bfs_list, squeeze_m, palm_toe_in_deg, src_palm_offset_y = task
     cdir = Path(cdir_s)
     sdk_to_bfs = np.asarray(sdk_to_bfs_list, dtype=np.int64)
 
@@ -638,10 +638,10 @@ def _process_single_clip_worker(task: tuple[str, list[int], float, float]) -> di
                 rp_orig, rq_t, float(jp_sdk_raw[t, 12]), float(jp_sdk_raw[t, 13]), float(jp_sdk_raw[t, 14])
             )
             p_l_virt, _ = _arm_palm_fk_from_torso(
-                p_tor_orig, q_tor_orig, list(jp_sdk_raw[t, 15:22]), "left", palm_offset_y=-0.0350
+                p_tor_orig, q_tor_orig, list(jp_sdk_raw[t, 15:22]), "left", palm_offset_y=src_palm_offset_y
             )
             p_r_virt, _ = _arm_palm_fk_from_torso(
-                p_tor_orig, q_tor_orig, list(jp_sdk_raw[t, 22:29]), "right", palm_offset_y=-0.0350
+                p_tor_orig, q_tor_orig, list(jp_sdk_raw[t, 22:29]), "right", palm_offset_y=src_palm_offset_y
             )
 
             p_tor_cur, q_tor_cur = _torso_fk(rp_t, rq_t, q_cur[12], q_cur[13], q_cur[14])
@@ -740,6 +740,7 @@ def convert_and_refine_dataset(
     dst_dir: Path,
     squeeze_m: float = 0.004,
     palm_toe_in_deg: float = 7.5,
+    src_palm_offset_y: float = -0.0350,
     num_workers: int | None = None,
 ) -> dict[str, Any]:
     if not src_dir.is_dir():
@@ -770,7 +771,7 @@ def convert_and_refine_dataset(
     sdk_to_bfs_list = [int(sdk_name_to_idx[n]) for n in G1_ISAACLAB_BFS_JOINT_NAMES]
 
     workers = num_workers if num_workers is not None else min(4, max(1, (os.cpu_count() or 4) // 2))
-    tasks = [(str(c), sdk_to_bfs_list, float(squeeze_m), float(palm_toe_in_deg)) for c in src_clips]
+    tasks = [(str(c), sdk_to_bfs_list, float(squeeze_m), float(palm_toe_in_deg), float(src_palm_offset_y)) for c in src_clips]
 
     import torch
     from scripts.sugar_rl.convert_omniretarget_to_sugar import SUGAR_RAW_35_BODY_NAMES, _ang_vel_world_from_quats
@@ -880,6 +881,7 @@ def main() -> None:
     ap.add_argument("--dst_dir", type=str, default=str(_FUSION_ROOT / "data" / "CarryBoxUnified"))
     ap.add_argument("--squeeze_m", type=float, default=0.004)
     ap.add_argument("--palm_toe_in_deg", type=float, default=7.5)
+    ap.add_argument("--src_palm_offset_y", type=float, default=-0.0350)
     ap.add_argument("--workers", type=int, default=None)
     args = ap.parse_args()
 
@@ -890,6 +892,7 @@ def main() -> None:
         dst_dir=Path(args.dst_dir),
         squeeze_m=args.squeeze_m,
         palm_toe_in_deg=args.palm_toe_in_deg,
+        src_palm_offset_y=args.src_palm_offset_y,
         num_workers=args.workers,
     )
     print(f"[DONE in {time.perf_counter() - t0:.1f}s] Summary: {json.dumps(summary, ensure_ascii=False)}")

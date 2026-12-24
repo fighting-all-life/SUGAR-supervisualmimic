@@ -16,23 +16,50 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
             use_last_action: bool,
             use_target: bool,
             use_proprio: bool = False,
+            use_depth: bool = False,
+            depth_shape: tuple[int, int] = (58, 87),
         ):
         super().__init__()
 
         self.use_last_action = use_last_action
         self.use_target = use_target
         self.use_proprio = bool(use_proprio)
+        self.use_depth = bool(use_depth)
+        self.depth_shape = (int(depth_shape[0]), int(depth_shape[1]))
 
-
-        # Create state_net to process robot arm and dexterous hand states
-        self.obj_state_net = nn.Sequential(
-            nn.Linear(9, 256),
-            nn.LayerNorm(256),
-            nn.GELU(),
-            nn.Dropout(0.1),
-            nn.Linear(256, feature_dim),
-            nn.LayerNorm(feature_dim)
-        )
+        if self.use_depth:
+            # 4-layer Strided CNN encoding 58x87 normalized depth directly into `feature_dim` (256-D) token
+            self.depth_cnn = nn.Sequential(
+                nn.Conv2d(1, 16, kernel_size=5, stride=2, padding=2),
+                nn.ELU(),
+                nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
+                nn.ELU(),
+                nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
+                nn.ELU(),
+                nn.Conv2d(64, 64, kernel_size=3, stride=2, padding=1),
+                nn.ELU(),
+                nn.Flatten(1),
+            )
+            with torch.no_grad():
+                flat_d = int(self.depth_cnn(torch.zeros(1, 1, self.depth_shape[0], self.depth_shape[1])).shape[-1])
+            self.depth_proj = nn.Sequential(
+                nn.Linear(flat_d, 256),
+                nn.LayerNorm(256),
+                nn.GELU(),
+                nn.Dropout(0.1),
+                nn.Linear(256, feature_dim),
+                nn.LayerNorm(feature_dim),
+            )
+        else:
+            # Legacy state-pose MLP encoder (`obj_pos_b(3) + obj_ori_b(6) -> feature_dim`)
+            self.obj_state_net = nn.Sequential(
+                nn.Linear(9, 256),
+                nn.LayerNorm(256),
+                nn.GELU(),
+                nn.Dropout(0.1),
+                nn.Linear(256, feature_dim),
+                nn.LayerNorm(feature_dim)
+            )
         if self.use_last_action:
             self.robot_state_net = nn.Sequential(
                 nn.Linear(36, 256),
@@ -80,6 +107,15 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
             "Number of parameters in obs encoder: %e", sum(p.numel() for p in self.parameters())
         )
 
+    def forward_depth_state(self, depth_img: torch.Tensor) -> torch.Tensor:
+        # depth_img: (B, T, 1, H, W) or (B, T, H, W)
+        if depth_img.ndim == 4:
+            depth_img = depth_img.unsqueeze(2)
+        B, T, C, H, W = depth_img.shape
+        x = depth_img.reshape(B * T, C, H, W)
+        feat = self.depth_proj(self.depth_cnn(x))
+        return feat.reshape(B, T, feat.shape[-1])
+
     def forward_obj_state(self, obj_state):
         # state_data: B,T,13
         B, T = obj_state.shape[:2]
@@ -126,12 +162,15 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
         """
 
 
-        obj_embedding = self.forward_obj_state(
-            torch.cat([
-                obs_dict['obj_pos_b'],  # B, T, 3
-                obs_dict['obj_ori_b'],  # B, T, 6
-            ],dim=-1)
-        )  # B, T, 9 -> B, T, 256
+        if self.use_depth:
+            obj_embedding = self.forward_depth_state(obs_dict['depth_img'])  # (B, T, 256)
+        else:
+            obj_embedding = self.forward_obj_state(
+                torch.cat([
+                    obs_dict['obj_pos_b'],  # B, T, 3
+                    obs_dict['obj_ori_b'],  # B, T, 6
+                ],dim=-1)
+            )  # B, T, 9 -> B, T, 256
         if self.use_last_action:
             robot_embedding = self.forward_robot_state(
                     obs_dict['last_action'], # B, T, 36

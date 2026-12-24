@@ -20,6 +20,7 @@ keypoint_visible_rate: 1.0
 obs_as_cond: True
 use_last_action: True
 use_proprio: False
+use_depth: False
 use_target: null
 supports_stand_start: False
 terminal_upsample_steps: 0
@@ -53,6 +54,7 @@ policy:
     use_last_action: ${use_last_action}
     use_target: ${use_target}
     use_proprio: ${use_proprio}
+    use_depth: ${use_depth}
 
 
   num_inference_steps: 16

@@ -206,6 +206,7 @@ def process_data_to_dict(
     q_stand_bfs: np.ndarray | None = None,
     fk_stand: FastTreeKinematics | None = None,
     upright_filter: bool = True,
+    box_size_xyz: tuple[float, float, float] = (0.34, 0.30, 0.28),
 ) -> tuple[dict[str, np.ndarray] | None, bool, bool, str]:
     """Convert one 50 Hz rollout `.npz` to 10 Hz `sugar_il` episode dict."""
     with np.load(npz_path, allow_pickle=True) as data:
@@ -279,6 +280,15 @@ def process_data_to_dict(
             "action": action_10,
             "last_action": last_action_10,
         }
+        # Persist 17 geometric floats for zero-storage online GPU depth synthesis during Depth Generator training
+        if all(k in data for k in ("root_pos_w", "root_quat_w", "obj_pos_w", "obj_quat_w")):
+            episode_data["root_pos_w"] = data["root_pos_w"][idx_10].astype(np.float32)
+            episode_data["root_quat_w"] = data["root_quat_w"][idx_10].astype(np.float32)
+            episode_data["obj_pos_w"] = data["obj_pos_w"][idx_10].astype(np.float32)
+            episode_data["obj_quat_w"] = data["obj_quat_w"][idx_10].astype(np.float32)
+            episode_data["box_size"] = np.broadcast_to(
+                np.asarray(box_size_xyz, dtype=np.float32).reshape(1, 3), (len(idx_10), 3)
+            ).copy()
 
         start_padded = False
         end_padded = False
@@ -344,6 +354,10 @@ def process_data_to_dict(
                     ob_p, ob_q = subtract_frame_transforms_np(anc_p_pre, anc_q_pre, op0, oq0)
                     pre_kin["obj_pos_b"] = ob_p.astype(np.float32)
                     pre_kin["obj_ori_b"] = matrix_from_quat_np(ob_q)[:, :, :2].reshape(3, 6).astype(np.float32)
+                    pre_kin["root_pos_w"] = rp_pre.astype(np.float32)
+                    pre_kin["root_quat_w"] = rq_pre.astype(np.float32)
+                    pre_kin["obj_pos_w"] = op0.astype(np.float32)
+                    pre_kin["obj_quat_w"] = oq0.astype(np.float32)
                     if goal_p_w_single is not None and goal_q_w_single is not None:
                         gp3 = np.broadcast_to(goal_p_w_single, (3, 3))
                         gq3 = np.broadcast_to(goal_q_w_single, (3, 4))
@@ -434,7 +448,10 @@ def export_union_normalizer(
     q_lo = 1.0 - q_hi
     tag = f"quantile=[{q_lo:.4g}, {q_hi:.4g}]" if use_q else "exact min/max"
     print(f"\n[Normalizer Union Protection] Comparing base ckpt vs new dataset ranges ({tag}):")
+    _GEOM_SKIP = {"root_pos_w", "root_quat_w", "obj_pos_w", "obj_quat_w", "box_size"}
     for field, arr in combined_by_key.items():
+        if field in _GEOM_SKIP:
+            continue
         arr_2d = np.asarray(arr, dtype=np.float32).reshape(-1, arr.shape[-1])
         t_arr = torch.from_numpy(arr_2d)
         if use_q and arr_2d.shape[0] >= 16:
@@ -542,7 +559,15 @@ def main() -> None:
         action="store_true",
         help="Disable default terminal upright stand-up filtering when `--hindsight_relabel` is not set.",
     )
+    parser.add_argument(
+        "--box_size",
+        type=str,
+        default="0.34,0.30,0.28",
+        help="Nominal box XYZ dimensions in metres stored as `box_size` in Zarr for online depth synthesis.",
+    )
     args = parser.parse_args()
+    box_size_xyz = tuple(float(x) for x in args.box_size.split(","))
+    assert len(box_size_xyz) == 3, f"Expected 3 floats for --box_size, got {args.box_size}"
 
     npz_file_paths = collect_npz_files(f"{args.data_dir}/raw_npz/trajectory_complete")
     if not npz_file_paths:
@@ -600,6 +625,7 @@ def main() -> None:
             q_stand_bfs=q_stand_bfs,
             fk_stand=fk_stand,
             upright_filter=not args.no_upright_filter,
+            box_size_xyz=box_size_xyz,
         )
         if e_data is None:
             rejected_reasons[reason] = rejected_reasons.get(reason, 0) + 1

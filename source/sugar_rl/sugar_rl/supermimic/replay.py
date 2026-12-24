@@ -301,8 +301,9 @@ class HOIReplayBuffer:
         frontier_frac: float = 0.0,
         motion_lengths: Tensor | None = None,
         horizon: int = 0,
+        history_len: int | None = None,
     ) -> ImaginationStartBatch:
-        """Sample valid non-terminal starting states (plus 5-frame history for Tracker) for 32-step imagination."""
+        """Sample valid non-terminal starting states (plus L-frame history) for 32-step imagination."""
         if self.size < 1:
             raise RuntimeError("Replay buffer is empty.")
 
@@ -367,17 +368,18 @@ class HOIReplayBuffer:
                 feet_air_time=feet_air,
             )
 
-        # Reconstruct 5-step history [t-4, t-3, t-2, t-1, t] within the same episode (`ep_id >= 0`),
+        # Reconstruct L-step history [t-(L-1), ..., t] within the same episode (`ep_id >= 0`),
         # latching BOTH earliest state and earliest prev_action to match IsaacLab's CircularBuffer reset fill.
+        h_len = HISTORY_LEN if history_len is None else max(1, int(history_len))
         target_ep = self.ep_ids[ring_t, env_ids]                # (B,)
-        hist_states = torch.empty((batch_size, HISTORY_LEN, self.state_dim), dtype=torch.float32, device=self.device)
-        hist_actions = torch.empty((batch_size, HISTORY_LEN, self.action_dim), dtype=torch.float32, device=self.device)
+        hist_states = torch.empty((batch_size, h_len, self.state_dim), dtype=torch.float32, device=self.device)
+        hist_actions = torch.empty((batch_size, h_len, self.action_dim), dtype=torch.float32, device=self.device)
 
         earliest_state = states.clone()
         earliest_action = prev_actions.clone()
 
-        for step_back in range(HISTORY_LEN):
-            slot = HISTORY_LEN - 1 - step_back
+        for step_back in range(h_len):
+            slot = h_len - 1 - step_back
             if step_back == 0:
                 hist_states[:, slot] = earliest_state
                 hist_actions[:, slot] = earliest_action

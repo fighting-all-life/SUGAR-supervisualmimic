@@ -3795,10 +3795,10 @@ def test_29_crash_guards_and_upright_completion_gates() -> None:
         assert abs(float(v_heads.min(dim=0).values.mean().item()) - 1.0) < 1e-4
         assert abs(float(v_heads.mean(dim=0).mean().item()) - 3.0) < 1e-4
 
-        # Inspect trainer source to guarantee both `traj_done` branches compute `v_done_critic = v_done_heads.mean(dim=0)`
+        # Inspect trainer source to guarantee all `traj_done` branches compute `v_done_critic = v_done_heads.mean(dim=0)`
         tr_src = (REPO_ROOT / "source" / "sugar_rl" / "sugar_rl" / "supermimic" / "trainer.py").read_text(encoding="utf-8")
-        assert tr_src.count("v_done_critic = v_done_heads.mean(dim=0)") == 2
-        assert tr_src.count("done_v_seq[tau].copy_(v_done_critic.detach())") == 2
+        assert tr_src.count("v_done_critic = v_done_heads.mean(dim=0)") >= 2
+        assert tr_src.count("done_v_seq[tau].copy_(v_done_critic.detach())") >= 2
 
     # 3) Bug 3: Replay frontier sampling must not crowd the last `H` frames after clips run to completion
     rb = HOIReplayBuffer(capacity=20, num_envs=8, device=DEVICE)

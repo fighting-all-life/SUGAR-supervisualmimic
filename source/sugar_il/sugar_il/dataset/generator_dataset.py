@@ -90,6 +90,7 @@ class GeneratorDataset(BaseLowdimDataset):
             use_last_action=None,
             use_target=None,
             use_proprio: bool = False,
+            use_depth: bool = False,
             terminal_upsample_steps: int = 0,
             terminal_upsample_factor: int = 1,
             ):
@@ -108,19 +109,31 @@ class GeneratorDataset(BaseLowdimDataset):
         self.sampler_lens = []
         
         # Process each zarr file
+        base_keys = [
+            'obj_pos_b',
+            'obj_ori_b',
+            'joint_pos',
+            'project_gravity',
+            'target_obj_pos_b',
+            'target_obj_ori_b',
+            'action',
+            'last_action',
+        ]
+        geom_keys = ['root_pos_w', 'root_quat_w', 'obj_pos_w', 'obj_quat_w', 'box_size']
+        self.use_depth = bool(use_depth)
+        load_keys = base_keys + (geom_keys if self.use_depth else [])
         for zarr_path in zarr_paths:
             # Create replay buffer
-            replay_buffer = StreamingReplayBuffer.copy_from_path(
-                zarr_path, keys=[
-                    'obj_pos_b',
-                    'obj_ori_b',
-                    'joint_pos',
-                    'project_gravity',
-                    'target_obj_pos_b',
-                    'target_obj_ori_b',
-                    'action',
-                    'last_action',
-                    ])
+            try:
+                replay_buffer = StreamingReplayBuffer.copy_from_path(zarr_path, keys=load_keys)
+            except KeyError:
+                if self.use_depth:
+                    # Fallback if `box_size` wasn't saved in an older Zarr (require world poses)
+                    replay_buffer = StreamingReplayBuffer.copy_from_path(
+                        zarr_path, keys=base_keys + geom_keys[:-1]
+                    )
+                else:
+                    raise
             self.replay_buffers.append(replay_buffer)
             
             # Create train mask (group by parent motion_id when available to avoid sliding-window leakage)
@@ -217,12 +230,27 @@ class GeneratorDataset(BaseLowdimDataset):
         action = sample['action'].astype(np.float32)
 
         data = {
-            'obs': {
-                'obj_pos_b': obj_pos_b[T_slice],
-                'obj_ori_b': obj_ori_b[T_slice],
-            },
+            'obs': {},
             'action': action
         }
+        if not self.use_depth:
+            data['obs']['obj_pos_b'] = obj_pos_b[T_slice]
+            data['obs']['obj_ori_b'] = obj_ori_b[T_slice]
+        else:
+            t_len = sample['root_pos_w'][T_slice].shape[0]
+            box_sz = (
+                sample['box_size'][T_slice].astype(np.float32)
+                if 'box_size' in sample
+                else np.broadcast_to(np.array([[0.34, 0.30, 0.28]], dtype=np.float32), (t_len, 3)).copy()
+            )
+            data['geom'] = {
+                'root_pos_w': sample['root_pos_w'][T_slice].astype(np.float32),
+                'root_quat_w': sample['root_quat_w'][T_slice].astype(np.float32),
+                'joint_pos': joint_pos[T_slice],
+                'obj_pos_w': sample['obj_pos_w'][T_slice].astype(np.float32),
+                'obj_quat_w': sample['obj_quat_w'][T_slice].astype(np.float32),
+                'box_size': box_sz,
+            }
         if self.use_last_action:
             data['obs']['last_action'] = last_action[T_slice]
             if self.use_proprio:

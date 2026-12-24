@@ -26,8 +26,39 @@ for _p in (str(_FUSION_ROOT), str(_SUGAR_RL_SRC)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from sugar_rl.supermimic.networks import EncDecSuperMimicPolicy, SuperMimicPolicy  # noqa: E402
+from sugar_rl.supermimic.networks import (  # noqa: E402
+    EncDecSuperMimicPolicy,
+    MultiEncoderDepthPolicy,
+    StandaloneDepthTrackerPolicy,
+    SuperMimicPolicy,
+)
 from sugar_rl.supermimic.trainer import load_supermimic_policy  # noqa: E402
+
+
+class _DeterministicDepthPolicyONNXWrapper(nn.Module):
+    """Pure-fp32 autocast-free wrapper around `StandaloneDepthTrackerPolicy` `(depth_img, cmd_36, proprio_hist)`."""
+
+    def __init__(self, policy: StandaloneDepthTrackerPolicy, output_joint_targets: bool = False) -> None:
+        super().__init__()
+        self.policy = policy
+        self.output_joint_targets = bool(output_joint_targets)
+
+    def forward(self, depth_img: Tensor, cmd_36: Tensor, proprio_hist: Tensor) -> Tensor:
+        pol = self.policy
+        cmd_n = pol.cmd_rms(cmd_36)
+        prop_n = pol.proprio_rms(proprio_hist)
+        d_feat = pol.depth_encoder.depth_proj(pol.depth_encoder.cnn(depth_img))
+        z = torch.tanh(pol.depth_encoder.mlp(torch.cat([d_feat, cmd_n, prop_n], dim=-1)))
+        raw_out = pol.shared_decoder(torch.cat([z, prop_n], dim=-1))
+        if pol.use_ref_residual:
+            q_ref = cmd_36[:, : pol.action_dim]
+            ref_bias = (q_ref - pol.default_joint_pos) / pol.action_scale.clamp_min(1e-6)
+            raw_action = ref_bias * pol.residual_mask + raw_out
+        else:
+            raw_action = raw_out
+        if self.output_joint_targets:
+            return pol.default_joint_pos + pol.action_scale * raw_action
+        return raw_action
 
 
 class _DeterministicPolicyONNXWrapper(nn.Module):
@@ -79,6 +110,137 @@ def _has_onnx_pkg() -> bool:
         return False
 
 
+def export_depth_tracker_onnx(
+    policy: StandaloneDepthTrackerPolicy,
+    ckpt_path: str | Path,
+    out_onnx_path: str | Path,
+    *,
+    output_joint_targets: bool = False,
+    opset_version: int = 17,
+    atol: float = 1e-5,
+    allow_torchscript_fallback: bool = True,
+) -> dict[str, Any]:
+    """Export 3-input `StandaloneDepthTrackerPolicy` (`depth_img`, `cmd_36`, `proprio_hist`) to ONNX + JIT."""
+    policy = policy.float().eval()
+    wrapper = _DeterministicDepthPolicyONNXWrapper(policy, output_joint_targets=output_joint_targets).eval()
+
+    H_img, W_img = policy.depth_shape
+    cmd_dim = int(policy.cmd_dim)
+    prop_dim = int(policy.proprio_dim)
+    out_name = "joint_pos_target" if output_joint_targets else "raw_action"
+
+    d1 = torch.randn(1, 1, H_img, W_img, dtype=torch.float32)
+    c1 = torch.randn(1, cmd_dim, dtype=torch.float32)
+    p1 = torch.randn(1, prop_dim, dtype=torch.float32)
+
+    out_p = Path(out_onnx_path).resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    has_onnx = _has_onnx_pkg()
+    if not has_onnx and not allow_torchscript_fallback:
+        raise ModuleNotFoundError("Python package `onnx` is required for strict `.onnx` export.")
+
+    td = torch.randn(8, 1, H_img, W_img, dtype=torch.float32)
+    tc = torch.randn(8, cmd_dim, dtype=torch.float32)
+    tp = torch.randn(8, prop_dim, dtype=torch.float32)
+    with torch.no_grad():
+        ref_act = policy.act_inference(td, tc, tp)
+        ref_out = (policy.default_joint_pos + policy.action_scale * ref_act) if output_joint_targets else ref_act
+        wrap_out = wrapper(td, tc, tp)
+    pt_err = float((ref_out - wrap_out).abs().max().item())
+    if pt_err > atol:
+        raise AssertionError(f"Depth tracker ONNX wrapper diverged: max_err={pt_err:.3e} > {atol:.1e}")
+
+    jit_p = out_p if (not has_onnx and out_p.suffix in (".pt", ".jit")) else out_p.with_suffix(".jit.pt")
+    with torch.no_grad():
+        traced_jit = torch.jit.freeze(torch.jit.trace(wrapper, (d1, c1, p1), strict=True))
+        traced_jit.save(str(jit_p))
+        loaded_jit = torch.jit.load(str(jit_p), map_location="cpu")
+        jit_out = loaded_jit(td, tc, tp)
+    jit_err = float((ref_out - jit_out).abs().max().item())
+    if jit_err > atol:
+        raise AssertionError(f"Depth tracker JIT parity failed: max_err={jit_err:.3e} > {atol:.1e}")
+
+    with torch.no_grad():
+        for _ in range(5):
+            loaded_jit(d1, c1, p1)
+        t_j0 = time.perf_counter()
+        n_jit = 100
+        for _ in range(n_jit):
+            loaded_jit(d1, c1, p1)
+        jit_ms = (time.perf_counter() - t_j0) * 1000.0 / float(n_jit)
+
+    export_format = "torchscript_jit"
+    exported_file = jit_p
+    if has_onnx:
+        with torch.no_grad():
+            torch.onnx.export(
+                wrapper,
+                (d1, c1, p1),
+                str(out_p),
+                input_names=["depth_img", "cmd_36", "proprio_hist"],
+                output_names=[out_name],
+                dynamic_axes={
+                    "depth_img": {0: "batch"},
+                    "cmd_36": {0: "batch"},
+                    "proprio_hist": {0: "batch"},
+                    out_name: {0: "batch"},
+                },
+                opset_version=int(opset_version),
+                do_constant_folding=True,
+                dynamo=False,
+            )
+        export_format = "onnx+torchscript_jit"
+        exported_file = out_p
+
+    report: dict[str, Any] = {
+        "ckpt": str(Path(ckpt_path).resolve()),
+        "export_format": export_format,
+        "exported_path": str(exported_file),
+        "torchscript_jit_path": str(jit_p),
+        "onnx_path": str(out_p) if has_onnx else None,
+        "policy_arch": "depth_tracker",
+        "depth_shape": [1, H_img, W_img],
+        "cmd_dim": cmd_dim,
+        "history_len": int(policy.history_len),
+        "proprio_dim": prop_dim,
+        "obs_dim": int(policy.obs_dim),
+        "action_dim": int(policy.action_dim),
+        "output_name": out_name,
+        "artifact_size_mb": round(exported_file.stat().st_size / (1024.0 * 1024.0), 3),
+        "pytorch_wrapper_max_err": pt_err,
+        "torchscript_jit_max_err": jit_err,
+        "torchscript_cpu_b1_ms": round(jit_ms, 4),
+    }
+
+    if has_onnx:
+        try:
+            import onnxruntime as ort  # type: ignore
+
+            sess = ort.InferenceSession(str(out_p), providers=["CPUExecutionProvider"])
+            ort_out = sess.run(
+                [out_name],
+                {"depth_img": td.numpy(), "cmd_36": tc.numpy(), "proprio_hist": tp.numpy()},
+            )[0]
+            ort_err = float(np.max(np.abs(ort_out - ref_out.numpy())))
+            if ort_err > atol:
+                raise AssertionError(f"Depth tracker ONNXRuntime parity failed: max_err={ort_err:.3e} > {atol:.1e}")
+            x_in = {"depth_img": d1.numpy(), "cmd_36": c1.numpy(), "proprio_hist": p1.numpy()}
+            for _ in range(5):
+                sess.run([out_name], x_in)
+            t0 = time.perf_counter()
+            n_iters = 100
+            for _ in range(n_iters):
+                sess.run([out_name], x_in)
+            report["onnxruntime_max_err"] = ort_err
+            report["onnxruntime_cpu_b1_ms"] = round((time.perf_counter() - t0) * 1000.0 / float(n_iters), 4)
+            report["onnxruntime_verified"] = True
+        except ImportError:
+            report["onnxruntime_verified"] = False
+    else:
+        report["onnxruntime_verified"] = False
+    return report
+
+
 def export_supermimic_onnx(
     ckpt_path: str | Path,
     out_onnx_path: str | Path,
@@ -89,6 +251,40 @@ def export_supermimic_onnx(
     allow_torchscript_fallback: bool = True,
 ) -> dict[str, Any]:
     policy = load_supermimic_policy(ckpt_path, device="cpu").float().eval()
+    if isinstance(policy, MultiEncoderDepthPolicy):
+        dep_pol = StandaloneDepthTrackerPolicy(
+            cmd_dim=policy.cmd_dim,
+            history_len=policy.history_len,
+            action_dim=policy.action_dim,
+            depth_shape=policy.depth_shape,
+            depth_feat_dim=policy.depth_feat_dim,
+            latent_dim=policy.latent_dim,
+            depth_hidden_dims=policy.depth_hidden_dims,
+            dec_hidden_dims=policy.dec_hidden_dims,
+            use_ref_residual=policy.use_ref_residual,
+            joint_names=policy.joint_names,
+            legs_use_residual=policy.legs_use_residual,
+        )
+        dep_pol.load_state_dict(policy.export_depth_tracker_state_dict(), strict=True)
+        return export_depth_tracker_onnx(
+            dep_pol,
+            ckpt_path,
+            out_onnx_path,
+            output_joint_targets=output_joint_targets,
+            opset_version=opset_version,
+            atol=atol,
+            allow_torchscript_fallback=allow_torchscript_fallback,
+        )
+    if isinstance(policy, StandaloneDepthTrackerPolicy):
+        return export_depth_tracker_onnx(
+            policy,
+            ckpt_path,
+            out_onnx_path,
+            output_joint_targets=output_joint_targets,
+            opset_version=opset_version,
+            atol=atol,
+            allow_torchscript_fallback=allow_torchscript_fallback,
+        )
     wrapper = _DeterministicPolicyONNXWrapper(policy, output_joint_targets=output_joint_targets).eval()
 
     obs_dim = int(policy.obs_dim)

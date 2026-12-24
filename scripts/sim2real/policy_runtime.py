@@ -62,6 +62,8 @@ class RuntimeConfig:
     action_delay_steps: int = 0
     action_ema_alpha: float = 1.0
     simulated_gen_async_delay_steps: int = 0  # Stage 0 simulation of 40-80ms (2-4 steps) async Generator latency
+    perception_mode: str = "legacy_pose"      # "legacy_pose" | "e2e_depth"
+    history_len: int = HISTORY_LEN            # 5 for legacy 510-D Tracker, 10 for E2E Depth Tracker
 
 
 @dataclass
@@ -72,17 +74,18 @@ class RuntimeObservation:
     project_gravity: np.ndarray         # (3,) in `pelvis` frame
     q_pol: np.ndarray                   # (29,) joint positions in Tracker `joint_names` order
     qd_pol: np.ndarray                  # (29,) joint velocities in Tracker `joint_names` order
-    tracker_obj_pos_b: np.ndarray       # (3,) box pos in `torso_link` for 50Hz Tracker
-    tracker_obj_ori_6d: np.ndarray      # (6,) box SUGAR col-6D ori in `torso_link` for 50Hz Tracker
-    gen_obj_pos_b: np.ndarray           # (3,) box pos in `torso_link` for 2.5Hz Generator
-    gen_obj_quat_b: np.ndarray          # (4,) box `wxyz` quat in `torso_link` for 2.5Hz Generator
+    tracker_obj_pos_b: np.ndarray       # (3,) box pos in `torso_link` for 50Hz Tracker (unused in e2e_depth)
+    tracker_obj_ori_6d: np.ndarray      # (6,) box SUGAR col-6D ori in `torso_link` (unused in e2e_depth)
+    gen_obj_pos_b: np.ndarray           # (3,) box pos in `torso_link` for 2.5Hz Generator (unused in e2e_depth)
+    gen_obj_quat_b: np.ndarray          # (4,) box `wxyz` quat in `torso_link` (unused in e2e_depth)
     target_obj_pos_b: np.ndarray        # (3,) target pos in `torso_link` (projected via 10Hz LIO / sim)
     target_obj_quat_b: np.ndarray       # (4,) target `wxyz` quat in `torso_link`
     pelvis_z_m: float                   # Support-leg FK pelvis height (or sim world `root_pos_w[2]`)
     max_ankle_z_m: float                # Support-leg FK max ankle height (or sim world `max_ankle_z`)
-    obj_z_m: float                      # Estimated box height above floor
-    obj_speed_mps: float                # Estimated box linear speed
-    goal_dist_xy_m: float               # Horizontal XY distance between box and target goal
+    obj_z_m: float                      # Estimated box height above floor (nan when pose-free e2e_depth)
+    obj_speed_mps: float                # Estimated box linear speed (nan when pose-free e2e_depth)
+    goal_dist_xy_m: float               # Horizontal XY distance between box and target goal (nan when pose-free)
+    depth_img: Optional[np.ndarray] = None  # (1, 58, 87) float32 in [-0.5, +0.5] for e2e_depth mode
 
 
 @dataclass
@@ -199,23 +202,35 @@ class PolicyRuntime:
         self.obs_buf_len = (max(1, int(cfg.n_obs_steps)) - 1) * int(cfg.downsample_rate) + 1
         self.act_buf_len = (max(2, int(cfg.n_action_steps)) - 1) * int(cfg.downsample_rate) + 1
         self.gen_interval = min(int(cfg.generator_call_interval), self.act_buf_len)
+        self.history_len = max(1, int(cfg.history_len))
+        self.is_e2e_depth = str(cfg.perception_mode).lower() == "e2e_depth"
 
         # Rolling buffers
-        self.hist_ang_vel = np.zeros((HISTORY_LEN, 3), dtype=np.float32)
-        self.hist_q_rel = np.zeros((HISTORY_LEN, 29), dtype=np.float32)
-        self.hist_qd_rel = np.zeros((HISTORY_LEN, 29), dtype=np.float32)
-        self.hist_actions = np.zeros((HISTORY_LEN, 29), dtype=np.float32)
-        self.hist_proj_grav = np.zeros((HISTORY_LEN, 3), dtype=np.float32)
+        self.hist_ang_vel = np.zeros((self.history_len, 3), dtype=np.float32)
+        self.hist_q_rel = np.zeros((self.history_len, 29), dtype=np.float32)
+        self.hist_qd_rel = np.zeros((self.history_len, 29), dtype=np.float32)
+        self.hist_actions = np.zeros((self.history_len, 29), dtype=np.float32)
+        self.hist_proj_grav = np.zeros((self.history_len, 3), dtype=np.float32)
 
-        self.gen_obs_buffer: dict[str, np.ndarray] = {
-            "obj_pos_b": np.zeros((1, self.obs_buf_len, 3), dtype=np.float32),
-            "obj_ori_b": np.zeros((1, self.obs_buf_len, 4), dtype=np.float32),
-            "joint_pos": np.zeros((1, self.obs_buf_len, 29), dtype=np.float32),
-            "project_gravity": np.zeros((1, self.obs_buf_len, 3), dtype=np.float32),
-            "target_obj_pos_b": np.zeros((1, self.obs_buf_len, 3), dtype=np.float32),
-            "target_obj_ori_b": np.zeros((1, self.obs_buf_len, 4), dtype=np.float32),
-            "last_command": np.zeros((1, self.obs_buf_len, 36), dtype=np.float32),
-        }
+        if self.is_e2e_depth:
+            self.gen_obs_buffer: dict[str, np.ndarray] = {
+                "depth_img": np.zeros((1, self.obs_buf_len, 1, 58, 87), dtype=np.float32),
+                "joint_pos": np.zeros((1, self.obs_buf_len, 29), dtype=np.float32),
+                "project_gravity": np.zeros((1, self.obs_buf_len, 3), dtype=np.float32),
+                "target_obj_pos_b": np.zeros((1, self.obs_buf_len, 3), dtype=np.float32),
+                "target_obj_ori_b": np.zeros((1, self.obs_buf_len, 4), dtype=np.float32),
+                "last_command": np.zeros((1, self.obs_buf_len, 36), dtype=np.float32),
+            }
+        else:
+            self.gen_obs_buffer = {
+                "obj_pos_b": np.zeros((1, self.obs_buf_len, 3), dtype=np.float32),
+                "obj_ori_b": np.zeros((1, self.obs_buf_len, 4), dtype=np.float32),
+                "joint_pos": np.zeros((1, self.obs_buf_len, 29), dtype=np.float32),
+                "project_gravity": np.zeros((1, self.obs_buf_len, 3), dtype=np.float32),
+                "target_obj_pos_b": np.zeros((1, self.obs_buf_len, 3), dtype=np.float32),
+                "target_obj_ori_b": np.zeros((1, self.obs_buf_len, 4), dtype=np.float32),
+                "last_command": np.zeros((1, self.obs_buf_len, 36), dtype=np.float32),
+            }
         self.gen_cmd_buffer_bfs = np.zeros((1, self.act_buf_len, 36), dtype=np.float32)
         self.gen_cmd_buffer_pol = np.zeros((1, self.act_buf_len, 36), dtype=np.float32)
         self.cmd_exec_hist = np.zeros((max(1, int(cfg.cmd_lag_steps)), 36), dtype=np.float32)
@@ -255,6 +270,8 @@ class PolicyRuntime:
 
     def _resolve_init_cmd_mode(self) -> str:
         if self.cfg.init_cmd_mode == "auto":
+            if self.is_e2e_depth:
+                return "zero_stand"
             return "zero_stand" if self.cfg.supports_stand_start else "walk_guide"
         return self.cfg.init_cmd_mode
 
@@ -287,27 +304,33 @@ class PolicyRuntime:
 
     def _single_gen_obs_frame(self, obs: RuntimeObservation) -> dict[str, np.ndarray]:
         q_bfs = np.asarray(obs.q_pol, dtype=np.float32).reshape(29)[self.pol_to_bfs]
-        return {
-            "obj_pos_b": np.asarray(obs.gen_obj_pos_b, dtype=np.float32).reshape(3),
-            "obj_ori_b": np.asarray(obs.gen_obj_quat_b, dtype=np.float32).reshape(4),
+        frame: dict[str, np.ndarray] = {
             "joint_pos": q_bfs,
             "project_gravity": np.asarray(obs.project_gravity, dtype=np.float32).reshape(3),
             "target_obj_pos_b": np.asarray(obs.target_obj_pos_b, dtype=np.float32).reshape(3),
             "target_obj_ori_b": np.asarray(obs.target_obj_quat_b, dtype=np.float32).reshape(4),
             "last_command": self.last_command.copy(),
         }
+        if self.is_e2e_depth:
+            if obs.depth_img is None:
+                raise ValueError("`RuntimeObservation.depth_img` is required in `e2e_depth` mode!")
+            frame["depth_img"] = np.asarray(obs.depth_img, dtype=np.float32).reshape(1, 58, 87)
+        else:
+            frame["obj_pos_b"] = np.asarray(obs.gen_obj_pos_b, dtype=np.float32).reshape(3)
+            frame["obj_ori_b"] = np.asarray(obs.gen_obj_quat_b, dtype=np.float32).reshape(4)
+        return frame
 
     def _fill_gen_obs_buffer(self, obs: RuntimeObservation) -> None:
         cur = self._single_gen_obs_frame(obs)
         for k, val in cur.items():
-            self.gen_obs_buffer[k] = np.repeat(val.reshape(1, 1, -1), self.obs_buf_len, axis=1)
+            self.gen_obs_buffer[k] = np.repeat(val[None, None, ...], self.obs_buf_len, axis=1)
 
     def _update_gen_obs_buffer(self, obs: RuntimeObservation) -> None:
         cur = self._single_gen_obs_frame(obs)
         for k, val in cur.items():
             if self.obs_buf_len > 1:
-                self.gen_obs_buffer[k][:, :-1, :] = self.gen_obs_buffer[k][:, 1:, :]
-            self.gen_obs_buffer[k][:, -1, :] = val
+                self.gen_obs_buffer[k][:, :-1] = self.gen_obs_buffer[k][:, 1:]
+            self.gen_obs_buffer[k][:, -1] = val
 
     def install_new_generator_plan(
         self,
@@ -497,6 +520,19 @@ class PolicyRuntime:
         self.latched_target_q_bfs = self.default_q_pol[self.pol_to_bfs].astype(np.float32)
         self.latched_start_cmd_bfs = self.current_cmd_36_bfs.copy()
 
+    def assemble_proprio_hist_flat(self) -> np.ndarray:
+        """Construct pure term-major proprioceptive history `(1, history_len * 93)` matching `hoi_task.py`."""
+        return np.concatenate(
+            [
+                self.hist_ang_vel.reshape(-1),
+                self.hist_q_rel.reshape(-1),
+                self.hist_qd_rel.reshape(-1),
+                self.hist_actions.reshape(-1),
+                self.hist_proj_grav.reshape(-1),
+            ],
+            axis=0,
+        ).reshape(1, self.history_len * 93)
+
     def assemble_tracker_obs_510(self, obs: RuntimeObservation) -> np.ndarray:
         """Construct exact 510-D `TrackerCfg` observation vector `(1, 510)` float32."""
         return np.concatenate(
@@ -524,8 +560,16 @@ class PolicyRuntime:
         )
         self.prev_exec_cmd_36_pol = self.current_cmd_36_pol.copy()
 
-        obs_510 = self.assemble_tracker_obs_510(obs)
-        raw_act = np.asarray(self.tracker_infer_fn(obs_510), dtype=np.float64).reshape(29)
+        if self.is_e2e_depth:
+            if obs.depth_img is None:
+                raise ValueError("`RuntimeObservation.depth_img` is required in `e2e_depth` mode!")
+            dep = np.asarray(obs.depth_img, dtype=np.float32).reshape(1, 1, 58, 87)
+            cmd = self.current_cmd_36_pol.astype(np.float32).reshape(1, 36)
+            prop = self.assemble_proprio_hist_flat()
+            raw_act = np.asarray(self.tracker_infer_fn(dep, cmd, prop), dtype=np.float64).reshape(29)  # type: ignore[call-arg]
+        else:
+            obs_510 = self.assemble_tracker_obs_510(obs)
+            raw_act = np.asarray(self.tracker_infer_fn(obs_510), dtype=np.float64).reshape(29)
 
         if self.cfg.action_delay_steps > 0:
             if not self._action_delay_seeded:
@@ -573,12 +617,18 @@ class PolicyRuntime:
         self.hist_proj_grav[:-1] = self.hist_proj_grav[1:]
         self.hist_proj_grav[-1] = np.asarray(next_obs.project_gravity, dtype=np.float32).reshape(3)
 
-        self.max_obj_z = max(self.max_obj_z, float(next_obs.obj_z_m))
-        if not self.has_lifted_box:
-            # Require sustained lift during grasp, not a single noisy depth sample.
-            lifting = next_obs.obj_z_m > self.cfg.rest_obj_z + 0.06 and executed_cmd_bfs[35] > 0.5
-            self._lift_steps = self._lift_steps + 1 if lifting else 0
-            self.has_lifted_box = self._lift_steps * self.cfg.control_dt >= 0.10
+        has_box_metrics = (
+            math.isfinite(float(next_obs.obj_z_m))
+            and math.isfinite(float(next_obs.obj_speed_mps))
+            and math.isfinite(float(next_obs.goal_dist_xy_m))
+        )
+        if has_box_metrics:
+            self.max_obj_z = max(self.max_obj_z, float(next_obs.obj_z_m))
+            if not self.has_lifted_box:
+                # Require sustained lift during grasp, not a single noisy depth sample.
+                lifting = next_obs.obj_z_m > self.cfg.rest_obj_z + 0.06 and executed_cmd_bfs[35] > 0.5
+                self._lift_steps = self._lift_steps + 1 if lifting else 0
+                self.has_lifted_box = self._lift_steps * self.cfg.control_dt >= 0.10
 
         # Fixed / replay command mode (Level 2/3 stand or trajectory replay)
         if override_next_cmd_bfs is not None or self.generator_infer_fn is None:
@@ -596,7 +646,7 @@ class PolicyRuntime:
 
             # A released box resting away from the goal is a failed carry.
             # Stop before accepting another plan, including a pending retry.
-            if not self.is_latched and self.cfg.task_name == "CarryBox" and self.has_lifted_box:
+            if has_box_metrics and not self.is_latched and self.cfg.task_name == "CarryBox" and self.has_lifted_box:
                 off_target = (
                     executed_cmd_bfs[35] < 0.25
                     and abs(next_obs.obj_z_m - self.cfg.rest_obj_z) < 0.04
@@ -640,7 +690,7 @@ class PolicyRuntime:
                 self.current_cmd_36_bfs = np.concatenate([q_bfs_hold, tail_cmd], axis=0).astype(np.float32)
             else:
                 # 1. Task-completion steady-state latch (works with both sim mocap & onboard leg-FK heights)
-                if self.cfg.enable_settle_latch and self.cfg.task_name == "CarryBox":
+                if has_box_metrics and self.cfg.enable_settle_latch and self.cfg.task_name == "CarryBox":
                     contact_val = float(executed_cmd_bfs[35])
                     proj_grav_z = float(next_obs.project_gravity[2])
                     effective_lift = self.max_obj_z > (self.cfg.rest_obj_z + 0.15)
@@ -677,7 +727,8 @@ class PolicyRuntime:
                 # 2. Pre-pickup 60-step deadlock escape
                 escaped = False
                 if (
-                    (not self.is_latched)
+                    has_box_metrics
+                    and (not self.is_latched)
                     and self.cfg.enable_deadlock_escape
                     and (not self.has_lifted_box)
                     and (next_obs.goal_dist_xy_m > 0.20)

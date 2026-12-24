@@ -32,10 +32,18 @@ from scripts.sim2real.depth_box_perception import (  # noqa: E402
     Mid360WorldMapper,
     calibrate_d435_from_ground_plane,
 )
+from scripts.sim2real.depth_processor import (  # noqa: E402
+    DEFAULT_G1_POLICY_CAMERA,
+    DepthProcessor,
+    FrameBuffer,
+    RawDepthIntrinsics,
+    TimedDepthFrame,
+)
 from scripts.sim2real.fastlio_udp_bridge import unpack_lio_udp_packet  # noqa: E402
 from scripts.sim2real.generator_numpy_runtime import (  # noqa: E402
     NumpyDDIMGeneratorRuntime,
     TensorRT85EngineWrapper,
+    load_onnxruntime_depth_tracker_fn,
     load_onnxruntime_tracker_fn,
 )
 from scripts.sim2real.kinematics_np import (  # noqa: E402
@@ -155,6 +163,8 @@ class RealSenseDepthThread:
         fps: int = 30,
         fovy_deg: float = 58.0,
         box_estimator: DepthBoxEstimator | None = None,
+        depth_processor: DepthProcessor | None = None,
+        frame_buffer_len: int = 16,
     ) -> None:
         self.width = int(width)
         self.height = int(height)
@@ -162,6 +172,8 @@ class RealSenseDepthThread:
         self.intr = DepthIntrinsics.from_fovy(self.width, self.height, fovy_deg=float(fovy_deg))
         self.lens_offset_in_link = (0.0, 0.0, 0.0)
         self.box_estimator = box_estimator
+        self.depth_processor = depth_processor
+        self.frame_buffer = FrameBuffer(length=int(frame_buffer_len))
         self._lock = threading.Lock()
         self._latest_kin: OnboardKinematicsState | None = None
         self._latest_prev_pos_b: np.ndarray | None = None
@@ -207,8 +219,24 @@ class RealSenseDepthThread:
             self._latest_det_ms = det_ms
             self.last_capture_sec = capture_sec
             self._latest_seq += 1
+            if self.depth_processor is not None:
+                self.frame_buffer.append(TimedDepthFrame(stamp=capture_sec, depth=dep_m, scale=1.0))
             self._frame_ready.set()
         return det
+
+    def read_depth_at_age(
+        self,
+        now_sec: float,
+        target_age_sec: float = 0.05,
+    ) -> tuple[int, np.ndarray | None, float]:
+        """Fixed-age lookup (`now - target_age_sec`) resampled to `(1, 58, 87)` float32 in `[-0.5, +0.5]`."""
+        with self._lock:
+            seq = self._latest_seq
+            frame = self.frame_buffer.nearest(float(now_sec) - float(target_age_sec))
+            proc = self.depth_processor
+        if frame is None or proc is None:
+            return seq, None, math.inf
+        return seq, proc(frame), max(0.0, float(now_sec) - float(frame.stamp))
 
     def start(self) -> None:
         import pyrealsense2 as rs  # type: ignore
@@ -230,6 +258,18 @@ class RealSenseDepthThread:
             cx=float(rs_intr.ppx),
             cy=float(rs_intr.ppy),
         )
+        if self.depth_processor is not None:
+            self.depth_processor = DepthProcessor(
+                RawDepthIntrinsics(
+                    width=int(rs_intr.width),
+                    height=int(rs_intr.height),
+                    fx=float(rs_intr.fx),
+                    fy=float(rs_intr.fy),
+                    cx=float(rs_intr.ppx),
+                    cy=float(rs_intr.ppy),
+                ),
+                policy_camera=DEFAULT_G1_POLICY_CAMERA,
+            )
 
         def _loop() -> None:
             try:
@@ -620,7 +660,7 @@ class UnitreeG1LowLevelBridge:
 # Model Loader Supporting Exported ONNX/TRT8.5 Bundle OR Local PyTorch Fallback
 # -----------------------------------------------------------------------------
 
-def _load_onnxruntime_generator_fns(enc_onnx: Path, den_onnx: Path):
+def _load_onnxruntime_generator_fns(enc_onnx: Path, den_onnx: Path, use_depth: bool = False):
     import onnxruntime as ort  # type: ignore
 
     so = ort.SessionOptions()
@@ -630,8 +670,18 @@ def _load_onnxruntime_generator_fns(enc_onnx: Path, den_onnx: Path):
     enc_sess = ort.InferenceSession(str(enc_onnx), sess_options=so, providers=["CPUExecutionProvider"])
     den_sess = ort.InferenceSession(str(den_onnx), sess_options=so, providers=["CPUExecutionProvider"])
 
-    def _encode(nobs_flat: np.ndarray) -> np.ndarray:
-        return enc_sess.run(["cond"], {"nobs_flat": np.asarray(nobs_flat, dtype=np.float32)})[0]
+    if use_depth:
+        def _encode(depth_img: np.ndarray, nobs_flat: np.ndarray) -> np.ndarray:
+            return enc_sess.run(
+                ["cond"],
+                {
+                    "depth_img": np.asarray(depth_img, dtype=np.float32),
+                    "nobs_flat": np.asarray(nobs_flat, dtype=np.float32),
+                },
+            )[0]
+    else:
+        def _encode(nobs_flat: np.ndarray) -> np.ndarray:
+            return enc_sess.run(["cond"], {"nobs_flat": np.asarray(nobs_flat, dtype=np.float32)})[0]
 
     def _denoise(sample: np.ndarray, timestep: np.ndarray, cond: np.ndarray) -> np.ndarray:
         return den_sess.run(
@@ -652,7 +702,9 @@ def build_inference_backends(
     generator_ckpt: str | None,
     enable_generator: bool,
     soft_limit_factor: float = 0.90,
+    perception_mode: str = "legacy_pose",
 ):
+    is_e2e_depth = str(perception_mode).lower() == "e2e_depth"
     meta_path = export_dir / "tracker_meta.json"
     if meta_path.is_file():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -665,6 +717,8 @@ def build_inference_backends(
         b = load_tracker_checkpoint(tracker_ckpt, device="cpu")
         ap = build_g1_actuator_params(b.joint_names, soft_limit_factor=float(soft_limit_factor), device="cpu")
         meta = {
+            "policy_arch": getattr(b.policy, "policy_arch", "enc_dec"),
+            "history_len": int(getattr(b.policy, "history_len", 10 if is_e2e_depth else 5)),
             "joint_names": b.joint_names,
             "default_joint_pos": b.default_joint_pos.tolist(),
             "action_scale": b.action_scale.tolist(),
@@ -677,21 +731,46 @@ def build_inference_backends(
     else:
         raise FileNotFoundError(f"Missing `{meta_path}` and no `--tracker_ckpt` specified.")
 
-    trk_onnx = export_dir / "tracker_510d.onnx"
-    trk_jit = export_dir / "tracker_510d.jit.pt"
-    if trk_onnx.is_file():
+    history_len = int(meta.get("history_len", 10 if is_e2e_depth else 5))
+    trk_stem = "depth_tracker_58x87" if is_e2e_depth else "tracker_510d"
+    trk_eng = export_dir / f"{trk_stem}_fp16.engine"
+    trk_onnx = export_dir / f"{trk_stem}.onnx"
+    trk_jit = export_dir / f"{trk_stem}.jit.pt"
+    tracker_fn = None
+
+    if is_e2e_depth and trk_eng.is_file():
+        trt_trk = TensorRT85EngineWrapper(trk_eng)
+        tracker_fn = lambda d, c, p: trt_trk.run(
+            {
+                "depth_img": np.asarray(d, dtype=np.float32).reshape(1, 1, 58, 87),
+                "cmd_36": np.asarray(c, dtype=np.float32).reshape(1, 36),
+                "proprio_hist": np.asarray(p, dtype=np.float32).reshape(1, -1),
+            }
+        )["raw_action"][0]
+    elif trk_onnx.is_file():
         try:
-            tracker_fn = load_onnxruntime_tracker_fn(trk_onnx, num_threads=2)
+            tracker_fn = (
+                load_onnxruntime_depth_tracker_fn(trk_onnx, num_threads=2)
+                if is_e2e_depth
+                else load_onnxruntime_tracker_fn(trk_onnx, num_threads=2)
+            )
         except ImportError:
             tracker_fn = None
-    else:
-        tracker_fn = None
 
     if tracker_fn is None and trk_jit.is_file() and tracker_ckpt is None:
         import torch
 
         jit_trk = torch.jit.load(str(trk_jit), map_location="cpu").eval()
-        tracker_fn = lambda obs_510: jit_trk(torch.as_tensor(obs_510, dtype=torch.float32).view(1, -1)).detach().cpu().numpy()[0]
+        if is_e2e_depth:
+            tracker_fn = lambda d, c, p: jit_trk(
+                torch.as_tensor(d, dtype=torch.float32).view(1, 1, 58, 87),
+                torch.as_tensor(c, dtype=torch.float32).view(1, 36),
+                torch.as_tensor(p, dtype=torch.float32).view(1, -1),
+            ).detach().cpu().numpy()[0]
+        else:
+            tracker_fn = lambda obs_510: jit_trk(
+                torch.as_tensor(obs_510, dtype=torch.float32).view(1, -1)
+            ).detach().cpu().numpy()[0]
 
     if tracker_fn is None:
         import torch
@@ -699,31 +778,46 @@ def build_inference_backends(
 
         ckpt_src = tracker_ckpt or meta.get("ckpt_source")
         trk_b = load_tracker_checkpoint(ckpt_src, device="cpu")
-        tracker_fn = lambda obs_510: trk_b.policy.act_inference(torch.from_numpy(obs_510)).detach().cpu().numpy()[0]
+        if is_e2e_depth:
+            tracker_fn = lambda d, c, p: trk_b.policy.act_inference(
+                torch.as_tensor(d, dtype=torch.float32).view(1, 1, 58, 87),
+                torch.as_tensor(c, dtype=torch.float32).view(1, 36),
+                torch.as_tensor(p, dtype=torch.float32).view(1, -1),
+            ).detach().cpu().numpy()[0]
+        else:
+            tracker_fn = lambda obs_510: trk_b.policy.act_inference(
+                torch.from_numpy(obs_510)
+            ).detach().cpu().numpy()[0]
 
     gen_fn = None
     supports_stand = False
     if enable_generator:
+        enc_stem = "depth_gen_obs_encoder" if is_e2e_depth else "generator_obs_encoder"
         norm_npz = export_dir / "generator_norm_cfg.npz"
-        enc_eng = export_dir / "generator_obs_encoder_fp16.engine"
+        enc_eng = export_dir / f"{enc_stem}_fp16.engine"
         den_eng = export_dir / "generator_denoiser_step_fp16.engine"
-        enc_onnx = export_dir / "generator_obs_encoder.onnx"
+        enc_onnx = export_dir / f"{enc_stem}.onnx"
         den_onnx = export_dir / "generator_denoiser_step.onnx"
-        enc_jit = export_dir / "generator_obs_encoder.jit.pt"
+        enc_jit = export_dir / f"{enc_stem}.jit.pt"
         den_jit = export_dir / "generator_denoiser_step.jit.pt"
         if norm_npz.is_file() and enc_eng.is_file() and den_eng.is_file():
             trt_enc = TensorRT85EngineWrapper(enc_eng)
             trt_den = TensorRT85EngineWrapper(den_eng)
+            enc_call = (
+                (lambda d, x: trt_enc.run({"depth_img": d, "nobs_flat": x})["cond"])
+                if is_e2e_depth
+                else (lambda x: trt_enc.run({"nobs_flat": x})["cond"])
+            )
             np_gen = NumpyDDIMGeneratorRuntime(
                 norm_npz,
-                encode_fn=lambda x: trt_enc.run({"nobs_flat": x})["cond"],
+                encode_fn=enc_call,
                 denoise_step_fn=lambda s, t, c: trt_den.run({"sample": s, "timestep": t, "cond": c})["eps_pred"],
             )
             supports_stand = np_gen.supports_stand_start
             gen_fn = lambda buf, sd: np_gen.predict(buf, seed=sd)
         elif norm_npz.is_file() and enc_onnx.is_file() and den_onnx.is_file():
             try:
-                ort_enc, ort_den = _load_onnxruntime_generator_fns(enc_onnx, den_onnx)
+                ort_enc, ort_den = _load_onnxruntime_generator_fns(enc_onnx, den_onnx, use_depth=is_e2e_depth)
                 np_gen = NumpyDDIMGeneratorRuntime(norm_npz, encode_fn=ort_enc, denoise_step_fn=ort_den)
                 supports_stand = np_gen.supports_stand_start
                 gen_fn = lambda buf, sd: np_gen.predict(buf, seed=sd)
@@ -735,9 +829,19 @@ def build_inference_backends(
 
             jit_enc = torch.jit.load(str(enc_jit), map_location="cpu").eval()
             jit_den = torch.jit.load(str(den_jit), map_location="cpu").eval()
+            enc_call = (
+                (
+                    lambda d, x: jit_enc(
+                        torch.as_tensor(d, dtype=torch.float32),
+                        torch.as_tensor(x, dtype=torch.float32),
+                    ).detach().cpu().numpy()
+                )
+                if is_e2e_depth
+                else (lambda x: jit_enc(torch.as_tensor(x, dtype=torch.float32)).detach().cpu().numpy())
+            )
             np_gen = NumpyDDIMGeneratorRuntime(
                 norm_npz,
-                encode_fn=lambda x: jit_enc(torch.as_tensor(x, dtype=torch.float32)).detach().cpu().numpy(),
+                encode_fn=enc_call,
                 denoise_step_fn=lambda s, t, c: jit_den(
                     torch.as_tensor(s, dtype=torch.float32),
                     torch.as_tensor(t, dtype=torch.long),
@@ -768,21 +872,30 @@ def build_inference_backends(
                 )
 
     # Warm up before DDS handoff and reject invalid inference outputs.
-    dummy_510 = np.zeros((1, 510), dtype=np.float32)
     for _ in range(2):
-        action = tracker_fn(dummy_510)
+        if is_e2e_depth:
+            action = tracker_fn(
+                np.zeros((1, 1, 58, 87), dtype=np.float32),
+                np.zeros((1, 36), dtype=np.float32),
+                np.zeros((1, history_len * 93), dtype=np.float32),
+            )
+        else:
+            action = tracker_fn(np.zeros((1, 510), dtype=np.float32))
         if action.shape != (29,) or not np.isfinite(action).all():
             raise ValueError("Invalid tracker warmup output")
     if gen_fn is not None:
-        dummy_gen_buf = {
-            "obj_pos_b": np.zeros((1, 1, 3), dtype=np.float32),
-            "obj_ori_b": np.array([[[1.0, 0.0, 0.0, 0.0]]], dtype=np.float32),
+        dummy_gen_buf: dict[str, np.ndarray] = {
             "joint_pos": np.zeros((1, 1, 29), dtype=np.float32),
             "project_gravity": np.array([[[0.0, 0.0, -1.0]]], dtype=np.float32),
             "target_obj_pos_b": np.zeros((1, 1, 3), dtype=np.float32),
             "target_obj_ori_b": np.array([[[1.0, 0.0, 0.0, 0.0]]], dtype=np.float32),
             "last_command": np.zeros((1, 1, 36), dtype=np.float32),
         }
+        if is_e2e_depth:
+            dummy_gen_buf["depth_img"] = np.zeros((1, 1, 1, 58, 87), dtype=np.float32)
+        else:
+            dummy_gen_buf["obj_pos_b"] = np.zeros((1, 1, 3), dtype=np.float32)
+            dummy_gen_buf["obj_ori_b"] = np.array([[[1.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
 
         def warmup_generator() -> float:
             t0 = time.perf_counter()
@@ -806,6 +919,18 @@ def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Unitree G1_edu_u2 ROS-Free 50Hz Onboard Controller (v6.0).")
     p.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_YAML), help="Path to `g1edu_u2_v6_onboard.yaml`.")
     p.add_argument("--level", choices=["1_hanging", "2_stand", "3_stand_vision", "4_autonomous"], default="2_stand")
+    p.add_argument(
+        "--perception_mode",
+        choices=["legacy_pose", "e2e_depth"],
+        default="legacy_pose",
+        help="`legacy_pose`: DepthBoxEstimator + BoxPoseFusionFSM -> 510D; `e2e_depth`: direct 58x87 depth CNN.",
+    )
+    p.add_argument(
+        "--depth_target_age_sec",
+        type=float,
+        default=0.05,
+        help="Fixed-age FrameBuffer lookup delay in `e2e_depth` mode (default: 0.05s = 2-3 control steps).",
+    )
     p.add_argument("--export_dir", type=str, default=None, help="Override `release_baseline.export_dir` from YAML.")
     p.add_argument("--tracker_ckpt", type=str, default=None, help="Optional fallback `.pt` when running dry-run without ONNX.")
     p.add_argument("--generator_ckpt", type=str, default=None, help="Optional fallback `.ckpt` when running dry-run without TRT.")
@@ -907,13 +1032,16 @@ def main() -> None:
             sdk_ro.stop()
         return
 
+    is_e2e_depth = args.perception_mode == "e2e_depth"
     meta, tracker_fn, gen_fn, supports_stand = build_inference_backends(
         export_dir,
         args.tracker_ckpt,
         args.generator_ckpt,
         enable_generator=enable_gen,
         soft_limit_factor=soft_limit_factor,
+        perception_mode=args.perception_mode,
     )
+    history_len = int(meta.get("history_len", 10 if is_e2e_depth else 5))
 
     pol_names = list(meta["joint_names"])
     pol_to_sdk = build_joint_permutation(pol_names, G1_29DOF_SDK_JOINT_NAMES)
@@ -986,6 +1114,8 @@ def main() -> None:
         settle_latch_pelvis_z_min=float(rt_yaml.get("settle_latch_pelvis_z_min_m", 0.58)),
         settle_latch_ankle_z_max=float(rt_yaml.get("settle_latch_ankle_z_max_m", 0.085)),
         rest_obj_z=box_rest_z,
+        perception_mode=args.perception_mode,
+        history_len=history_len,
     )
     runtime = PolicyRuntime(
         rt_cfg,
@@ -1065,14 +1195,27 @@ def main() -> None:
 
         if enable_cam:
             fov_pair = d435_cfg.get("native_fov_deg", [87.0, 58.0])
+            w_cam = int(d435_cfg.get("width", 424))
+            h_cam = int(d435_cfg.get("height", 240))
+            intr0 = DepthIntrinsics.from_fovy(w_cam, h_cam, fovy_deg=float(fov_pair[1]))
+            dep_proc = (
+                DepthProcessor(
+                    RawDepthIntrinsics(w_cam, h_cam, intr0.fx, intr0.fy, intr0.cx, intr0.cy),
+                    policy_camera=DEFAULT_G1_POLICY_CAMERA,
+                )
+                if is_e2e_depth
+                else None
+            )
             cam_thread = RealSenseDepthThread(
-                width=int(d435_cfg.get("width", 424)),
-                height=int(d435_cfg.get("height", 240)),
+                width=w_cam,
+                height=h_cam,
                 fps=int(d435_cfg.get("fps", 30)),
                 fovy_deg=float(fov_pair[1]),
-                box_estimator=box_estimator,
+                box_estimator=None if is_e2e_depth else box_estimator,
+                depth_processor=dep_proc,
             )
-            cam_thread.update_kinematics(kin_st, prev_obj_pos_b=None)
+            if not is_e2e_depth:
+                cam_thread.update_kinematics(kin_st, prev_obj_pos_b=None)
             cam_thread.start()
             time.sleep(0.4)
 
@@ -1117,6 +1260,7 @@ def main() -> None:
         # Grounded modes MUST keep 50Hz Tracker closed-loop balance active during 2.5s `STARTUP_RAMP`
         # (with Generator strictly frozen!) because ankle passive kp=28.5 is <25% of toppling stiffness M*g*h!
         is_grounded_mode = args.level != "1_hanging"
+        last_depth_58x87 = np.full((1, 58, 87), 0.5, dtype=np.float32)
         if is_grounded_mode:
             stand_box_pos_b = np.array([0.60, 0.0, kin_st.z_floor_in_g_torso + box_rest_z], dtype=np.float64)
             stand_init_obs = RuntimeObservation(
@@ -1132,9 +1276,10 @@ def main() -> None:
                 target_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
                 pelvis_z_m=kin_st.pelvis_height_above_floor_m,
                 max_ankle_z_m=kin_st.max_ankle_height_m,
-                obj_z_m=box_rest_z,
-                obj_speed_mps=0.0,
-                goal_dist_xy_m=0.0,
+                obj_z_m=float("nan") if is_e2e_depth else box_rest_z,
+                obj_speed_mps=float("nan") if is_e2e_depth else 0.0,
+                goal_dist_xy_m=float("nan") if is_e2e_depth else 0.0,
+                depth_img=last_depth_58x87 if is_e2e_depth else None,
             )
             runtime.reset(stand_init_obs, initial_fixed_cmd_bfs=runtime.build_stand_cmd_bfs(q_startup0_pol))
             runtime.step_count = 0
@@ -1177,7 +1322,22 @@ def main() -> None:
 
             # 3. Publish kinematics snapshot to background camera worker & read latest detection (< 0.02 ms)
             has_new_cam = False
-            if cam_thread is not None:
+            if is_e2e_depth:
+                if cam_thread is not None:
+                    seq, dep_58, dep_age = cam_thread.read_depth_at_age(
+                        t_tick, target_age_sec=float(args.depth_target_age_sec)
+                    )
+                    if dep_58 is not None:
+                        last_depth_58x87 = dep_58
+                        if seq != last_cam_seq:
+                            last_cam_seq = seq
+                            has_new_cam = True
+                        if dep_age < camera_timeout:
+                            last_good_camera = t_tick - dep_age
+                elif args.dry_run:
+                    has_new_cam = True
+                    last_good_camera = t_tick
+            elif cam_thread is not None:
                 prev_hint = fusion_fsm._last_pos_b if fusion_initialized else None
                 cam_thread.update_kinematics(kin_st, prev_obj_pos_b=prev_hint)
                 seq, det, _ = cam_thread.read_latest_detection()
@@ -1256,9 +1416,10 @@ def main() -> None:
                         target_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
                         pelvis_z_m=kin_st.pelvis_height_above_floor_m,
                         max_ankle_z_m=kin_st.max_ankle_height_m,
-                        obj_z_m=box_rest_z,
-                        obj_speed_mps=0.0,
-                        goal_dist_xy_m=0.0,
+                        obj_z_m=float("nan") if is_e2e_depth else box_rest_z,
+                        obj_speed_mps=float("nan") if is_e2e_depth else 0.0,
+                        goal_dist_xy_m=float("nan") if is_e2e_depth else 0.0,
+                        depth_img=last_depth_58x87 if is_e2e_depth else None,
                     )
                     if previous_action is not None:
                         runtime.advance_after_step(ramp_obs, previous_action, override_next_cmd_bfs=ramp_stand_bfs)
@@ -1301,71 +1462,112 @@ def main() -> None:
 
             # Build one observation per tick. The just-read state and previous action
             # belong to the same history update, as in the post-physics simulator.
-            if not fusion_initialized:
-                ref_fwd_q = rotmat_to_quat_np(kin_st.R_g_torso.T)
-                if enable_gen and (camera_streak < fusion_fsm.reacquire_vision_frames or vision_stale
-                                   or not valid_start_box(last_det, kin_st, box_cfg)):
-                    hold_safe_stand_no_box = True
-                    fault = "initial_box_unconfirmed"
-                    fixed_stand_bfs = runtime.build_stand_cmd_bfs(def_q_pol)
-                    print("[G1 Onboard] Box not confirmed, autonomous start refused.")
-                confirmed = last_det is not None and last_det.valid and not hold_safe_stand_no_box
-                fusion_fsm.reset(
-                    init_pos_b=last_det.obj_pos_b if confirmed else np.array(
-                        [0.60, 0.0, kin_st.z_floor_in_g_torso + box_rest_z]
-                    ),
-                    init_quat_b=last_det.obj_quat_b if confirmed else ref_fwd_q,
-                    ref_forward_quat_b=ref_fwd_q,
+            if is_e2e_depth:
+                t_pos_b, t_quat_b = lio_mapper.project_world_target_to_torso(T_W_torso, target_pos_w, target_quat_w)
+                zeros3 = np.zeros(3, dtype=np.float64)
+                rt_obs = RuntimeObservation(
+                    base_ang_vel=gyro_p,
+                    project_gravity=proj_grav,
+                    q_pol=q_sdk[sdk_to_pol],
+                    qd_pol=qd_sdk[sdk_to_pol],
+                    tracker_obj_pos_b=zeros3,
+                    tracker_obj_ori_6d=np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64),
+                    gen_obj_pos_b=zeros3,
+                    gen_obj_quat_b=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+                    target_obj_pos_b=t_pos_b,
+                    target_obj_quat_b=t_quat_b,
+                    pelvis_z_m=kin_st.pelvis_height_above_floor_m,
+                    max_ankle_z_m=kin_st.max_ankle_height_m,
+                    obj_z_m=float("nan"),
+                    obj_speed_mps=float("nan"),
+                    goal_dist_xy_m=float("nan"),
+                    depth_img=last_depth_58x87,
                 )
-                if enable_gen:
-                    target_quat_w = synchronize_target_quat_c4(raw_target_quat_w, T_W_torso, fusion_fsm._last_quat_b)
-                fusion_initialized = True
-
-            fused = fusion_fsm.update(
-                vision_det=last_det,
-                has_new_vision_frame=has_new_cam,
-                kin=kin_st,
-                contact_intent=float(runtime.current_cmd_36_pol[35]),
-                T_W_torso=T_W_torso,
-                settled=runtime.is_latched and not runtime.is_safe_standing,
-            )
-            t_pos_b, t_quat_b = lio_mapper.project_world_target_to_torso(T_W_torso, target_pos_w, target_quat_w)
-            box_pos_w = T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
-            rt_obs = RuntimeObservation(
-                base_ang_vel=gyro_p,
-                project_gravity=proj_grav,
-                q_pol=q_sdk[sdk_to_pol],
-                qd_pol=qd_sdk[sdk_to_pol],
-                tracker_obj_pos_b=fused.tracker_obj_pos_b,
-                tracker_obj_ori_6d=fused.tracker_obj_ori_6d,
-                gen_obj_pos_b=fused.gen_obj_pos_b,
-                gen_obj_quat_b=fused.gen_obj_quat_b,
-                target_obj_pos_b=t_pos_b,
-                target_obj_quat_b=t_quat_b,
-                pelvis_z_m=kin_st.pelvis_height_above_floor_m,
-                max_ankle_z_m=kin_st.max_ankle_height_m,
-                obj_z_m=fused.est_obj_z_above_floor_m,
-                obj_speed_mps=fused.est_obj_speed_mps,
-                goal_dist_xy_m=float(np.linalg.norm(box_pos_w[:2] - target_pos_w[:2])),
-            )
-
-            if enable_gen and not hold_safe_stand_no_box and not runtime.is_safe_standing:
-                reason = ""
-                if fault:
-                    reason = fault
-                elif t_tick - last_lio_rx_sec >= lio_watchdog_timeout_sec:
-                    reason = "lio_timeout"
-                elif fused.state != "BLIND_FK_LOCK" and (vision_stale or fused.vision_lost_timeout):
-                    reason = "vision_timeout"
-                elif not runtime_active and not valid_start_box(last_det, kin_st, box_cfg):
-                    reason = "box_lost_during_preplan"
-                if reason:
-                    fault = fault or reason
-                    if runtime_active:
-                        runtime.trigger_safe_stand()
-                    else:
+                fsm_state_label = "E2E_DEPTH"
+                logged_obj_pos = zeros3.astype(np.float32)
+                if enable_gen and not hold_safe_stand_no_box and not runtime.is_safe_standing:
+                    reason = ""
+                    if fault:
+                        reason = fault
+                    elif t_tick - last_lio_rx_sec >= lio_watchdog_timeout_sec:
+                        reason = "lio_timeout"
+                    elif vision_stale:
+                        reason = "depth_stream_timeout"
+                    if reason:
+                        fault = fault or reason
+                        if runtime_active:
+                            runtime.trigger_safe_stand()
+                        else:
+                            hold_safe_stand_no_box = True
+                            fixed_stand_bfs = runtime.build_stand_cmd_bfs(def_q_pol)
+            else:
+                if not fusion_initialized:
+                    ref_fwd_q = rotmat_to_quat_np(kin_st.R_g_torso.T)
+                    if enable_gen and (camera_streak < fusion_fsm.reacquire_vision_frames or vision_stale
+                                       or not valid_start_box(last_det, kin_st, box_cfg)):
                         hold_safe_stand_no_box = True
+                        fault = "initial_box_unconfirmed"
                         fixed_stand_bfs = runtime.build_stand_cmd_bfs(def_q_pol)
+                        print("[G1 Onboard] Box not confirmed, autonomous start refused.")
+                    confirmed = last_det is not None and last_det.valid and not hold_safe_stand_no_box
+                    fusion_fsm.reset(
+                        init_pos_b=last_det.obj_pos_b if confirmed else np.array(
+                            [0.60, 0.0, kin_st.z_floor_in_g_torso + box_rest_z]
+                        ),
+                        init_quat_b=last_det.obj_quat_b if confirmed else ref_fwd_q,
+                        ref_forward_quat_b=ref_fwd_q,
+                    )
+                    if enable_gen:
+                        target_quat_w = synchronize_target_quat_c4(raw_target_quat_w, T_W_torso, fusion_fsm._last_quat_b)
+                    fusion_initialized = True
+
+                fused = fusion_fsm.update(
+                    vision_det=last_det,
+                    has_new_vision_frame=has_new_cam,
+                    kin=kin_st,
+                    contact_intent=float(runtime.current_cmd_36_pol[35]),
+                    T_W_torso=T_W_torso,
+                    settled=runtime.is_latched and not runtime.is_safe_standing,
+                )
+                t_pos_b, t_quat_b = lio_mapper.project_world_target_to_torso(T_W_torso, target_pos_w, target_quat_w)
+                box_pos_w = T_W_torso[:3, :3] @ fused.tracker_obj_pos_b + T_W_torso[:3, 3]
+                rt_obs = RuntimeObservation(
+                    base_ang_vel=gyro_p,
+                    project_gravity=proj_grav,
+                    q_pol=q_sdk[sdk_to_pol],
+                    qd_pol=qd_sdk[sdk_to_pol],
+                    tracker_obj_pos_b=fused.tracker_obj_pos_b,
+                    tracker_obj_ori_6d=fused.tracker_obj_ori_6d,
+                    gen_obj_pos_b=fused.gen_obj_pos_b,
+                    gen_obj_quat_b=fused.gen_obj_quat_b,
+                    target_obj_pos_b=t_pos_b,
+                    target_obj_quat_b=t_quat_b,
+                    pelvis_z_m=kin_st.pelvis_height_above_floor_m,
+                    max_ankle_z_m=kin_st.max_ankle_height_m,
+                    obj_z_m=fused.est_obj_z_above_floor_m,
+                    obj_speed_mps=fused.est_obj_speed_mps,
+                    goal_dist_xy_m=float(np.linalg.norm(box_pos_w[:2] - target_pos_w[:2])),
+                )
+                fsm_state_label = fused.state
+                logged_obj_pos = fused.tracker_obj_pos_b.astype(np.float32)
+
+                if enable_gen and not hold_safe_stand_no_box and not runtime.is_safe_standing:
+                    reason = ""
+                    if fault:
+                        reason = fault
+                    elif t_tick - last_lio_rx_sec >= lio_watchdog_timeout_sec:
+                        reason = "lio_timeout"
+                    elif fused.state != "BLIND_FK_LOCK" and (vision_stale or fused.vision_lost_timeout):
+                        reason = "vision_timeout"
+                    elif not runtime_active and not valid_start_box(last_det, kin_st, box_cfg):
+                        reason = "box_lost_during_preplan"
+                    if reason:
+                        fault = fault or reason
+                        if runtime_active:
+                            runtime.trigger_safe_stand()
+                        else:
+                            hold_safe_stand_no_box = True
+                            fixed_stand_bfs = runtime.build_stand_cmd_bfs(def_q_pol)
 
             if previous_action is not None:
                 if runtime_active:
@@ -1421,8 +1623,8 @@ def main() -> None:
             logs["loop_dt_ms"].append(float((time.monotonic() - t_tick) * 1000.0))
             logs["q_sdk"].append(q_sdk.astype(np.float32))
             logs["q_cmd"].append(safe_cmd.q_cmd_sdk.astype(np.float32))
-            logs["obj_pos_b"].append(fused.tracker_obj_pos_b.astype(np.float32))
-            logs["fsm_state"].append(fused.state if runtime_active else "ACTIVE_PREPLAN")
+            logs["obj_pos_b"].append(logged_obj_pos)
+            logs["fsm_state"].append(fsm_state_label if runtime_active else "ACTIVE_PREPLAN")
             logs["safety_mode"].append(safe_cmd.mode)
 
             if safe_cmd.mode == "DAMPING_FAULT":

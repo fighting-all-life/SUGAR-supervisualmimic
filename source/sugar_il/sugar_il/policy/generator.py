@@ -67,13 +67,120 @@ class Generator(ModuleAttrMixin):
         self.action_dim = action_dim
         self.action_horizon = action_horizon
         self.use_proprio = bool(use_proprio)
+        self.use_depth = bool(getattr(obs_encoder, 'use_depth', False))
         self.last_action_noise_std = float(last_action_noise_std)
         self.start_ckpt_path = start_ckpt_path
         self.kwargs = kwargs
+        # Plain non-Module cache so GPU depth renderer never enters `state_dict()`
+        self._depth_synth_cache: Dict[str, object] = {}
 
         if num_inference_steps is None:
             num_inference_steps = noise_scheduler.config.num_train_timesteps
         self.num_inference_steps = num_inference_steps
+
+    @torch.no_grad()
+    def _synthesize_depth_from_geom(self, geom: Dict[str, torch.Tensor], training: bool) -> torch.Tensor:
+        """Synthesize `(B, T, 1, 58, 87)` normalized D435i depth on GPU from 17-float Zarr geometry."""
+        dev = geom['root_pos_w'].device
+        dev_key = str(dev)
+        if dev_key not in self._depth_synth_cache:
+            from collections import deque
+            from sugar_rl.supermimic.depth_camera import (
+                DepthNoiseCfg,
+                DynamicBoxDepthCamera,
+                G1DepthCameraCfg,
+            )
+            from sugar_rl.supermimic.urdf_kinematics import (
+                FastTreeKinematics,
+                _BUILTIN_G1_29DOF_TREE,
+            )
+
+            children: dict = {}
+            for row in _BUILTIN_G1_29DOF_TREE:
+                children.setdefault(row[0], []).append(row)
+            bfs_names: list[str] = []
+            q_bfs: deque = deque([None])
+            while q_bfs:
+                parent = q_bfs.popleft()
+                for row in children.get(parent, []):
+                    if row[2] is not None:
+                        bfs_names.append(row[2])
+                    q_bfs.append(row[1])
+
+            fk = FastTreeKinematics(env_joint_names=bfs_names, device=dev)
+            cam_train = DynamicBoxDepthCamera(
+                G1DepthCameraCfg(
+                    sees_robot=True,
+                    num_bg_boxes=3,
+                    box_size_rand_scale=0.15,
+                    noise=DepthNoiseCfg(enabled=True),
+                ),
+                compile_kernels=False,
+            ).to(dev)
+            cam_val = DynamicBoxDepthCamera(
+                G1DepthCameraCfg(
+                    sees_robot=True,
+                    num_bg_boxes=0,
+                    box_size_rand_scale=0.0,
+                    noise=DepthNoiseCfg(enabled=False),
+                ),
+                compile_kernels=False,
+            ).to(dev)
+            self._depth_synth_cache[dev_key] = (fk, cam_train, cam_val)
+
+        from sugar_rl.supermimic.rotations import quat_normalize, quat_to_rotmat
+
+        fk, cam_train, cam_val = self._depth_synth_cache[dev_key]  # type: ignore[misc]
+        cam = cam_train if training else cam_val
+        rp = geom['root_pos_w'].float()
+        rq = quat_normalize(geom['root_quat_w'].float())
+        jp = geom['joint_pos'].float()
+        op = geom['obj_pos_w'].float()
+        oq = quat_normalize(geom['obj_quat_w'].float())
+        bsz = geom['box_size'].float()
+
+        B, T = rp.shape[:2]
+        BT = B * T
+        z3 = torch.zeros((BT, 3), dtype=torch.float32, device=dev)
+        z29 = torch.zeros((BT, 29), dtype=torch.float32, device=dev)
+        fk_res = fk(
+            rp.reshape(BT, 3),
+            rq.reshape(BT, 4),
+            jp.reshape(BT, 29),
+            z3,
+            z3,
+            z29,
+            with_quat=False,
+            with_anchor_quat=False,
+        )
+        Ro = quat_to_rotmat(oq.reshape(BT, 4))
+        op_f = op.reshape(BT, 3)
+        ctx = cam.sample_episode_context(
+            BT,
+            fk_res.anchor_pos_w,
+            op_f,
+            randomize_box_size=training,
+            include_bg=training,
+            device=dev,
+        )
+        if not training:
+            ctx.target_box_half = 0.5 * bsz.reshape(BT, 3)
+        else:
+            # Apply +-15% randomization around the sample's actual recorded box size
+            scale = ctx.target_box_half / cam._nom_box_half.to(dev).unsqueeze(0).clamp_min(1e-4)
+            ctx.target_box_half = (0.5 * bsz.reshape(BT, 3)) * scale
+
+        img = cam.render_from_fk(fk_res, op_f, Ro, ctx, apply_noise=training)  # (BT, 1, H, W)
+        H_img, W_img = img.shape[-2], img.shape[-1]
+        return img.reshape(B, T, 1, H_img, W_img)
+
+    def _normalize_obs_preserving_depth(self, obs_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        if 'depth_img' not in obs_dict:
+            return self.normalizer.normalize(obs_dict)
+        lowdim = {k: v for k, v in obs_dict.items() if k != 'depth_img'}
+        nobs = self.normalizer.normalize(lowdim) if lowdim else {}
+        nobs['depth_img'] = obs_dict['depth_img']
+        return nobs
     
     # ========= inference  ============
     def conditional_sample(self, cond=None, gen_attn_map=True, **kwargs):
@@ -121,9 +228,8 @@ class Generator(ModuleAttrMixin):
         action_pred: predicted action
         """
         assert 'past_action' not in obs_dict # not implemented yet
-        # normalize input
-        nobs = self.normalizer.normalize(obs_dict)
-        # nobs = obs_dict
+        # normalize input (depth_img is already normalized to [-0.5, +0.5])
+        nobs = self._normalize_obs_preserving_depth(obs_dict)
         B = next(iter(nobs.values())).shape[0]
         
         # process input
@@ -163,6 +269,11 @@ class Generator(ModuleAttrMixin):
     # ========= training  ============
     def set_normalizer(self, normalizer: LinearNormalizer):
         self.normalizer.load_state_dict(normalizer.state_dict())
+        try:
+            dev = next(self.parameters()).device
+            self.normalizer.to(dev)
+        except StopIteration:
+            pass
 
     def get_optimizer(
             self,
@@ -197,7 +308,12 @@ class Generator(ModuleAttrMixin):
     def compute_loss(self, batch, training=True):
         # normalize input
         assert 'valid_mask' not in batch
-        nobs = self.normalizer.normalize(batch['obs'])
+        obs_in = batch['obs']
+        if self.use_depth and 'depth_img' not in obs_in:
+            assert 'geom' in batch, "Depth Generator requires either `obs['depth_img']` or `batch['geom']`!"
+            obs_in = dict(obs_in)
+            obs_in['depth_img'] = self._synthesize_depth_from_geom(batch['geom'], training=training)
+        nobs = self._normalize_obs_preserving_depth(obs_in)
         if training and self.last_action_noise_std > 0.0 and 'last_action' in nobs:
             nobs = dict(nobs)
             nobs['last_action'] = nobs['last_action'] + torch.randn_like(nobs['last_action']) * self.last_action_noise_std

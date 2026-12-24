@@ -81,9 +81,32 @@ parser.add_argument(
     "--policy_arch",
     type=str,
     default="enc_dec",
-    choices=["enc_dec", "mlp"],
-    help="Actor architecture: 'enc_dec' (paper dual-stream 2048..256 + 32D latent) or 'mlp' (legacy v2).",
+    choices=["multi_enc_depth", "enc_dec", "mlp"],
+    help="Actor architecture: 'multi_enc_depth' (SuperVisualMimic unified Anchor+Depth), 'enc_dec', or 'mlp'.",
 )
+parser.add_argument(
+    "--stage",
+    type=str,
+    default="auto",
+    choices=["auto", "refiner", "tracker", "unified_depth"],
+    help="Training stage override ('unified_depth' merges Stage 1 Refiner + Stage 3 Depth Tracker).",
+)
+parser.add_argument("--history_len", type=int, default=5, help="Proprioception history window length (10 for unified_depth).")
+parser.add_argument("--use_box_sdf", action="store_true", default=False, help="Enable 7-sphere analytical 6-DoF box SDF (+28D) in WM.")
+parser.add_argument("--use_delay_xi", action="store_true", default=False, help="Enable explicit actuator delay channel (+1D) in WM xi.")
+parser.add_argument("--depth_feat_dim", type=int, default=128, help="Depth CNN feature dimension for unified_depth.")
+parser.add_argument("--depth_hidden", type=str, default="1024,512,256", help="DepthGoalEncoder MLP hidden widths.")
+parser.add_argument("--anchor_warmup_iters", type=int, default=450, help="Initial 100%% Anchor warmup iters before Anchor/Depth mix.")
+parser.add_argument("--anchor_mix_frac", type=float, default=0.50, help="Anchor env fraction after warmup in unified_depth.")
+parser.add_argument("--latent_bc_weight", type=float, default=0.25, help="Latent alignment weight ||z_depth - sg(z_anchor)||^2.")
+parser.add_argument("--depth_lag_min", type=int, default=2, help="Min D435i transport lag steps (50Hz).")
+parser.add_argument("--depth_lag_max", type=int, default=3, help="Max D435i transport lag steps (50Hz).")
+parser.add_argument("--depth_zoh_period", type=int, default=2, help="Depth camera ZOH refresh period in 50Hz steps.")
+parser.add_argument("--depth_bg_boxes", type=int, default=3, help="Random clutter boxes in analytical depth camera.")
+parser.add_argument("--depth_box_size_rand", type=float, default=0.15, help="Target box size +-scale randomization in depth camera.")
+parser.add_argument("--no_depth_noise", action="store_true", default=False, help="Disable D435i depth noise.")
+parser.add_argument("--no_depth_sees_robot", action="store_true", default=False, help="Disable G1 limb capsules in depth.")
+parser.add_argument("--no_compile_depth_camera", action="store_true", default=False, help="Disable torch.compile on depth camera.")
 parser.add_argument("--actor_latent_dim", type=int, default=32, help="MotionEncoder tanh latent dimension.")
 parser.add_argument(
     "--wm_hidden",
@@ -422,7 +445,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
 
     default_sm_cfg = SuperMimicTrainCfg()
     pol_dims = _dims(args_cli.policy_hidden)
-    if args_cli.policy_arch == "enc_dec":
+    if args_cli.policy_arch in ("enc_dec", "multi_enc_depth") or args_cli.stage == "unified_depth":
         use_ref_res = bool(args_cli.ref_residual and not args_cli.no_ref_residual)
         use_legs_res = bool(args_cli.legs_residual and not args_cli.no_legs_residual)
     else:
@@ -444,7 +467,24 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         delay_warmup_iters = 0
 
     sm_cfg = SuperMimicTrainCfg(
+        stage=args_cli.stage,
         replay_capacity=args_cli.replay_capacity,
+        history_len=max(1, int(args_cli.history_len)),
+        use_box_sdf=bool(args_cli.use_box_sdf),
+        use_delay_xi=bool(args_cli.use_delay_xi),
+        depth_feat_dim=int(args_cli.depth_feat_dim),
+        depth_hidden_dims=_dims(args_cli.depth_hidden),
+        anchor_warmup_iters=int(args_cli.anchor_warmup_iters),
+        anchor_mix_frac=float(args_cli.anchor_mix_frac),
+        latent_bc_weight=float(args_cli.latent_bc_weight),
+        depth_lag_min=int(args_cli.depth_lag_min),
+        depth_lag_max=int(args_cli.depth_lag_max),
+        depth_zoh_period=int(args_cli.depth_zoh_period),
+        depth_bg_boxes=int(args_cli.depth_bg_boxes),
+        depth_box_size_rand=float(args_cli.depth_box_size_rand),
+        depth_noise_enabled=not bool(args_cli.no_depth_noise),
+        depth_sees_robot=not bool(args_cli.no_depth_sees_robot),
+        compile_depth_camera=not bool(args_cli.no_compile_depth_camera),
         wm_hidden_dims=_dims(args_cli.wm_hidden),
         wm_seq_len=args_cli.wm_seq_len,
         wm_updates_per_iter=args_cli.wm_updates,
@@ -511,6 +551,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         verify_obs_on_init=not args_cli.no_verify_obs,
         obs_verify_atol=args_cli.obs_verify_atol,
         verify_reward_on_init=not args_cli.no_verify_reward,
+        use_box_sdf=bool(args_cli.use_box_sdf),
+        history_len=max(1, int(args_cli.history_len)),
+        use_delay_xi=bool(args_cli.use_delay_xi),
     )
     trainer = SuperMimicTrainer(
         bridge=bridge,

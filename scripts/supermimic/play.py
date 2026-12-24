@@ -47,6 +47,11 @@ parser.add_argument(
     default=0.0,
     help="Per-episode probability of 2-step (40ms) actuator delay during Rollout / Play.",
 )
+parser.add_argument("--depth_lag_min", type=int, default=2, help="Min D435i transport lag steps (50Hz) for depth policy.")
+parser.add_argument("--depth_lag_max", type=int, default=3, help="Max D435i transport lag steps (50Hz) for depth policy.")
+parser.add_argument("--depth_zoh_period", type=int, default=2, help="Depth camera ZOH refresh period in 50Hz steps.")
+parser.add_argument("--depth_bg_boxes", type=int, default=0, help="Number of clutter boxes during depth rollout (0=clean).")
+parser.add_argument("--no_depth_noise", action="store_true", default=False, help="Disable D435i noise during depth rollout.")
 
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
@@ -67,8 +72,18 @@ from isaaclab.utils.assets import retrieve_file_path
 from isaaclab.utils.dict import print_dict
 
 import sugar_rl.tasks  # noqa: F401
+from sugar_rl.supermimic.depth_camera import (
+    DepthNoiseCfg,
+    DepthPoseRing,
+    DynamicBoxDepthCamera,
+    G1DepthCameraCfg,
+)
 from sugar_rl.supermimic.env_bridge import scale_physx_cfg_for_num_envs
+from sugar_rl.supermimic.hoi_task import SugarHOITask, TRACKER_OBS_DIM
+from sugar_rl.supermimic.networks import MultiEncoderDepthPolicy, StandaloneDepthTrackerPolicy
+from sugar_rl.supermimic.rotations import quat_apply_inverse, quat_to_rotmat
 from sugar_rl.supermimic.trainer import load_supermimic_policy
+from sugar_rl.supermimic.urdf_kinematics import FastTreeKinematics
 from sugar_rl.utils.parser_cfg import parse_env_cfg
 
 
@@ -130,11 +145,134 @@ def main() -> None:
     device = env.unwrapped.device
     print(f"[SuperMimic Play] Loading policy from: {ckpt_path}")
     policy = load_supermimic_policy(ckpt_path, device=device)
+    is_depth_policy = isinstance(policy, (StandaloneDepthTrackerPolicy, MultiEncoderDepthPolicy))
 
     dt = env.unwrapped.step_dt
     obs_dict, _ = env.reset()
     obs_pol = obs_dict["policy"]
     n_envs = int(obs_pol.shape[0])
+
+    # Optional online analytical D435i depth camera + L-step pure-proprio ring for end-to-end depth policies
+    depth_fk: FastTreeKinematics | None = None
+    depth_task: SugarHOITask | None = None
+    depth_cam: DynamicBoxDepthCamera | None = None
+    depth_ring: DepthPoseRing | None = None
+    depth_ctx = None
+    hist_states: torch.Tensor | None = None
+    hist_actions: torch.Tensor | None = None
+    hist_ready: torch.Tensor | None = None
+    if is_depth_policy:
+        robot_art = env.unwrapped.scene["robot"]
+        obj_art = env.unwrapped.scene["obj"]
+        origins = env.unwrapped.scene.env_origins
+        depth_fk = FastTreeKinematics(
+            env_joint_names=list(robot_art.joint_names),
+            device=device,
+        )
+        depth_fk.sync_from_isaaclab_robot(robot_art)
+        h_len = int(policy.history_len)
+        depth_task = SugarHOITask(depth_fk, task_name_or_id=args_cli.task, step_dt=dt, history_len=h_len)
+        cam_cfg = G1DepthCameraCfg(
+            sees_robot=True,
+            num_bg_boxes=int(args_cli.depth_bg_boxes),
+            box_size_rand_scale=0.0,
+            noise=DepthNoiseCfg(enabled=not bool(args_cli.no_depth_noise)),
+        )
+        depth_cam = DynamicBoxDepthCamera(cam_cfg, compile_kernels=False).to(device)
+        depth_ring = DepthPoseRing(
+            n_envs,
+            depth_cam,
+            lag_min=int(args_cli.depth_lag_min),
+            lag_max=int(args_cli.depth_lag_max),
+            zoh_period=int(args_cli.depth_zoh_period),
+            device=device,
+        )
+        depth_ctx = depth_cam.sample_episode_context(
+            n_envs, randomize_box_size=False, include_bg=(int(args_cli.depth_bg_boxes) > 0), device=device
+        )
+        hist_states = torch.zeros((n_envs, h_len, 84), dtype=torch.float32, device=device)
+        hist_actions = torch.zeros((n_envs, h_len, 29), dtype=torch.float32, device=device)
+        hist_ready = torch.zeros((n_envs,), dtype=torch.bool, device=device)
+        print(
+            f"[SuperMimic Play] End-to-End Depth Policy active (arch={policy.policy_arch}, "
+            f"history_len={h_len}, lag={args_cli.depth_lag_min}..{args_cli.depth_lag_max}, "
+            f"zoh={args_cli.depth_zoh_period}, noise={not args_cli.no_depth_noise})"
+        )
+
+    def _read_env_state() -> torch.Tensor:
+        r_d = env.unwrapped.scene["robot"].data
+        o_d = env.unwrapped.scene["obj"].data
+        org = env.unwrapped.scene.env_origins
+        return SugarHOITask.pack_state(
+            r_d.root_pos_w - org,
+            r_d.root_quat_w,
+            r_d.joint_pos,
+            r_d.root_lin_vel_w,
+            r_d.root_ang_vel_w,
+            r_d.joint_vel,
+            o_d.root_pos_w - org,
+            o_d.root_quat_w,
+            o_d.root_lin_vel_w,
+            o_d.root_ang_vel_w,
+        )
+
+    def _read_cmd_36(pol_obs: torch.Tensor) -> torch.Tensor:
+        if pol_obs.shape[-1] == TRACKER_OBS_DIM:
+            return pol_obs[:, :36]
+        mc = env.unwrapped.command_manager.get_term("motion")
+        rq = mc.body_quat_w[:, 0]
+        vb = quat_apply_inverse(rq, mc.body_lin_vel_w[:, 0])
+        wb = quat_apply_inverse(rq, mc.body_ang_vel_w[:, 0])
+        return torch.cat([mc.joint_pos, vb, wb, mc.contact_label.float().reshape(-1, 1)], dim=-1)
+
+    def _infer_action(pol_obs: torch.Tensor) -> torch.Tensor:
+        if not is_depth_policy:
+            return policy.act_inference(pol_obs)
+        assert (
+            depth_task is not None
+            and depth_cam is not None
+            and depth_ring is not None
+            and depth_ctx is not None
+            and hist_states is not None
+            and hist_actions is not None
+            and hist_ready is not None
+        )
+        s_now = _read_env_state()
+        last_a = env.unwrapped.action_manager.action.clone()
+        fk_now = depth_task.run_fk(s_now, with_quat=False, with_anchor_quat=False)
+        R_obj_now = quat_to_rotmat(s_now[:, 74:78])
+
+        need_init = ~hist_ready
+        if bool(need_init.any().item()):
+            init_ids = torch.nonzero(need_init, as_tuple=False).squeeze(-1)
+            hist_states[init_ids] = s_now[init_ids].unsqueeze(1)
+            hist_actions[init_ids] = last_a[init_ids].unsqueeze(1)
+            hist_ready[init_ids] = True
+            sub_ctx = depth_cam.sample_episode_context(
+                int(init_ids.numel()),
+                fk_now.anchor_pos_w[init_ids],
+                s_now[init_ids, 71:74],
+                randomize_box_size=False,
+                include_bg=(int(args_cli.depth_bg_boxes) > 0),
+                device=device,
+            )
+            depth_ctx.copy_from_(init_ids, sub_ctx)
+            depth_ring.reset_envs(init_ids, fk_now, s_now[:, 71:74], R_obj_now, depth_ctx)
+        cont = ~need_init
+        if bool(cont.any().item()):
+            hist_states[cont, :-1] = hist_states[cont, 1:].clone()
+            hist_states[cont, -1] = s_now[cont]
+            hist_actions[cont, :-1] = hist_actions[cont, 1:].clone()
+            hist_actions[cont, -1] = last_a[cont]
+
+        depth_img = depth_ring.step_and_render(fk_now, s_now[:, 71:74], R_obj_now, depth_ctx)
+        h_obj = depth_task.init_tracker_history_from_states(hist_states, hist_actions, add_noise=False)
+        prop_hist = depth_task.build_pure_proprio_history(h_obj, add_noise=False)
+        cmd_36 = _read_cmd_36(pol_obs)
+        if isinstance(policy, MultiEncoderDepthPolicy):
+            return policy.act_inference_depth(depth_img, cmd_36, prop_hist)
+        return policy.act_inference(depth_img, cmd_36, prop_hist)
+
     p_d1 = max(0.0, min(1.0, float(args_cli.action_delay_prob)))
     p_d2 = max(0.0, min(1.0 - p_d1, float(args_cli.action_delay2_prob)))
     use_act_delay = (p_d1 + p_d2) > 0.0
@@ -153,7 +291,7 @@ def main() -> None:
         while simulation_app.is_running():
             start_time = time.time()
             with torch.no_grad():
-                actions = policy.act_inference(obs_pol)
+                actions = _infer_action(obs_pol)
                 if use_act_delay:
                     if prev_act is None or prev2_act is None:
                         prev_act = actions.clone()
@@ -165,16 +303,17 @@ def main() -> None:
                 else:
                     exec_actions = actions
                 obs_dict, _, terminated, truncated, _ = env.step(exec_actions)
+                done_env = (terminated.bool() | truncated.bool()).view(-1)
+                if is_depth_policy and hist_ready is not None and bool(done_env.any().item()):
+                    hist_ready[done_env] = False
                 if use_act_delay:
-                    done_env = (terminated.bool() | truncated.bool()).view(-1)
                     if done_env.any():
                         n_rst = int(done_env.sum().item())
                         u_r = torch.rand((n_rst, 1), device=device)
                         d1_mask[done_env] = (u_r < p_d1).float()
                         d2_mask[done_env] = ((u_r >= p_d1) & (u_r < (p_d1 + p_d2))).float()
-                        # Re-seed delayed action slots on next step after reset via clean zeroing to current action
-                        rst_obs = obs_dict["policy"][done_env]
-                        rst_act = policy.act_inference(rst_obs)
+                        # Re-seed delayed action slots on next step after reset
+                        rst_act = _infer_action(obs_dict["policy"])[done_env]
                         prev_act[done_env] = rst_act
                         prev2_act[done_env] = rst_act
                 obs_pol = obs_dict["policy"]
