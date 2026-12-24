@@ -64,7 +64,8 @@
 
 ## 4. 项目文档与快速入口
 
-- **完整可执行技术方案（v2.0）**：[docs/implementation_plan.md](docs/implementation_plan.md)
+- **完整修改总方案（架构升级、各模块原理与 38 文件逐项改动清单）**：[docs/architecture_and_modification_design.md](docs/architecture_and_modification_design.md)
+- **可执行实施方案（6-Phase 逐步命令、超参与验收标准）**：[docs/implementation_plan.md](docs/implementation_plan.md)
 - **项目执行日志（已完成清单 / 实时进度 / 待办）**：[docs/execution_log.md](docs/execution_log.md)
 - **原版扰动评测 JSON 指标**：[docs/baseline_v6_disturbance_results.json](docs/baseline_v6_disturbance_results.json)
 

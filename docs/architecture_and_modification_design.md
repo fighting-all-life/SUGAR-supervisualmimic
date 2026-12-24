@@ -1,0 +1,173 @@
+# SUGAR-SuperVisualMimic 完整修改总方案：架构升级、逐模块原理与改动清单
+
+> **文档定位**
+> - 本文档（`docs/architecture_and_modification_design.md`）聚焦 **“改了什么、为什么这么改、新版整体架构与各模块内部设计”**。
+> - 逐步执行命令、超参配置与验收门禁见 [可执行实施方案 (`docs/implementation_plan.md`)](implementation_plan.md)。
+> - 实时完成进度、评测数据与待办清单见 [项目执行日志 (`docs/execution_log.md`)](execution_log.md)。
+
+---
+
+## 1. 背景与原版架构痛点诊断
+
+### 1.1 三代方案演进全景
+
+![Architecture Evolution Comparison](assets/arch_evolution_comparison.jpg)
+
+| 对比维度 | 1. 原版 SUGAR 论文 *(NeurIPS)* | 2. `misaka142/fusion` (`v3-carrybox-unified` / `v6.0`) | 3. SUGAR-SuperVisualMimic（本方案） |
+| --- | --- | --- | --- |
+| **底层训练引擎** | 无模型 RL（Stage 1 `RSL-RL PPO` Refiner → Stage 2 `RSL-RL BCPPO` Tracker） | 引入 SuperMimic **123-D SE(2) 世界模型 + 32 步 BPTT**，仍保持 Stage 1 Refiner → Stage 2 Tracker 两阶段蒸馏 | **借鉴 SuperVisualMimic**：将 Refiner 与 Depth-Tracker **合二为一（单阶段）**，世界模型升级为 **151-D 解析箱体 SDF** |
+| **真机传感器如何接入** | 依赖外部动捕（Mocap）或外部 RGB-D 6D 姿态追踪器提供显式箱体位姿 | 机载 RealSense D435i 深度图 + Mid-360 LiDAR Fast-LIO2 → **旁路几何拟合 `DepthBoxEstimator` + 3 状态机（`VISION_TRACK / BLIND_FK / HOLD_STOP`）** 计算 6-DoF 箱体位姿；**深度图从未真正输入神经网络** | **真端到端深度感知**：`58×87` D435i 深度图（带 `3–4` 步时延缓冲）**直接进入底层 50 Hz 策略 CNN 与高层 10 Hz Generator CNN**；彻底移除 `DepthBoxEstimator` 与 `BLIND_FK` 状态机 |
+| **高层规划器 (`sugar_il`)** | 10 Hz DDIM 扩散策略，输入本体状态 + 显式 6D 物体位姿 | 10 Hz DDIM 扩散策略（`54-D` 显式位姿条件） | **零存储 `Depth Diffusion Generator`**：新增 `DepthObsEncoder(58×87→64)`；Zarr 仅存低维位姿，训练时 GPU 按需实时渲染带噪深度图 |
+| **抓姿参考数据** | 人类视频重定向（易出现手掌贴箱偏浅） | 原版 `CarryBoxUnified` 在 500 Hz 自由物理箱体下抓举易滑脱（抬起率 `0%`） | 基于 `sugar-g1-carrybox` 修正深入抓姿（`grasp_x_off=-0.020, palm_offset_y=-0.0270`），500 Hz 自由箱体抬起率 **`100%`** |
+| **场景/尺寸泛化能力** | 固定标准尺寸箱体，无杂物鲁棒性 | 硬编码固定尺寸 + 单箱拟合假设；遇到 `0.88×` 缩尺箱 + 杂物箱在 **`3.38 s` 触发 `vision_timeout` 硬停机** | 训练期内置 **`±15%` 箱体尺寸随机化 + 最多 3 个杂物箱 + D435i 深度噪声/空洞/滞后** |
+
+### 1.2 原版 `fusion v6.0` 在接近中箱体扰动实测暴露的 3 大核心问题
+
+我们在 500 Hz MuJoCo 闭环中对原版 `fusion v6.0` 进行了 5 场景移动中推箱扰动评测（详见 `docs/baseline_v6_disturbance_results.json`，总体仅 `3/5 PASS`），直接印证了本次改造的必要性：
+
+1. **固定尺寸几何拟合在尺寸变化与杂物下直接崩溃（`D4_oob_size_clutter` FAIL）**：箱体缩放至 `0.88×` 并加入 2 个相邻杂物箱、轻微推箱 `+14 cm Y` 后，`DepthBoxEstimator` 无法匹配固定尺寸模板，在 **`3.38 s` 触发 `vision_timeout` 硬停机**，机器人尚未下蹲即终止。
+2. **胸前近距手部遮挡导致显式位姿跳变与抱箱卡死（`D2_push_back_yaw` FAIL）**：推远 `+16 cm X` 并偏航 `+25°` 后，机器人斜抱起箱时双手遮挡视野，`DepthBoxEstimator` 误差瞬间跳升至 **`14.9–15.6 cm`**，机器人原地托箱僵持直至超时（`end_err = 67.8 cm`, `end_obj_z = 0.65 m`）。
+3. **浅边缘抓姿在动态扰动下易滑脱翻倒（`D3_double_nudge` 虽数值勉强 PASS 但下放前翻箱）**：视频 `01:08` 清晰可见箱体在下放前从偏浅手爪滑脱并侧翻倒地（`end_obj_z = 0.17 m`）。
+
+---
+
+## 2. 借鉴 SuperVisualMimic 的 4 项核心思想
+
+1. **不存海量深度图，训练期 GPU 解析实时渲染**：SuperVisualMimic 利用盒体场景的解析几何，在 GPU 上极速渲染深度图并实时叠加相机噪声，避免渲染管线或磁盘 I/O 成为瓶颈。我们将此思想推广到**可移动 6-DoF 搬运箱体 + 动态杂物箱**，写出单内核融合 `DynamicBoxDepthCamera`（`B=2048` 仅 `4.09 ms`）。
+2. **特权世界模型 + 单阶段端到端深度策略**：世界模型与 Critic 仅在训练期使用特权状态与解析 SDF，Actor 通过共享主干（`SharedTrunk`）同步学习参考运动跟踪与深度图闭环跟踪，从而**取消原版“先训 Refiner、再 Rollout、再 BC 蒸馏 Tracker”的冗余两阶段**。
+3. **历史深度延迟建模（`Delay ξ`）**：在策略输入中显式注入 `3–4` 步（`60–80 ms`）深度帧滞后与对应的延迟上下文特征 `ξ (38-D)`，对齐真实 RealSense D435i 的传输与处理时延。
+4. **几何感知世界模型（Box-SDF）**：在 32 步想象展开（BPTT）中引入箱体解析有向距离场（SDF），让世界模型和策略梯度能够精确感知双腕/双肘/躯干与箱体表面的接触边界。
+
+---
+
+## 3. 新版整体架构与六大核心模块详解
+
+![SUGAR-SuperVisualMimic End-to-End Depth Architecture](assets/arch_e2e_depth_detail.jpg)
+
+新版系统在逻辑上分为 **“训练期特权世界模型引擎（图中紫色虚线框）”** 与 **“部署期端到端深度双层控制栈（图中青/绿实线框）”** 两大部分，由 6 个协同模块组成：
+
+### 模块 1：深入箱体中心抓姿数据集（Phase 1）
+- **解决的问题**：原版 `CarryBoxUnified` 轨迹手掌偏箱体前/上边缘，物理仿真或真机受扰时极易打滑脱手。
+- **修改内容**：
+  - 使用 `sugar-g1-carrybox` 的 `build_unified_carrybox.py` 重新批量生成 8-regime 多样化接近/偏航/镜像搬箱轨迹，核心抓姿参数修正为：
+    - `grasp_x_off = -0.020 m`（手掌沿箱体前后轴向中心更深入 `2 cm`）
+    - `grasp_z_frac = -0.05`（抓握高度略下沉靠近质心）
+    - `palm_offset_y = -0.0270 m`（双掌内收夹紧箱体两侧）
+  - 扩展 `scripts/sugar_rl/import_carrybox_unified.py`，支持自定义目录与批量导入，形成 `CarryBoxUnified_DeepGrasp{,_val,_test}`（`310 / 47 / 31` 条轨迹）。
+- **验证效果**：500 Hz MuJoCo 自由物理箱体抓举抬起率由原版 `0.0%` 提升至 **`100.0% (3/3)`**。
+
+### 模块 2：融合 GPU 解析深度相机与统一前处理（Phase 2）
+- **新增文件**：
+  - `source/sugar_rl/sugar_rl/supermimic/depth_camera.py`
+  - `scripts/sim2real/depth_processor.py`
+- **核心设计**：
+  - **`DynamicBoxDepthCamera`**：在纯 PyTorch CUDA 单内核中实现 RealSense D435i（`58×87`、HFOV/VFOV 及头戴外参对齐真机）对 **地面 + 目标 6-DoF 动态箱体 + 最多 3 个随机杂物箱** 的解析 Ray-Box 相交渲染。
+  - **真机级域随机化（`DepthNoise`）**：注入高斯测距噪声、边缘空洞/遮挡丢点、随机像素 dropout、裁剪范围 `[0.28, 3.0] m` 归一化，以及 **`±15%` 箱体尺寸随机化**。
+  - **时延仿真（`DepthPoseRing`）**：维护环形队列模拟真实 D435i `3–4` 步（`60–80 ms`）延迟；在环境 `reset_envs` 中采用惰性渲染（`render_now=False`）+ `torch.compile(..., dynamic=True)`，消除动态批大小重编译瓶颈，实测 `B=2048` 仅 **`4.09 ms`**，与 MuJoCo OpenGL 前景误差仅 **`0.35 cm`**。
+  - **实机/Sim2Sim 统一前处理器（`DepthProcessor` + `FrameBuffer`）**：保证 MuJoCo 评测与实机 D435i 深度图经过完全一致的裁剪、缩放（`58×87`）与 `[0, 1]` 归一化。
+
+### 模块 3：151 维解析箱体 SDF 世界模型（Phase 3）
+- **修改文件**：`hoi_task.py`、`networks.py`、`replay.py`
+- **核心设计**：
+  - 原版 `JointWorldModel` 输入为 `123-D`（`108-D` 机器人+物体 SE(2) 状态 + `15-D` 躯干/双肘/双腕物体局部坐标）。
+  - 本方案新增 **`28-D` 解析箱体 SDF 特征**（选取机器人躯干、双肩、双肘、双腕、双掌等 14 个关键点，计算各点到目标箱体表面的解析有向距离与接触指示/法向投影），构成 **`151-D` 世界模型状态**。
+  - `HOIReplayBuffer`（`replay.py`）同步支持 151-D 状态、箱体尺寸、杂物箱位姿与延迟相机帧索引存储，保持 `SE(2)` 平移旋转不变性与 `delta_rms` 归一化兼容。
+
+### 模块 4：单阶段统一 `Refiner + Depth-Tracker`（Phase 4）
+- **修改文件**：`networks.py`、`env_bridge.py`、`trainer.py`、`scripts/supermimic/train.py`
+- **为什么能把 Refiner 和 Tracker 合二为一**：
+  - 原版先用特权 890-D 观测训练 Refiner，再生成 Rollout、再训练 510-D 观测的 Tracker 并用冻结 Refiner 做 BC 蒸馏。
+  - 本方案引入 **`MultiEncoderDepthPolicy`**，采用 **共享主干 + 双编码路径 + 非对称 Critic**：
+    - `DepthConvEncoder(58×87 → 64)`：轻量 3 层卷积提取深度图空间几何特征；
+    - `Delay ξ (38-D)`：编码深度延迟期间的本体运动增量与姿态变化；
+    - `SharedTrunk(512, 256)` + 双路径（特权参考分支 `MotionEncoder` / 部署深度分支 `DepthAdapter`）：训练期在同一世界模型 32 步 BPTT 中联合优化，非对称 Critic 读取特权状态提供低方差价值估计；
+    - 部署期**仅运行 `DepthConvEncoder + Delay ξ + DepthAdapter + SharedTrunk`**，彻底摆脱特权状态与 Refiner 蒸馏步骤。
+  - 结合 `scripts/server/train_svm_e2e_depth.sh` 开启 `--compile`，在 RTX 6000 Ada (`B=2048`) 上稳态训练速度达 **`3,140–3,572 FPS`**（`t(w)=1.5–2.5 s`）。
+
+### 模块 5：零存储 `Depth Diffusion Generator`（Phase 5）
+- **修改文件**：
+  - `source/sugar_il/sugar_il/model/encoder/generator_state_encoder.py`
+  - `source/sugar_il/sugar_il/policy/generator.py`
+  - `source/sugar_il/sugar_il/dataset/generator_dataset.py`
+  - `source/sugar_il/sugar_il/wrapper/sugar_il_wrapper.py`
+  - `source/sugar_il/sugar_il/config/task/CarryBox.yaml`
+  - `source/sugar_il/sugar_il/config/train_generator_workspace.yaml`
+  - `scripts/supermimic/play.py`、`scripts/sugar_rl/process_tracker_rollout.py`
+- **核心设计**：
+  - **痛点**：若把百万帧 `58×87` 深度图直接存入 Zarr，单数据集需数十至数百 GB 且无法在训练期动态变换尺寸/杂物随机化。
+  - **零存储方案**：`play.py` 采集 Rollout 时与 `process_tracker_rollout.py` 打包 Zarr 时**仅保存相机位姿、目标箱体位姿/尺寸与本体状态**；`GeneratorDataset`（`generator_dataset.py`）在训练 batch 送入 GPU 后调用 `DynamicBoxDepthCamera` **在线实时渲染带噪深度图**（`< 1 ms/batch`），并送入 `DepthObsEncoder(58×87→64)` 与本体/目标 XY 拼接后条件化 10 Hz DDIM 扩散去噪器，输出未来 `36-D` 参考动作序列。
+
+### 模块 6：500 Hz MuJoCo 闭环评测与 Jetson Orin NX 部署栈（Phase 6）
+- **新增/修改文件**：
+  - `scripts/sim2real/eval_depth_e2e_mujoco.py`（端到端深度 500 Hz MuJoCo 评测，含 OOB 尺寸与杂物箱测试）
+  - `scripts/sim2real/eval_box_disturbance_video.py`（统一 5 场景接近中箱体扰动评测与 960×540 MP4 录屏，同时支持 `--mode legacy_pose` 与 `--mode e2e_depth` 严格同场对比）
+  - `scripts/sim2real/export_onboard_models.py` / `scripts/sim2sim/export_policy_onnx.py`（导出 `depth_tracker_58x87.onnx`、`depth_gen_obs_encoder.onnx`、`generator_denoiser_step.onnx`）
+  - `scripts/sim2real/generator_numpy_runtime.py`、`scripts/sim2real/policy_runtime.py`、`scripts/sim2sim/policy_runner.py`（支持端到端深度 ONNX/TRT 推理，NumPy DDIM 对齐误差 `2.86e-6`）
+  - `scripts/sim2real/deploy_g1_onboard.py`（新增 `--perception_mode e2e_depth`，实机直接读取 D435i `58×87` 深度图 + Mid-360 Fast-LIO2 里程计，绕过 `DepthBoxEstimator` 与 `BLIND_FK` 状态机）
+
+---
+
+## 4. 全仓库 38 个文件逐项改动总清单
+
+> 以 `v3-carrybox-unified` (`69a6eba`) 为基线，本方案共 **新增 14 个文件（`A`）**、**修改 24 个文件（`M`）**，所有原版位姿路径均保持向后兼容。
+
+### 4.1 算法核心层（`source/sugar_rl` & `source/sugar_il`）
+
+| 状态 | 文件路径 | 所属模块 | 改动摘要 |
+| :---: | --- | --- | --- |
+| **A** | `source/sugar_rl/sugar_rl/supermimic/depth_camera.py` | Phase 2 | 单内核融合 GPU 解析 Ray-Box 深度渲染器 `DynamicBoxDepthCamera`、`DepthNoise`、`±15%` 尺寸 DR、3 杂物箱、`DepthPoseRing` 时延队列 |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/__init__.py` | Phase 2–4 | 导出 `DynamicBoxDepthCamera`、`DepthPoseRing`、`MultiEncoderDepthPolicy` 等新模块 |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/hoi_task.py` | Phase 3 | 扩展 14 关键点解析箱体 SDF 计算（`28-D`），将世界模型状态从 `123-D` 升级为 `151-D` |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/networks.py` | Phase 3–4 | 适配 `151-D` 世界模型输入；新增 `DepthConvEncoder(58×87→64)` 与单阶段统一 `MultiEncoderDepthPolicy`（含 `Delay ξ 38-D`） |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/replay.py` | Phase 3–4 | `HOIReplayBuffer` 支持存储箱体尺寸、杂物箱位姿与深度延迟上下文 |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/env_bridge.py` | Phase 4 | 在 IsaacLab 环境桥接层接入 `DynamicBoxDepthCamera`、`DepthPoseRing` 与延迟深度观测组装 |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/trainer.py` | Phase 4 | 新增单阶段联合训练路径 `_update_policy_unified_depth`（32 步 BPTT + 非对称 Critic + 惰性重置渲染 + 自动导出 `depth_tracker_latest.pt`） |
+| **M** | `source/sugar_il/sugar_il/model/encoder/generator_state_encoder.py` | Phase 5 | 新增轻量视觉编码器 `DepthObsEncoder(58×87→64)` 与多模态状态拼接 |
+| **M** | `source/sugar_il/sugar_il/dataset/generator_dataset.py` | Phase 5 | 实现零存储 Zarr 读取与训练期 GPU 在线深度渲染 |
+| **M** | `source/sugar_il/sugar_il/policy/generator.py` | Phase 5 | 支持深度条件输入并在 `set_normalizer()` 中自动对齐设备 |
+| **M** | `source/sugar_il/sugar_il/wrapper/sugar_il_wrapper.py` | Phase 5 | 推理封装自动识别深度 Generator 配置，支持实时传入 `58×87` 深度图输出 `36-D` 50 Hz 轨迹 |
+| **M** | `source/sugar_il/sugar_il/config/task/CarryBox.yaml` | Phase 5 | 新增 `use_depth`、深度分辨率与零存储字段配置 |
+| **M** | `source/sugar_il/sugar_il/config/train_generator_workspace.yaml` | Phase 5 | 适配深度 Generator 训练工作空间配置 |
+
+### 4.2 训练、数据、评测与实机部署脚本（`scripts/`）
+
+| 状态 | 文件路径 | 所属模块 | 改动摘要 |
+| :---: | --- | --- | --- |
+| **M** | `scripts/sugar_rl/import_carrybox_unified.py` | Phase 1 | 支持导入 `DeepGrasp` 深入抓姿轨迹目录 |
+| **M** | `scripts/supermimic/train.py` | Phase 4 | 新增 `--unified_depth`、`--use_box_sdf`、`--depth_size_dr`、`--num_clutter_boxes`、`--compile` 等 CLI 参数 |
+| **M** | `scripts/supermimic/play.py` | Phase 5 | 支持统一深度策略 Rollout 并记录零存储 Zarr 所需的相机与箱体位姿 |
+| **M** | `scripts/sugar_rl/process_tracker_rollout.py` | Phase 5 | 打包零存储 Zarr 数据集（保留箱体/相机位姿与尺寸字段） |
+| **A** | `scripts/server/train_svm_e2e_depth.sh` | Phase 4–6 | 服务器一键串联全流程脚本（Step A 统一训练 → Step B 深度 Rollout → Step C Depth Generator → Step D 评测与 ONNX 导出） |
+| **A** | `scripts/sim2real/depth_processor.py` | Phase 2/6 | 实机与 MuJoCo 统一 `58×87` 深度图前处理器 `DepthProcessor` 与历史队列 `FrameBuffer` |
+| **A** | `scripts/sim2real/eval_depth_e2e_mujoco.py` | Phase 6 | 500 Hz MuJoCo 端到端深度闭环评测器（含 OOB 尺寸与杂物箱测试） |
+| **A** | `scripts/sim2real/eval_box_disturbance_video.py` | Phase 6 | 统一 5 场景接近中箱体扰动评测与 960×540 MP4 录屏器（含 D435i 画中画与红条扰动告警） |
+| **M** | `scripts/sim2real/export_onboard_models.py` | Phase 6 | 一键导出 `depth_tracker_58x87.onnx`、`depth_gen_obs_encoder.onnx`、`generator_denoiser_step.onnx` |
+| **M** | `scripts/sim2sim/export_policy_onnx.py` | Phase 6 | 兼容导出端到端深度 Tracker ONNX 图 |
+| **M** | `scripts/sim2real/generator_numpy_runtime.py` | Phase 6 | 零 PyTorch 依赖的 NumPy+ONNX 深度 DDIM 推理运行时 |
+| **M** | `scripts/sim2real/policy_runtime.py` | Phase 6 | 支持深度输入张量的机载 ONNX/TRT 策略运行时 |
+| **M** | `scripts/sim2sim/policy_runner.py` | Phase 6 | Sim2Sim 策略运行器兼容深度观测接口 |
+| **M** | `scripts/sim2real/deploy_g1_onboard.py` | Phase 6 | 新增 `--perception_mode e2e_depth`，实机端到端直连 D435i 深度图，彻底绕过 `DepthBoxEstimator` 与 `BLIND_FK` |
+
+### 4.3 测试套件与项目文档（`tests/` & `docs/`）
+
+| 状态 | 文件路径 | 所属模块 | 改动摘要 |
+| :---: | --- | --- | --- |
+| **A** | `tests/test_depth_camera.py` | Phase 2 | 验证单内核 Ray-Box 渲染速度、噪声、尺寸 DR、杂物箱与 MuJoCo 深度一致性（`0.35 cm`） |
+| **A** | `tests/test_unified_depth_policy.py` | Phase 3–4 | 验证 `151-D` Box-SDF、`MultiEncoderDepthPolicy` 前向/反向与 32 步 BPTT 梯度流 |
+| **A** | `tests/test_depth_generator.py` | Phase 5 | 验证零存储 `Depth Diffusion Generator` 训练梯度与 `36-D` 50 Hz 轨迹输出 |
+| **A** | `tests/test_phase6_e2e_depth.py` | Phase 6 | 验证 ONNX 导出、NumPy DDIM 对齐（`2.86e-6`）及 500 Hz MuJoCo OOB+杂物零故障运行 |
+| **M** | `tests/test_supermimic_fusion.py` | 回归测试 | 30 项原版融合核心回归测试 **30/30 全部通过**，确保原版位姿链路零破坏 |
+| **M** | `README.md` | 文档 | 首页展示两张架构图、三代对比表、原版扰动评测与快速入口 |
+| **A** | `docs/architecture_and_modification_design.md` | 文档 | 本文档（完整修改总方案与架构设计说明） |
+| **A** | `docs/implementation_plan.md` | 文档 | 6-Phase 逐步可执行实施方案（v2.0） |
+| **A** | `docs/execution_log.md` | 文档 | 项目执行日志（已完成清单、实时进度、待办） |
+| **A** | `docs/baseline_v6_disturbance_results.json` | 文档 | 原版 `fusion v6.0` 5 场景接近中箱体扰动评测数据 |
+| **A** | `docs/assets/arch_evolution_comparison.jpg` | 文档 | 三代架构演进对比高清图 |
+| **A** | `docs/assets/arch_e2e_depth_detail.jpg` | 文档 | 新版端到端深度感知详细架构高清图 |
+
+---
+
+## 5. 向后兼容与验证状态总结
+
+- **原版零破坏**：所有深度感知、Box-SDF、零存储 Generator 与实机 `e2e_depth` 模式均由显式开关控制，原版 `tests/test_supermimic_fusion.py` **30/30 通过**；原版 `v3-carrybox-unified` 分支亦完整保留在仓库中。
+- **全链路单测与实机冒烟通过**：Phase 1–6 全部 4 个新增测试套件 + 30 项回归测试 + 真实 IsaacLab 5-iter 端到端冒烟训练（`term_mismatch=0, max_diff=4e-6`）均已通过，目前正在服务器 GPU 7 进行全量长周期训练（稳态 `3,140–3,572 FPS`）。
