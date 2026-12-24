@@ -1152,6 +1152,7 @@ class SuperMimicTrainer:
                         s_pre[:, 71:74],
                         R_obj_pre,
                         self._actor_depth_ctx,
+                        render_now=False,
                     )
                 cont_mask = ~need_init
                 if bool(cont_mask.any().item()):

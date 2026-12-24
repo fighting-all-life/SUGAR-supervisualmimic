@@ -73,6 +73,7 @@ run_stage1() {
     --palm_slip_weight 0.35 \
     --cmd_noise_scale 2.0 \
     --save_interval 500 \
+    --compile \
     --auto_resume \
     --headless
 }

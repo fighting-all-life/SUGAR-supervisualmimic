@@ -456,9 +456,9 @@ class DynamicBoxDepthCamera(nn.Module):
         self._raycast_fn = _fused_raycast_scene
         self._noise_fn = self._noise
         if compile_kernels and hasattr(torch, "compile"):
-            self._raycast_fn = torch.compile(_fused_raycast_scene)
+            self._raycast_fn = torch.compile(_fused_raycast_scene, dynamic=True)
             if self._noise is not None:
-                self._noise_fn = torch.compile(self._noise)
+                self._noise_fn = torch.compile(self._noise, dynamic=True)
 
     @torch.no_grad()
     def sample_episode_context(
@@ -678,6 +678,7 @@ class DepthPoseRing:
         self._lag = torch.full((self.batch_size,), self.lag_min, dtype=torch.long, device=self.device)
         self._step_cnt = torch.zeros((self.batch_size,), dtype=torch.long, device=self.device)
         self._zoh_phase = torch.zeros((self.batch_size,), dtype=torch.long, device=self.device)
+        self._needs_render = torch.ones((self.batch_size,), dtype=torch.bool, device=self.device)
         self._cached_img = torch.zeros((self.batch_size, 1, H, W), device=self.device)
         self._batch_idx = torch.arange(self.batch_size, dtype=torch.long, device=self.device)
 
@@ -692,6 +693,7 @@ class DepthPoseRing:
         *,
         apply_noise: bool | None = None,
         sync_zoh_phase: int | None = None,
+        render_now: bool = True,
     ) -> Tensor:
         """Initialize ring slots for `env_ids` (subset or full batch) and render initial frame."""
         if env_ids.numel() == 0:
@@ -729,11 +731,15 @@ class DepthPoseRing:
         else:
             self._zoh_phase[env_ids] = 0
 
+        if not render_now:
+            self._needs_render[env_ids] = True
+            return self._cached_img
         ctx_sub = ctx.slice_batch(env_ids) if (ctx is not None and ctx.episode_noise.shape[0] == self.batch_size and env_ids.numel() < self.batch_size) else ctx
         init_img = self.camera.render_from_poses(
             tp, tr, obj_pos_w, obj_rotmat_w, cap_s, cap_e, ctx_sub, apply_noise=apply_noise
         )
         self._cached_img[env_ids] = init_img
+        self._needs_render[env_ids] = False
         return self._cached_img
 
     @torch.no_grad()
@@ -764,8 +770,8 @@ class DepthPoseRing:
 
         refresh: Tensor | None = None
         if self.zoh_period > 1:
-            refresh = (self._step_cnt % self.zoh_period) == self._zoh_phase
-            if batch_sync_zoh and env_mask is None and not bool(refresh[0].item()):
+            refresh = ((self._step_cnt % self.zoh_period) == self._zoh_phase) | self._needs_render
+            if batch_sync_zoh and env_mask is None and not bool(refresh[0].item()) and not bool(self._needs_render.any().item()):
                 return self._cached_img
         if env_mask is not None:
             refresh = env_mask.bool() if refresh is None else (refresh & env_mask.bool())
@@ -784,6 +790,7 @@ class DepthPoseRing:
                 ctx,
                 apply_noise=apply_noise,
             )
+            self._needs_render.fill_(False)
             return self._cached_img
 
         # Partial refresh (only envs whose ZOH phase ticks this step)
@@ -801,4 +808,5 @@ class DepthPoseRing:
             apply_noise=apply_noise,
         )
         self._cached_img[idx] = img_sub
+        self._needs_render[idx] = False
         return self._cached_img
