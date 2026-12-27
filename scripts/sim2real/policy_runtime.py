@@ -50,6 +50,10 @@ class RuntimeConfig:
     init_cmd_mode: str = "auto"          # "auto" | "walk_guide" | "zero_stand"
     start_blend_steps: int = 10
     crossfade_steps: int = 4
+    rtc_mode: str = "off"                     # "off" | "inpaint" | "vjp" (V2.0 VLA-style Real-Time Chunking)
+    rtc_overlap_steps: int = 4                # 10 Hz soft-decay overlap window (4 steps = 0.4 s)
+    rtc_delay_steps: int = 0                  # 10 Hz hard-locked latency prefix
+    rtc_guidance_weight: float = 1.0          # RTC guidance strength
     enable_settle_latch: bool = True
     settle_latch_xy_thresh: float = 0.55
     settle_latch_pelvis_z_min: float = 0.58
@@ -266,7 +270,9 @@ class PolicyRuntime:
         self._action_delay_queue: list[np.ndarray] = []
         self._action_delay_seeded = False
         self._ema_action: np.ndarray | None = None
-        self._pending_async_plan: tuple[int, int, np.ndarray] | None = None  # (trigger_step, ready_step, pred_bfs)
+        self._pending_async_plan: tuple[int, int, np.ndarray] | None = None
+        self.rtc_prev_chunk_bfs: np.ndarray | None = None
+        self.rtc_exec_advance_steps: int = 0  # (trigger_step, ready_step, pred_bfs)
 
     def _resolve_init_cmd_mode(self) -> str:
         if self.cfg.init_cmd_mode == "auto":
@@ -790,7 +796,14 @@ class PolicyRuntime:
                         and (self.step_count - self.gen_plan_step) >= self.gen_interval
                     ):
                         snap_obs = {k: v.copy() for k, v in self.gen_obs_buffer.items()}
+                        if self.cfg.rtc_mode != "off" and self.gen_cmd_buffer_bfs is not None and self.gen_cmd_buffer_bfs.shape[1] > 1:
+                            self.rtc_prev_chunk_bfs = self.gen_cmd_buffer_bfs.copy()
+                            self.rtc_exec_advance_steps = max(0, int(self.step_count - self.gen_plan_step))
+                        else:
+                            self.rtc_prev_chunk_bfs = None
+                            self.rtc_exec_advance_steps = 0
                         pred_new = self.generator_infer_fn(snap_obs, None)
+                        self.rtc_prev_chunk_bfs = None
                         async_d = max(0, int(self.cfg.simulated_gen_async_delay_steps))
                         if async_d == 0:
                             self.install_new_generator_plan(

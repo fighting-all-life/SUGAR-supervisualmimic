@@ -4,7 +4,8 @@
 
 > **仓库分支说明**
 > - `v3-carrybox-unified`：原版 `misaka142/fusion` 基线代码（完整保留，可直接通过 GitHub Compare 查看本方案的全部代码改动）。
-> - `main` / `feat/svm-e2e-depth`：本方案完整升级版（含 6-Phase 端到端深度代码、统一 500 Hz 扰动评测脚本、可执行方案与执行日志）。
+> - `main` / `feat/svm-e2e-depth`：V1.0 端到端深度感知升级版（单阶段统一 `Refiner + Depth-Tracker` + 183-D 15 球全身 SDF + 零存储 `Depth Diffusion Generator`）。
+> - **`feat/svm-e2e-depth-v2`（当前分支，V2.0 推荐）**：在 V1.0 基础上针对 500 Hz MuJoCo 定量审计暴露的 6 大缺陷，完成 **M1 零腕肘穿模/高抬脚/100% 镜像平衡数据集 + M2 步态-手臂-箱体 3.03 Hz 共振四层抑制 + M3 在线镜像等变与双掌同步抓握 + M4 VLA 风格 RTC（Real-Time Chunking）引导扩散连续规划** 全面升级。
 
 ---
 
@@ -62,33 +63,53 @@
 
 ---
 
-## 4. 项目文档与快速入口
+## 4. V2.0 稳态搬运与 RTC 连续规划升级（`feat/svm-e2e-depth-v2`）
 
-- **完整修改总方案（架构升级、各模块原理与 38 文件逐项改动清单）**：[docs/architecture_and_modification_design.md](docs/architecture_and_modification_design.md)
-- **可执行实施方案（6-Phase 逐步命令、超参与验收标准）**：[docs/implementation_plan.md](docs/implementation_plan.md)
+在 V1.0 183-D 深度策略完成 500 Hz MuJoCo 严格定量审计（详见 [docs/v2_stabilization_and_rtc_plan.md](docs/v2_stabilization_and_rtc_plan.md)）后，V2.0 针对实测暴露的 **腕/肘穿模拉锯（`-17 mm`）、`3.03 Hz` 步态-手臂-箱体共振、单腿拖地与双掌 `378 ms` 触箱不对称、以及上层 Generator Chunk 边界多模态跳变**，新增 4 大核心升级模块：
+
+| V2.0 模块 | 解决的根因问题 | 核心实现与实测验证 |
+| :--- | :--- | :--- |
+| **M1 零穿模与 100% 镜像数据** | V1 手掌深穿 `-42 mm` / 腕肘穿模 `-17 mm`、抬脚仅 `4.2 cm`、镜像漏配 10 条 | 标定真实 `rubber_hand.STL` 内缘 `palm_offset_y=-0.0445 m`；接近/搬运抬脚提至 `6.8 / 6.5 cm`；搬运步频解谐至 `1.56 Hz` + 世界系稳箱（`Z` 抖动 `0.56 mm`）；**70 条 / 84,240 帧 MuJoCo 全检非手掌穿模 = 0 帧**，320 训练 + 30 测试 **100% 镜像平衡**（全集均值不对称 `0.00128°`），M1 源码见 [third_party/sugar_g1_carrybox_v2/](third_party/sugar_g1_carrybox_v2/README.md) |
+| **M2 步态-箱体共振四层抑制** | 搬运期躯干/肘/腕主频锁定 `3.03 Hz` 共振晃动 | `hoi_task.py` / `trainer.py` 新增平滑软截断世界系箱体加速度（`0.06`）、跨步急动度（`0.05`）、垂直振速（`0.40`）、局部 roll/pitch 晃动（`0.15`）、躯干晃动阻尼（`0.25`）及接触期 **17-DoF 上肢 `2.5×` 差异平滑**；温和化训练 `push_object` 至 `±0.25 m/s` |
+| **M3 在线镜像等变 & 双掌同步** | `shared_decoder` 自发对称破缺致单腿拖步与右手抢碰 `378 ms` | 新增箱体系双掌同步等高奖励（`palm_sym_weight=4.0`）、4010 手腕软饱和护栏（`wrist_sat_weight=0.05`）与深度策略 **在线 XZ 镜像等变损失**（`mirror_sym_weight=0.08`，真实 V2 镜像配对误差 `0.00030`，在线损失 `0.3475 → 0.0070`） |
+| **M4 VLA 风格 RTC 连续规划** | 高层扩散 Generator 周期重规划的 Chunk 边界顿挫与多模态分叉 | `generator.py` 新增 SNR 加权块内 C1/C2 速度/加速度平滑损失（`0.15 / 0.05`）与 **Black et al. 2025 指数软掩码 RTC 引导去噪**（支持 `<0.2 ms` Orin 就绪的 `inpaint` 与完整 $\Pi$GDM `vjp` 双模式，单测边界跳变 `3.097 → 0.000`），全链路打通 `GeneratorWrapper`、`PolicyRuntime`、`policy_runner.py` 与 `eval_depth_e2e_mujoco.py` |
+
+---
+
+## 5. 项目文档与快速入口
+
+- **V2.0 稳态搬运与 RTC 连续规划方案（含 500 Hz 审计图表与 QA 验收数据）**：[docs/v2_stabilization_and_rtc_plan.md](docs/v2_stabilization_and_rtc_plan.md)
+- **M1 零穿模重定向补丁包（`sugar-g1-carrybox` V2.0）**：[third_party/sugar_g1_carrybox_v2/README.md](third_party/sugar_g1_carrybox_v2/README.md)
+- **完整修改总方案（V1.0 + V2.0 架构与文件逐项改动清单）**：[docs/architecture_and_modification_design.md](docs/architecture_and_modification_design.md)
+- **可执行实施方案（V1.0 & V2.0 逐步命令、超参与验收标准）**：[docs/implementation_plan.md](docs/implementation_plan.md)
 - **项目执行日志（已完成清单 / 实时进度 / 待办）**：[docs/execution_log.md](docs/execution_log.md)
 - **原版扰动评测 JSON 指标**：[docs/baseline_v6_disturbance_results.json](docs/baseline_v6_disturbance_results.json)
 
 ### 常用命令速查
 
 ```bash
-# 1. 运行全套单元测试（深度相机 + 统一深度策略 + 零存储 Generator + Phase 6 ONNX/MuJoCo + 30 项回归测试）
+# 1. 运行 V2.0 专项单测 + 全套回归单测
+OMP_NUM_THREADS=4 python -u tests/test_v2_stabilization_and_rtc.py
 OMP_NUM_THREADS=4 pytest tests/test_depth_camera.py tests/test_unified_depth_policy.py \
   tests/test_depth_generator.py tests/test_phase6_e2e_depth.py tests/test_supermimic_fusion.py
 
-# 2. 启动端到端深度全流程训练（Step A 统一策略 -> Step B 零存储 Rollout -> Step C Depth Generator -> Step D 评测导出）
-OUT_ROOT=outputs/CarryBox_svm_e2e_depth_183d bash scripts/server/train_svm_e2e_depth.sh all <GPU_ID>
+# 2. 启动 V2.0 端到端深度 + 抗共振 + 镜像等变 + RTC 全流程训练（Step A -> B -> C -> D）
+OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v2_183d \
+MOTION_DIR=data/CarryBoxUnified_V2_HumanSmooth \
+NUM_ENVS=4096 RTC_MODE=inpaint \
+bash scripts/server/train_svm_e2e_depth_v2.sh all <GPU_ID>
 
-# 3. 运行 5 场景接近中箱体扰动对比评测并录制 960x540 MP4（支持 legacy_pose 与 e2e_depth 同场对比）
-python scripts/sim2real/eval_box_disturbance_video.py --mode e2e_depth \
-  --tracker_ckpt <path/to/depth_tracker_latest.pt> \
-  --generator_ckpt <path/to/depth_generator.ckpt> \
-  --out_dir outputs/e2e_depth_disturbance_eval
+# 3. 单独运行 500 Hz MuJoCo 端到端深度 + RTC 评测（支持 --rtc_mode off | inpaint | vjp 消融对比）
+MUJOCO_GL=egl python -u scripts/sim2real/eval_depth_e2e_mujoco.py \
+  --tracker_ckpt outputs/CarryBox_svm_e2e_depth_v2_183d/unified_depth/depth_tracker_latest.pt \
+  --generator_ckpt outputs/CarryBox_svm_e2e_depth_v2_183d/depth_generator/checkpoints/latest.ckpt \
+  --motion_folder data/CarryBoxUnified_V2_HumanSmooth_test \
+  --rtc_mode inpaint --rtc_overlap_steps 4 --rtc_guidance_weight 1.0
 ```
 
 ---
 
-## 5. 环境依赖版本与新服务器独立复现指南
+## 6. 环境依赖版本与新服务器独立复现指南
 
 以下为本项目在 Linux GPU 服务器（NVIDIA Driver `570.86.10` / CUDA `12.8`）上实际验证通过的完整依赖版本清单，便于在全新服务器独立搭建环境：
 

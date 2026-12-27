@@ -71,12 +71,12 @@ class EventCfg(BaseEventCfg):
             "asset_cfg": SceneEntityCfg("obj"),
             "command_name": "motion",
             "velocity_range": {
-            "x": (-0.5, 0.5),
-            "y": (-0.5, 0.5),
-            "z": (-0.5, 0.5),
-            "roll": (-1.0, 1.0),
-            "pitch": (-1.0, 1.0),
-            "yaw": (-1.0, 1.0),
+            "x": (-0.25, 0.25),
+            "y": (-0.25, 0.25),
+            "z": (-0.25, 0.25),
+            "roll": (-0.5, 0.5),
+            "pitch": (-0.5, 0.5),
+            "yaw": (-0.5, 0.5),
             },
     },
     )

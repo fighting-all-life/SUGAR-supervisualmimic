@@ -177,4 +177,25 @@
 ## 5. 向后兼容与验证状态总结
 
 - **原版零破坏**：所有深度感知、Box-SDF、零存储 Generator 与实机 `e2e_depth` 模式均由显式开关控制，原版 `tests/test_supermimic_fusion.py` **30/30 通过**；原版 `v3-carrybox-unified` 分支亦完整保留在仓库中。
-- **全链路单测与实机冒烟通过**：Phase 1–6 全部 4 个新增测试套件 + 30 项回归测试 + 15 球 183-D SDF 物理坐标/`torch.compile(fullgraph=True)` 零断图核验（`0.410 ms @ B=2048`、`SE2_err=7.30e-7`、`leg_grad=155.35`）均已通过，可直接通过 `OUT_ROOT=outputs/CarryBox_svm_e2e_depth_183d bash scripts/server/train_svm_e2e_depth.sh all 7` 启动全量长周期训练。
+- **全链路单测与实机冒烟通过**：Phase 1–6 全部 4 个新增测试套件 + 30 项回归测试 + 15 球 183-D SDF 物理坐标/`torch.compile(fullgraph=True)` 零断图核验（`0.410 ms @ B=2048`、`SE2_err=7.30e-7`、`leg_grad=155.35`）均已通过。
+
+---
+
+## 6. V2.0 稳态搬运与 VLA-RTC 连续规划增量设计（`feat/svm-e2e-depth-v2`）
+
+基于 V1.0 183-D 深度策略的 500 Hz MuJoCo 严格定量诊断（详见 [docs/v2_stabilization_and_rtc_plan.md](v2_stabilization_and_rtc_plan.md)），V2.0 在不破坏任何 V1.0 接口的前提下新增以下 4 大模块与 18 个增量修改/新增文件：
+
+| 状态 | 文件路径 | 所属模块 | V2.0 核心改动说明 |
+| :---: | :--- | :---: | :--- |
+| **A** | `third_party/sugar_g1_carrybox_v2/{whole_body.py,retarget.py,build_unified_carrybox.py}` | M1 数据层 | 真实 STL 掌面 `palm_offset_y=-0.0445 m`、外展肘零空间、`u**2.2` 先抬后收、`1.56 Hz` 搬运错峰、世界系稳箱 `center_xy`、抬脚 `6.8/6.5 cm`、100% 镜像平衡与锚点高度重映射 `[0.83, 0.90] m` |
+| **M** | `scripts/sugar_rl/import_carrybox_unified.py` | M1 数据导入 | 对齐 `palm_offset_y=-0.0445 m`、`squeeze_m=0.001`、`palm_toe_in_deg=0.0`、`w_pos=3.5`，70 条 / 84,240 帧 MuJoCo 全检 **0 非手掌穿模** |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/hoi_task.py` | M2 + M3 | 新增软截断稳箱奖励（`load_acc / load_vz / load_tilt`）、双掌同步等高 `palm_sym_weight`、4010 腕护栏 `wrist_sat_weight`、17-DoF `_upper_joint_mask` 及精确 XZ 镜像算子（`build_g1_mirror_maps` / `mirror_depth_img` / `mirror_action` / `mirror_cmd_36` / `mirror_pure_proprio_history`） |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/trainer.py` | M2 + M3 | `_update_policy_unified_depth` 新增 17-DoF 接触期 `upper_smooth_mult` 差异平滑、32 步跨步箱体急动度 `load_jerk_weight` 与在线镜像等变损失 `mirror_sym_weight`（约 `1.5%` 计算开销） |
+| **M** | `scripts/supermimic/train.py` | M2 + M3 | 暴露全部 9 个 V2.0 CLI 超参并透传至 `SuperMimicTrainCfg` |
+| **M** | `source/sugar_rl/sugar_rl/tasks/.../carry_box_refiner_env_cfg.py` | M2 环境 | 温和化 `push_object` 至 `±0.25 m/s, ±0.5 rad/s` |
+| **M** | `source/sugar_il/sugar_il/policy/generator.py` & `train_generator_workspace.yaml` | M4 RTC | 新增 SNR 加权 C1/C2 块内速度/加速度平滑损失（`[:35]`）、Black et al. 2025 Eq. 5 `build_rtc_mask` 及 `conditional_sample_rtc`（`inpaint` 与 `vjp` 双模式） |
+| **M** | `source/sugar_il/sugar_il/wrapper/sugar_il_wrapper.py` | M4 RTC | 新增 `predict_rtc(...)` 实现 50 Hz 残余尾部对齐 → 10 Hz 归一化 RTC 去噪 → 50 Hz 插值输出 |
+| **M** | `scripts/sim2sim/policy_runner.py`、`scripts/sim2real/policy_runtime.py`、`scripts/sim2real/eval_depth_e2e_mujoco.py` | M4 部署/评测 | 全链路透传上一 Chunk 尾部及 `--rtc_mode off\|inpaint\|vjp` 评测开关 |
+| **M** | `scripts/sugar_rl/process_tracker_rollout.py` | Step B 修复 | 新增直接扫描 `args.data_dir` 的兜底，修复 Step B → Step C Zarr 打包路径 |
+| **A** | `scripts/server/train_svm_e2e_depth_v2.sh` & `tests/test_v2_stabilization_and_rtc.py` | 流水线 & 单测 | V2.0 一键全流程训练脚本与 4 项 V2.0 专项单测/梯度核验（4/4 PASS） |
+| **A** | `docs/v2_stabilization_and_rtc_plan.md` & `docs/assets/stage2_183d_telemetry_audit.png` | 文档 | V2.0 完整设计方案与 V1.0 Stage-2 500 Hz 6 联定量审计图 |

@@ -180,7 +180,7 @@ def _arm_palm_fk_from_torso(
     arm7: list[float],
     side: str,
     palm_offset_x: float = 0.1035,
-    palm_offset_y: float = -0.0270,  # Exact inner rubber palm contact surface!
+    palm_offset_y: float = -0.0445,  # Exact STL rubber-hand inner contact plane (zero wrist/elbow penetration!)
     palm_offset_z: float = 0.0040,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
     if side == "left":
@@ -303,9 +303,10 @@ def solve_arm_grasp_lm(
     eps = 1.2e-3
     lm_damp = 3.5e-3
     w_smooth = 3.2e-3
-    w_prior = 8.0e-4
-    ori_w_n = 0.22
-    ori_w_f = 0.11
+    w_pos = 3.5
+    w_prior = 1.5e-2
+    ori_w_n = 0.50
+    ori_w_f = 0.09
     n_loc = (0.0, -1.0, 0.0) if side == "left" else (0.0, 1.0, 0.0)
 
     def _res(a7: list[float]) -> tuple[float, ...]:
@@ -314,7 +315,7 @@ def solve_arm_grasp_lm(
         cur_n = _qapply(q_p, n_loc)
         cur_f = _qapply(q_p, (1.0, 0.0, 0.0))
         return (
-            d[0], d[1], d[2],
+            w_pos * d[0], w_pos * d[1], w_pos * d[2],
             ori_w_n * (palm_normal_tgt_w[0] - cur_n[0]),
             ori_w_n * (palm_normal_tgt_w[1] - cur_n[1]),
             ori_w_n * (palm_normal_tgt_w[2] - cur_n[2]),
@@ -645,8 +646,8 @@ def _process_single_clip_worker(task: tuple[str, list[int], float, float, float]
             )
 
             p_tor_cur, q_tor_cur = _torso_fk(rp_t, rq_t, q_cur[12], q_cur[13], q_cur[14])
-            p_l_free, _ = _arm_palm_fk_from_torso(p_tor_cur, q_tor_cur, q_cur[15:22], "left", palm_offset_y=-0.0270)
-            p_r_free, _ = _arm_palm_fk_from_torso(p_tor_cur, q_tor_cur, q_cur[22:29], "right", palm_offset_y=-0.0270)
+            p_l_free, _ = _arm_palm_fk_from_torso(p_tor_cur, q_tor_cur, q_cur[15:22], "left", palm_offset_y=-0.0445)
+            p_r_free, _ = _arm_palm_fk_from_torso(p_tor_cur, q_tor_cur, q_cur[22:29], "right", palm_offset_y=-0.0445)
 
             R_b = orot_raw[t]
             bx_x = (float(R_b[0, 0]), float(R_b[1, 0]), float(R_b[2, 0]))
@@ -738,9 +739,9 @@ def _process_single_clip_worker(task: tuple[str, list[int], float, float, float]
 def convert_and_refine_dataset(
     src_dir: Path,
     dst_dir: Path,
-    squeeze_m: float = 0.004,
-    palm_toe_in_deg: float = 7.5,
-    src_palm_offset_y: float = -0.0350,
+    squeeze_m: float = 0.001,
+    palm_toe_in_deg: float = 0.0,
+    src_palm_offset_y: float = -0.0445,
     num_workers: int | None = None,
 ) -> dict[str, Any]:
     if not src_dir.is_dir():
@@ -879,9 +880,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Import and physically refine CarryBoxUnified into fusion.")
     ap.add_argument("--src_dir", type=str, default=r"D:\robot\lhy\SUGAR-main\data\CarryBoxUnified")
     ap.add_argument("--dst_dir", type=str, default=str(_FUSION_ROOT / "data" / "CarryBoxUnified"))
-    ap.add_argument("--squeeze_m", type=float, default=0.004)
-    ap.add_argument("--palm_toe_in_deg", type=float, default=7.5)
-    ap.add_argument("--src_palm_offset_y", type=float, default=-0.0350)
+    ap.add_argument("--squeeze_m", type=float, default=0.001)
+    ap.add_argument("--palm_toe_in_deg", type=float, default=0.0)
+    ap.add_argument("--src_palm_offset_y", type=float, default=-0.0445)
     ap.add_argument("--workers", type=int, default=None)
     args = ap.parse_args()
 

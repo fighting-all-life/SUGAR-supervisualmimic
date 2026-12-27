@@ -332,6 +332,10 @@ class MuJoCoSim2SimRunner:
         init_cmd_mode: str = "auto",
         start_blend_steps: int = 10,
         crossfade_steps: int = 4,
+        rtc_mode: str = "off",
+        rtc_overlap_steps: int = 4,
+        rtc_delay_steps: int = 0,
+        rtc_guidance_weight: float = 1.0,
         enable_settle_latch: bool = True,
         settle_latch_xy_thresh: float = 0.55,
         settle_latch_frames: int = 10,
@@ -374,6 +378,10 @@ class MuJoCoSim2SimRunner:
         self.init_cmd_mode = str(init_cmd_mode)
         self.start_blend_steps = max(0, int(start_blend_steps))
         self.crossfade_steps = max(0, int(crossfade_steps))
+        self.rtc_mode = str(rtc_mode)
+        self.rtc_overlap_steps = max(0, int(rtc_overlap_steps))
+        self.rtc_delay_steps = max(0, int(rtc_delay_steps))
+        self.rtc_guidance_weight = float(rtc_guidance_weight)
         self.enable_settle_latch = bool(enable_settle_latch)
         self.settle_latch_xy_thresh = max(0.10, float(settle_latch_xy_thresh))
         self.settle_latch_frames = max(1, int(settle_latch_frames))
@@ -413,6 +421,26 @@ class MuJoCoSim2SimRunner:
 
         # 2. Load Tracker policy & resolve exact 29-DoF joint bijection
         self.tracker = load_tracker_checkpoint(tracker_ckpt, device=self.device)
+        self.history_len: int = int(getattr(self.tracker.policy, "history_len", HISTORY_LEN))
+        self._depth_cam: Any = None
+        self._depth_fk: Any = None
+        self.last_depth_img: np.ndarray | None = None
+        if self.tracker.ckpt_format == "supermimic_depth":
+            from sugar_rl.supermimic.depth_camera import (
+                DynamicBoxDepthCamera,
+                G1DepthCameraCfg,
+                extract_g1_capsules_from_fk,
+            )
+            from sugar_rl.supermimic.rotations import quat_to_rotmat
+            from sugar_rl.supermimic.urdf_kinematics import FastTreeKinematics
+
+            self._quat_to_rotmat = quat_to_rotmat
+            self._extract_g1_capsules_from_fk = extract_g1_capsules_from_fk
+            d_cfg = G1DepthCameraCfg(
+                nominal_box_size_xyz=tuple(2.0 * float(h) for h in self.spec.default_half_extents),
+            )
+            self._depth_cam = DynamicBoxDepthCamera(d_cfg, compile_kernels=False).to(self.device)
+            self._depth_fk = FastTreeKinematics(env_joint_names=self.tracker.joint_names, device=self.device)
         self._setup_mujoco_indices()
 
         # 3. Optional dataset clip (used by `replay` and optional `autonomous` initial/target sampling)
@@ -1042,11 +1070,11 @@ class MuJoCoSim2SimRunner:
         self._latched_cam_obs = init_cam
         self._cur_obs_st = st_obs
         self.history = TrackerHistoryState(
-            base_ang_vel=st_obs["base_ang_vel"].unsqueeze(1).repeat(1, HISTORY_LEN, 1),
-            joint_pos_rel=st_obs["joint_pos_rel"].unsqueeze(1).repeat(1, HISTORY_LEN, 1),
-            joint_vel_rel=st_obs["joint_vel_rel"].unsqueeze(1).repeat(1, HISTORY_LEN, 1),
-            actions=torch.zeros(1, HISTORY_LEN, 29, device=self.device),
-            project_gravity=st_obs["project_gravity"].unsqueeze(1).repeat(1, HISTORY_LEN, 1),
+            base_ang_vel=st_obs["base_ang_vel"].unsqueeze(1).repeat(1, self.history_len, 1),
+            joint_pos_rel=st_obs["joint_pos_rel"].unsqueeze(1).repeat(1, self.history_len, 1),
+            joint_vel_rel=st_obs["joint_vel_rel"].unsqueeze(1).repeat(1, self.history_len, 1),
+            actions=torch.zeros(1, self.history_len, 29, device=self.device),
+            project_gravity=st_obs["project_gravity"].unsqueeze(1).repeat(1, self.history_len, 1),
         )
 
         if self.mode == "autonomous":
@@ -1133,7 +1161,7 @@ class MuJoCoSim2SimRunner:
                 self.gen_obs_buffer[k][:, :-1] = self.gen_obs_buffer[k][:, 1:].clone()
             self.gen_obs_buffer[k][:, -1] = val
 
-    def _predict_raw_generator_plan(self) -> Tensor:
+    def _predict_raw_generator_plan(self, *, use_rtc: bool = True, exec_advance_steps: int | None = None) -> Tensor:
         gen_obs = self._GeneratorObs(
             obj_pos_b=self.gen_obs_buffer["obj_pos_b"],
             obj_ori_b=self.gen_obs_buffer["obj_ori_b"],
@@ -1142,7 +1170,24 @@ class MuJoCoSim2SimRunner:
             target_obj_pos_b=self.gen_obs_buffer["target_obj_pos_b"],
             target_obj_ori_b=self.gen_obs_buffer["target_obj_ori_b"],
             last_command=self.gen_obs_buffer["last_command"],
+            depth_img=self.gen_obs_buffer.get("depth_img", None),
         )
+        prev_buf = getattr(self, "gen_cmd_buffer_bfs", None)
+        if use_rtc and self.rtc_mode != "off" and prev_buf is not None and prev_buf.shape[1] > 1:
+            adv = (
+                int(exec_advance_steps)
+                if exec_advance_steps is not None
+                else max(0, int(self.step_count - self.gen_plan_step))
+            )
+            return self.generator.predict_rtc(
+                gen_obs,
+                prev_chunk_50hz=prev_buf,
+                exec_advance_50hz=adv,
+                rtc_mode=self.rtc_mode,
+                rtc_delay_steps=self.rtc_delay_steps,
+                rtc_overlap_steps=self.rtc_overlap_steps,
+                rtc_guidance_weight=self.rtc_guidance_weight,
+            )
         return self.generator.predict(gen_obs)  # (1, L_act, 36) where [:29] is in IsaacLab BFS order
 
     def _install_generator_plan(
@@ -1170,7 +1215,7 @@ class MuJoCoSim2SimRunner:
         self.gen_cmd_buffer = torch.cat([q_cmd_pol, pred_bfs[..., 29:]], dim=-1)
 
     def _run_generator_inference(self, old_tail_bfs: Tensor | None = None) -> None:
-        pred_bfs = self._predict_raw_generator_plan()
+        pred_bfs = self._predict_raw_generator_plan(use_rtc=(old_tail_bfs is None))
         self._install_generator_plan(pred_bfs, delta_k=0, old_tail_bfs=old_tail_bfs)
 
     def trigger_safe_stand(self) -> None:
@@ -1224,23 +1269,58 @@ class MuJoCoSim2SimRunner:
         executed_cmd_36_bfs = self.current_cmd_36_bfs.clone()
         self.prev_exec_cmd_36 = self.current_cmd_36.clone()
 
-        # 1. Assemble 510-D `TrackerCfg` observation vector
-        obs_510 = torch.cat(
-            [
-                self.current_cmd_36,
-                self.history.base_ang_vel.reshape(1, -1),
-                self.history.joint_pos_rel.reshape(1, -1),
-                self.history.joint_vel_rel.reshape(1, -1),
-                self.history.actions.reshape(1, -1),
-                self.history.project_gravity.reshape(1, -1),
-                st_obs["obj_pos_b"],
-                st_obs["obj_ori_6d"],
-            ],
-            dim=-1,
-        )
-
-        # 2. Tracker forward pass -> raw action `a` (1, 29) -> optional delay/EMA -> PD target `q_target`
-        raw_action = self.tracker.policy.act_inference(obs_510)
+        # 1 & 2. Tracker forward pass -> raw action `a` (1, 29) -> optional delay/EMA -> PD target `q_target`
+        if self.tracker.ckpt_format == "supermimic_depth":
+            assert self._depth_cam is not None and self._depth_fk is not None
+            z3 = torch.zeros((1, 3), dtype=torch.float32, device=self.device)
+            fk_res = self._depth_fk(
+                st_obs["root_pos_w"],
+                st_obs["root_quat_w"],
+                st_obs["q"],
+                z3,
+                z3,
+                st_obs["qd"],
+                ang_vel_in_world=True,
+                with_quat=False,
+                with_anchor_quat=False,
+            )
+            cap_s, cap_e = self._extract_g1_capsules_from_fk(fk_res)
+            depth_img = self._depth_cam.render_from_poses(
+                fk_res.anchor_pos_w,
+                fk_res.anchor_rotmat_w,
+                st_obs["obj_pos_w"],
+                self._quat_to_rotmat(st_obs["obj_quat_w"]),
+                cap_starts_w=cap_s,
+                cap_ends_w=cap_e,
+                apply_noise=False,
+            )
+            self.last_depth_img = depth_img[0, 0].detach().cpu().numpy()
+            proprio_hist = torch.cat(
+                [
+                    self.history.base_ang_vel.reshape(1, -1),
+                    self.history.joint_pos_rel.reshape(1, -1),
+                    self.history.joint_vel_rel.reshape(1, -1),
+                    self.history.actions.reshape(1, -1),
+                    self.history.project_gravity.reshape(1, -1),
+                ],
+                dim=-1,
+            )
+            raw_action = self.tracker.policy.act_inference(depth_img, self.current_cmd_36, proprio_hist)
+        else:
+            obs_510 = torch.cat(
+                [
+                    self.current_cmd_36,
+                    self.history.base_ang_vel.reshape(1, -1),
+                    self.history.joint_pos_rel.reshape(1, -1),
+                    self.history.joint_vel_rel.reshape(1, -1),
+                    self.history.actions.reshape(1, -1),
+                    self.history.project_gravity.reshape(1, -1),
+                    st_obs["obj_pos_b"],
+                    st_obs["obj_ori_6d"],
+                ],
+                dim=-1,
+            )
+            raw_action = self.tracker.policy.act_inference(obs_510)
         raw_act_np = raw_action[0].detach().cpu().numpy().astype(np.float64)
         if self.action_delay_steps > 0:
             if not self._action_delay_seeded:

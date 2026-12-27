@@ -1,9 +1,9 @@
 # 执行日志与任务追踪（G1 端到端深度感知搬箱）
 
-> **最后更新**：2026-12-24 19:08 (CST)
+> **最后更新**：2026-12-27 23:05 (CST)
 > **服务器工作区**：`airsea@222.210.35.205` → `/home/airsea/users/zhangxingming/sugar-supervisualmimic/fusion`
-> **Git 仓库与分支**：`fighting-all-life/SUGAR-supervisualmimic`（`main` / `feat/svm-e2e-depth` vs 原版基线 `v3-carrybox-unified`）
-> **当前状态**：已完成 15 球全身 Box-SDF（`183-D` WM，含双膝/双小腿/双前脚掌/双脚跟下肢探针）升级与全量验证，待用户在 `tmux` 启动新版 `svm_e2e_depth_183d` 全流程训练
+> **Git 仓库与分支**：`fighting-all-life/SUGAR-supervisualmimic`（`feat/svm-e2e-depth-v2` V2.0 最新版 / `main` & `feat/svm-e2e-depth` V1.0 / `v3-carrybox-unified` 原版基线）
+> **当前状态**：已完成 V1.0 Stage-2 500 Hz 定量诊断、V2.0 Phase 1 零穿模 100% 镜像平衡数据集生成与 84,240 帧 MuJoCo 质检、以及 V2.0 Phase 2（M2 抗共振 + M3 在线镜像等变 + M4 VLA-RTC 连续规划）全部代码落地与 4/4 单测通过，已同步推送 `feat/svm-e2e-depth-v2` 分支，待启动 V2.0 全流程训练
 
 ---
 
@@ -49,18 +49,26 @@
 
 ---
 
+- [x] **V1.0 151-D & 183-D Step A/B 完成与 Stage-2 500 Hz MuJoCo 严格定量审计**
+  - 完成 183-D 与 151-D 深度策略训练及 Step B Rollout（分别采出 `1,651` / `1,995` 条成功轨迹）；对测试轨执行 500 Hz 全维度遥测与 FFT 频谱审计（见 `docs/assets/stage2_183d_telemetry_audit.png`），精确定位 `palm_offset_y=-0.0270` 穿模冲突、`3.03 Hz` 步态-手臂-箱体耦合共振、数据集镜像漏配 + 缺乏等变正则导致的对称破缺与 4010 手腕饱和 4 大根因。
+- [x] **V2.0 Phase 1（M1）：零穿模、高抬脚、步频解谐、100% 镜像平衡数据集批量生成与验收**
+  - 标定 `whole_body.py` / `import_carrybox_unified.py` 至真实 STL 接触面 `palm_offset_y=-0.0445 m`；修复 `retarget.py`（抬脚 `6.8/6.5 cm`、`carry_fps=32` `1.56 Hz` 解谐、`center_xy` 世界系稳箱、`u**2.2` 先抬后收）；修复 `build_unified_carrybox.py` 100% 镜像配对与全部 16 个边界锚点高度重映射 `[0.83, 0.90] m`。
+  - 32 核批量生成 `CarryBoxUnified_V2_HumanSmooth`（**320 条** = 160/160）与 `_test`（**30 条** = 15/15）；70 条 / 84,240 帧 500 Hz MuJoCo 自动化全检达成 **0 非手掌穿模（70/70）**、双掌温和触箱 `-3.7~-3.8 mm`（100% 同步）、箱体 `Z` 抖动 `0.56 mm`、`|wrist_pitch| ≤ 9.18°`、全集镜像均值不对称 `0.00128°`；录制并逐帧核验 3 段展示与近景特写视频。
+- [x] **V2.0 Phase 2（M2 + M3 + M4）：`fusion/` 全栈升级、Step B 路径修复与单元测试验收**
+  - 落地 M2（平滑软截断箱体加速度/急动度/垂直振速/倾角阻尼 + 躯干晃动阻尼 + 接触期 17-DoF 上肢 `2.5×` 差异平滑 + 温和 `push_object`）、M3（双掌同步等高奖励 + 4010 软饱和护栏 + 深度策略在线 XZ 镜像等变损失）、M4（Generator SNR 加权 C1/C2 块内平滑损失 + VLA-RTC `inpaint`/`vjp` 软掩码引导去噪全链路接入）及 `process_tracker_rollout.py` 路径修复。
+  - 创建 `scripts/server/train_svm_e2e_depth_v2.sh`、`bin/zxm_svm_v2_183d` 与 `tests/test_v2_stabilization_and_rtc.py`；4/4 项单测与梯度核验 100% PASS（真实镜像配对误差 `0.00030`，在线等变 `0.3475 → 0.0070`，RTC 边界跳变 `3.097 → 0.000`）。
+
+---
+
 ## 三、 待办清单（TODO / In-Progress）
 
-- [ ] **启动并监控 GPU 7 `svm_e2e_depth_183d` 新版 15 球全身 SDF 训练收敛（Step A：`0..3001` iter）**
-  - 先停掉旧版 151-D 会话 `svm_e2e_depth`，以全新目录 `OUT_ROOT=outputs/CarryBox_svm_e2e_depth_183d` 启动全流程（避免 `--auto_resume` 冲突）。
-  - 检查 `torch.compile` 完成后稳态 FPS、`wm_pos/wm_obj < 3 mm`、`iter 450` 后 50/50 混训 `lbc` 下降以及 `depth_succ` 追平 `t0_succ`。
-  - 核查 `model_500_depth_tracker.pt` ~ `model_3000_depth_tracker.pt` 定期落盘。
-- [ ] **Step B & Step C 验收（深度 Rollout + `Depth Diffusion Generator` 601 epoch）**
-  - 确认 17 浮点 Zarr 成功率与容量（确认无图像膨胀），监控 `Depth Generator` 验证集 `val_loss < 0.005`。
-- [ ] **Step D：修改前后同场景扰动对比验收（新模型 vs 原版 `v6.0`）**
-  - 用完全相同的 `eval_box_disturbance_video.py` 扰动脚本评测训练完成的 `depth_tracker_latest.pt + depth_generator`，生成同视角并排/同场景对比视频与成功率/落点误差对比表。
+- [ ] **V2.0 Phase 3：启动并监控 `svm_v2_183d` 全流程训练（Step A → B → C → D）**
+  - 在空闲 48 GB RTX 4090（GPU 2 / 3 / 7）通过 `scripts/server/train_svm_e2e_depth_v2.sh all <GPU_ID>` 启动 V2.0 训练。
+  - Step A 验收：监控 `policy/mirror_sym`、`policy/load_jerk`、`wm_pos/wm_obj` 与 `depth_succ` 收敛，复测 500 Hz 遥测确认 `|Δt| < 40 ms`、躯干晃动 `< 20°/s`、肘部 `qdd < 12 rad/s²`、夹持力 `10–15 N` 且左右均衡。
+- [ ] **V2.0 Step C & D：RTC 闭环对比评测（`off` vs `inpaint` vs `vjp`）与扰动视频对比**
+  - 使用 `eval_depth_e2e_mujoco.py --rtc_mode inpaint/vjp/off` 与 `eval_box_disturbance_video.py` 对比 V1.0 与 V2.0，验证动态推箱闭环放箱误差 `< 6 cm` 与 Chunk 边界零顿挫。
 - [ ] **板端 ONNX / TensorRT 8.5 打包交付**
-  - 对最终达标权重执行 `export_onboard_models.py` 生成最终 `export_e2e_depth/`（含 `depth_tracker_58x87.onnx`、`depth_gen_obs_encoder.onnx`、`generator_denoiser_step.onnx`、`build_trt85_engines.sh`），准备实机 `deploy_g1_onboard.py --perception_mode e2e_depth` 上机验收。
+  - 对 V2.0 达标权重执行 `export_onboard_models.py` 生成最终 `export_e2e_depth/`，配合 `rtc_mode="inpaint"`（`< 0.2 ms` 零反传）准备 Jetson Orin NX 实机部署。
 
 ---
 
@@ -74,3 +82,4 @@
 | 12-24 16:55 | EPYC 192 核上 CPU 单测与 ONNX 导出耗时异常拉长 | 未限制 OpenMP 线程数导致 PyTorch 96+ 核线程自旋争抢 | `env.sh` 与脚本默认设置 `OMP_NUM_THREADS=4..8`、`MKL_NUM_THREADS=4..8`（30 项回归测试降至 ~4 分钟） |
 | 12-24 17:06 | 正式训练 iter 1–2 `t(c)=28~31s`、`t(w)=16~19s` | ① `DepthPoseRing.reset_envs` 按动态 `init_ids.numel()` 触发 `torch.compile` 反复重编译；② 脚本漏加 `--compile` | 深度核改为 `torch.compile(..., dynamic=True)` + `render_now=False` 延迟重置渲染 + 启用 `--compile`（提交 `b498626`） |
 | 12-24 19:00 | 原 7 球箱体 SDF 仅覆盖上肢/胸前，存在下肢踢箱/膝顶箱盲区，且 `trainer.py:534` 硬编码 `151` | 下肢双膝/双小腿/双脚缺少解析箱体 SDF clearance 与法向梯度 | 复用已有 FK 扩展为 15 球全身 SDF（`+60D → 183-D`，`0.410 ms @ B=2048`），`trainer.py` 改引 `WM_STATE_FEAT_SDF_DIM`，30+3 项全测通过 |
+| 12-27 15:46 | V1.0 183-D 500 Hz 审计暴露腕/肘 `-17 mm` 穿模、`3.03 Hz` 共振、拖腿及 `378 ms` 右手抢碰，且 `_v5_boundary_anchors` 遗留 `0.64 m` 高度 | `palm_offset_y=-0.0270` 偏浅 `18 mm`、搬运步频与箱-臂共振、`mirror_min_asym=0.26` 漏配镜像、缺少稳箱/对称约束 | 落地 V2.0 M1–M4：70 条 / 84,240 帧 MuJoCo 全检 **0 非手掌穿模**、100% 镜像平衡（`0.00128°`）、平滑软截断抗共振与在线等变、VLA-RTC `inpaint`/`vjp`（边界跳变 `3.097 → 0.000`），4/4 单测全通过 |

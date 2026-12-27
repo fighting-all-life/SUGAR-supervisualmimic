@@ -340,4 +340,63 @@ class GeneratorWrapper:
         obs_dict = self._prepare_obs_dict(obs)
         action = self.policy.predict_action(obs_dict)  # (B, horizon, action_dim)
         return self._parse_action(action)
+
+    def _build_prev_chunk_10hz_norm(
+        self,
+        prev_chunk_50hz: torch.Tensor,
+        exec_advance_50hz: int,
+    ) -> torch.Tensor:
+        """Align the remaining unexecuted tail of a 50 Hz chunk onto the 10 Hz `horizon` grid and normalize."""
+        B = prev_chunk_50hz.shape[0]
+        L_50 = prev_chunk_50hz.shape[1]
+        adv = max(0, min(int(exec_advance_50hz), L_50 - 1))
+        tail_50 = prev_chunk_50hz[:, adv:, :]  # (B, rem_50, action_dim)
+        # Downsample remaining 50 Hz tail at 5-step stride (10 Hz); hold last frame for padded suffix (where W=0)
+        tail_10 = tail_50[:, ::DOWNSAMPLE_RATE, :]  # (B, rem_10, action_dim)
+        H = self.horizon
+        off = self.n_obs_steps - 1
+        chunk_10 = torch.zeros((B, H, self.action_dim), dtype=prev_chunk_50hz.dtype, device=prev_chunk_50hz.device)
+        if off > 0:
+            chunk_10[:, :off, :] = prev_chunk_50hz[:, max(0, adv - off * DOWNSAMPLE_RATE) : adv : DOWNSAMPLE_RATE, :][:, :off, :]
+        n_copy = min(H - off, tail_10.shape[1])
+        chunk_10[:, off : off + n_copy, :] = tail_10[:, :n_copy, :]
+        if off + n_copy < H:
+            chunk_10[:, off + n_copy :, :] = tail_10[:, -1:, :].expand(-1, H - off - n_copy, -1)
+        return self.policy.normalizer['action'].normalize(chunk_10)
+
+    def predict_rtc(
+        self,
+        obs: GeneratorObs,
+        prev_chunk_50hz: Optional[torch.Tensor] = None,
+        *,
+        exec_advance_50hz: int = 20,
+        rtc_mode: str = "inpaint",
+        rtc_delay_steps: int = 0,
+        rtc_overlap_steps: int = 4,
+        rtc_guidance_weight: float = 1.0,
+        rtc_max_guidance_weight: float = 5.0,
+    ) -> torch.Tensor:
+        """Run V2.0 VLA-RTC guided planner inference returning 50 Hz interpolated commands `(B, L_50, 36)`."""
+        obs_dict = self._prepare_obs_dict(obs)
+        if prev_chunk_50hz is None or rtc_mode == "off":
+            with torch.no_grad():
+                action = self.policy.predict_action(obs_dict)
+                return self._parse_action(action)
+        prev_norm = self._build_prev_chunk_10hz_norm(
+            prev_chunk_50hz.to(device=self.device, dtype=torch.float32),
+            exec_advance_50hz=exec_advance_50hz,
+        )
+        # Note: `vjp` needs autograd inside `conditional_sample_rtc` (handled via torch.enable_grad())
+        with torch.no_grad():
+            action = self.policy.predict_action(
+                obs_dict,
+                prev_action_chunk_norm=prev_norm,
+                rtc_mode=rtc_mode,
+                rtc_delay_steps=rtc_delay_steps,
+                rtc_overlap_steps=rtc_overlap_steps,
+                rtc_prefix_offset=self.n_obs_steps - 1,
+                rtc_guidance_weight=rtc_guidance_weight,
+                rtc_max_guidance_weight=rtc_max_guidance_weight,
+            )
+            return self._parse_action(action)
     

@@ -263,6 +263,41 @@ class TrackerHistoryState:
 # Differentiable HOI Task Engine
 # -----------------------------------------------------------------------------
 
+def build_g1_mirror_maps(
+    joint_names: list[str] | tuple[str, ...],
+    device: torch.device | str = "cpu",
+) -> tuple[Tensor, Tensor]:
+    """Build exact XZ-plane (Y -> -Y) reflection permutation & sign tensors for any 29-DoF G1 joint order.
+
+    Under XZ-plane reflection:
+      - `left_*` <-> `right_*`, `waist_*` -> itself
+      - Y-axis joints (`pitch`, `knee`, `elbow`) keep sign (+1.0)
+      - X/Z-axis joints (`roll`, `yaw`) flip sign (-1.0)
+    """
+    name_to_idx = {n: i for i, n in enumerate(joint_names)}
+    perm: list[int] = []
+    sign: list[float] = []
+    for n in joint_names:
+        if n.startswith("left_"):
+            partner = "right_" + n[len("left_"):]
+        elif n.startswith("right_"):
+            partner = "left_" + n[len("right_"):]
+        else:
+            partner = n
+        if partner not in name_to_idx:
+            raise KeyError(f"Mirror partner '{partner}' for joint '{n}' not found in joint_names.")
+        perm.append(name_to_idx[partner])
+        if ("roll" in n) or ("yaw" in n):
+            sign.append(-1.0)
+        else:
+            # pitch, knee, elbow all rotate about local +Y axis -> axial mirror sign is +1
+            sign.append(1.0)
+    return (
+        torch.tensor(perm, dtype=torch.long, device=device),
+        torch.tensor(sign, dtype=torch.float32, device=device),
+    )
+
+
 class SugarHOITask:
     """Pure-PyTorch differentiable task layer bridging SuperMimic WM-BPTT and SUGAR."""
 
@@ -282,6 +317,12 @@ class SugarHOITask:
         use_box_sdf: bool = False,
         box_half_extents: tuple[float, float, float] = (0.17, 0.15, 0.14),
         history_len: int = HISTORY_LEN,
+        load_acc_weight: float = 0.0,
+        load_tilt_weight: float = 0.0,
+        load_vz_weight: float = 0.0,
+        palm_sym_weight: float = 0.0,
+        wrist_sat_weight: float = 0.0,
+        upper_smooth_mult: float = 1.0,
     ) -> None:
         self.fk = fk
         self.profile = resolve_task_profile(task_name_or_id, stage=stage)
@@ -293,6 +334,12 @@ class SugarHOITask:
         self.flat_feet_weight = float(flat_feet_weight)
         self.cmd_noise_scale = float(cmd_noise_scale)
         self.palm_slip_weight = float(palm_slip_weight)
+        self.load_acc_weight = float(load_acc_weight)
+        self.load_tilt_weight = float(load_tilt_weight)
+        self.load_vz_weight = float(load_vz_weight)
+        self.palm_sym_weight = float(palm_sym_weight)
+        self.wrist_sat_weight = float(wrist_sat_weight)
+        self.upper_smooth_mult = float(upper_smooth_mult)
         self.use_box_sdf = bool(use_box_sdf)
         self.history_len = max(1, int(history_len))
         self.wm_state_feat_dim = WM_STATE_FEAT_SDF_DIM if self.use_box_sdf else WM_STATE_FEAT_DIM
@@ -335,6 +382,20 @@ class SugarHOITask:
         ]
         self._extra_torque_weights = torch.tensor(extra_tau_w, dtype=torch.float32, device=dev).unsqueeze(0)
         self._extra_rate_weights = torch.tensor(extra_rate_w, dtype=torch.float32, device=dev).unsqueeze(0)
+        # V2.0 upper-body + waist (17-DoF) mask for decoupled contact smoothing & 4010 wrist saturation protection
+        upper_mask = [
+            1.0 if ("waist" in jn or "shoulder" in jn or "elbow" in jn or "wrist" in jn) else 0.0
+            for jn in fk.env_joint_names
+        ]
+        wrist_4010_mask = [
+            1.0 if ("wrist_pitch" in jn or "wrist_yaw" in jn) else 0.0
+            for jn in fk.env_joint_names
+        ]
+        self._upper_joint_mask = torch.tensor(upper_mask, dtype=torch.float32, device=dev).unsqueeze(0)
+        self._wrist_4010_mask = torch.tensor(wrist_4010_mask, dtype=torch.float32, device=dev).unsqueeze(0)
+        self._mirror_perm_q, self._mirror_sign_q = build_g1_mirror_maps(fk.env_joint_names, device=dev)
+        self._mirror_vel_sign = torch.tensor([1.0, -1.0, 1.0], dtype=torch.float32, device=dev)
+        self._mirror_ang_sign = torch.tensor([-1.0, 1.0, -1.0], dtype=torch.float32, device=dev)
 
     def to(self, device: torch.device | str) -> "SugarHOITask":
         """Move all internal task constant buffers onto `device` (used by 2-GPU async pipeline)."""
@@ -349,7 +410,61 @@ class SugarHOITask:
         self._box_center_from_palm_mid = self._box_center_from_palm_mid.to(dev)
         self._extra_torque_weights = self._extra_torque_weights.to(dev)
         self._extra_rate_weights = self._extra_rate_weights.to(dev)
+        self._upper_joint_mask = self._upper_joint_mask.to(dev)
+        self._wrist_4010_mask = self._wrist_4010_mask.to(dev)
+        self._mirror_perm_q = self._mirror_perm_q.to(dev)
+        self._mirror_sign_q = self._mirror_sign_q.to(dev)
+        self._mirror_vel_sign = self._mirror_vel_sign.to(dev)
+        self._mirror_ang_sign = self._mirror_ang_sign.to(dev)
         return self
+
+    # ------------------------------------------------------------------
+    # V2.0 Exact XZ-Plane Left-Right Mirror Operators (for M3 Symmetry Loss)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def mirror_depth_img(depth_img: Tensor) -> Tensor:
+        """Horizontally flip `(..., H, W)` depth image under XZ-plane reflection."""
+        return torch.flip(depth_img, dims=[-1])
+
+    def mirror_action(self, action: Tensor) -> Tensor:
+        """Mirror 29-DoF policy action / joint vector under XZ-plane reflection."""
+        perm = self._mirror_perm_q.to(action.device)
+        sign = self._mirror_sign_q.to(action.device, dtype=action.dtype)
+        return action.index_select(-1, perm) * sign
+
+    def mirror_cmd_36(self, cmd_36: Tensor) -> Tensor:
+        """Mirror 36-D Tracker command `[q_ref(29), v_b(3), w_b(3), contact(1)]`."""
+        q_m = self.mirror_action(cmd_36[..., :29])
+        v_m = cmd_36[..., 29:32] * self._mirror_vel_sign.to(cmd_36.device, dtype=cmd_36.dtype)
+        w_m = cmd_36[..., 32:35] * self._mirror_ang_sign.to(cmd_36.device, dtype=cmd_36.dtype)
+        c_m = cmd_36[..., 35:36]
+        return torch.cat([q_m, v_m, w_m, c_m], dim=-1)
+
+    def mirror_pure_proprio_history(self, prop_hist: Tensor, history_len: int | None = None) -> Tensor:
+        """Mirror field-grouped pure proprio history `(B, L * 93)`:
+        `[base_ang_vel(L*3), joint_pos_rel(L*29), joint_vel_rel(L*29), actions(L*29), project_gravity(L*3)]`.
+        """
+        L = int(history_len) if history_len is not None else int(self.history_len)
+        B = prop_hist.shape[0]
+        assert prop_hist.shape[-1] == L * PROPRIO_STEP_DIM, (
+            f"Expected proprio dim {L * PROPRIO_STEP_DIM}, got {prop_hist.shape[-1]}"
+        )
+        i0 = 0
+        i1 = i0 + L * 3
+        i2 = i1 + L * 29
+        i3 = i2 + L * 29
+        i4 = i3 + L * 29
+        i5 = i4 + L * 3
+        ang = prop_hist[:, i0:i1].reshape(B, L, 3) * self._mirror_ang_sign.to(prop_hist.device, dtype=prop_hist.dtype)
+        q_rel = self.mirror_action(prop_hist[:, i1:i2].reshape(B, L, 29))
+        qd_rel = self.mirror_action(prop_hist[:, i2:i3].reshape(B, L, 29))
+        acts = self.mirror_action(prop_hist[:, i3:i4].reshape(B, L, 29))
+        grav = prop_hist[:, i4:i5].reshape(B, L, 3) * self._mirror_vel_sign.to(prop_hist.device, dtype=prop_hist.dtype)
+        return torch.cat(
+            [ang.reshape(B, -1), q_rel.reshape(B, -1), qd_rel.reshape(B, -1), acts.reshape(B, -1), grav.reshape(B, -1)],
+            dim=-1,
+        )
 
     # ------------------------------------------------------------------
     # 1. State packing / unpacking & kinematics
@@ -1293,7 +1408,7 @@ class SugarHOITask:
         if fk_next is None:
             fk_next = self.run_fk(s_next, with_quat=False, with_anchor_quat=False)
 
-        _, _, q_prev, _, _, qd_prev, _, _, _, _ = self.unpack_state(s_prev)
+        _, _, q_prev, _, _, qd_prev, _, _, obj_v_prev, _ = self.unpack_state(s_prev)
         _, _, q_next, _, _, qd_next, obj_pos_w, obj_quat_w, obj_v_w, obj_w_w = self.unpack_state(s_next)
 
         ref_anc_pos = ref_target.body_pos_w[:, self.anchor_idx]
@@ -1582,6 +1697,42 @@ class SugarHOITask:
                     v_slip_obj = mat_t_vec(R_obj_w.unsqueeze(1), v_palm_w - v_box_pt_w)
                     slip_xz_sq = (v_slip_obj[..., 0] ** 2 + 1.5 * (v_slip_obj[..., 2] ** 2)).mean(dim=-1)
                     unscaled_reward = unscaled_reward - self.palm_slip_weight * c_label * slip_xz_sq
+                if self.palm_sym_weight > 0.0:
+                    # M3: Bilateral palm-sync & equal-height symmetry (active in 0.6s pre-grasp close & full contact!)
+                    h_box = self._box_half.to(palm_in_obj.device).view(1, 1, 3)
+                    ref_palm_clear = (
+                        (ref_palm_in_obj.abs() - h_box).clamp_min(0.0).pow(2).sum(dim=-1).add(1e-10).sqrt().max(dim=-1).values
+                    )
+                    near_box_gate = (1.0 - (ref_palm_clear / 0.14)).clamp(0.0, 1.0)
+                    grasp_sym_gate = torch.maximum(c_label, near_box_gate)
+                    sym_y = (palm_in_obj[:, 0, 1] + palm_in_obj[:, 1, 1]) - (
+                        ref_palm_in_obj[:, 0, 1] + ref_palm_in_obj[:, 1, 1]
+                    )
+                    sym_z = (palm_in_obj[:, 0, 2] - palm_in_obj[:, 1, 2]) - (
+                        ref_palm_in_obj[:, 0, 2] - ref_palm_in_obj[:, 1, 2]
+                    )
+                    sym_x = (palm_in_obj[:, 0, 0] - palm_in_obj[:, 1, 0]) - (
+                        ref_palm_in_obj[:, 0, 0] - ref_palm_in_obj[:, 1, 0]
+                    )
+                    pen_palm_sym = 0.25 * torch.tanh((sym_y ** 2 + 2.0 * (sym_z ** 2) + sym_x ** 2) / 0.25)
+                    unscaled_reward = unscaled_reward - self.palm_sym_weight * grasp_sym_gate * pen_palm_sym
+            # M2: World-frame active box load-stability & gait-arm-box resonance suppression (SteadyTray-in-BPTT)
+            if self.load_acc_weight > 0.0:
+                a_obj_w = (obj_v_w - obj_v_prev) / self.step_dt
+                a_obj_sq = 100.0 * torch.tanh((a_obj_w ** 2).sum(dim=-1) / 100.0)
+                unscaled_reward = unscaled_reward - self.load_acc_weight * c_label * a_obj_sq
+            if self.load_vz_weight > 0.0:
+                err_ov_z = 25.0 * torch.tanh(((obj_v_w[:, 2] - ref_target.obj_lin_vel_w[:, 2]) ** 2) / 25.0)
+                unscaled_reward = unscaled_reward - self.load_vz_weight * c_label * err_ov_z
+            if self.load_tilt_weight > 0.0:
+                w_obj_loc = mat_t_vec(R_obj_w, obj_w_w)
+                w_ref_obj_loc = mat_t_vec(R_ref_obj_w, ref_target.obj_ang_vel_w)
+                err_obj_rp = 25.0 * torch.tanh(((w_obj_loc[:, :2] - w_ref_obj_loc[:, :2]) ** 2).sum(dim=-1) / 25.0)
+                unscaled_reward = unscaled_reward - self.load_tilt_weight * c_label * err_obj_rp
+            # M3: 5 N*m 4010 wrist pitch/yaw soft saturation guard (stays below +-10 WM clamp)
+            if self.wrist_sat_weight > 0.0:
+                pen_wsat = ((raw_action.abs() - 6.0).clamp_min(0.0).pow(2) * self._wrist_4010_mask).sum(dim=-1)
+                unscaled_reward = unscaled_reward - self.wrist_sat_weight * pen_wsat
         step_reward = unscaled_reward * self.step_dt
 
         # ---- F. Smooth Sigmoid Soft Terminations (5 terms from BaseTerminationsCfg) ----

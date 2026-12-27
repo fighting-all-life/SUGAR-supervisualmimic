@@ -571,7 +571,14 @@ def main() -> None:
 
     npz_file_paths = collect_npz_files(f"{args.data_dir}/raw_npz/trajectory_complete")
     if not npz_file_paths:
-        raise SystemExit(f"No complete tracker rollouts under {args.data_dir}/raw_npz/trajectory_complete")
+        npz_file_paths = collect_npz_files(f"{args.data_dir}/trajectory_complete")
+    if not npz_file_paths:
+        npz_file_paths = collect_npz_files(args.data_dir)
+    if not npz_file_paths:
+        raise SystemExit(
+            f"No complete tracker rollouts under {args.data_dir}/raw_npz/trajectory_complete "
+            f"or {args.data_dir}/trajectory_complete"
+        )
 
     rl_ds_cand = Path(args.rl_dataset_dir) if args.rl_dataset_dir else (Path(args.data_dir).resolve().parent / "refiner" / "rl_dataset")
     root_mid_map: list[int] | None = None

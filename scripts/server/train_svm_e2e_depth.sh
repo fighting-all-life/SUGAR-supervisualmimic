@@ -94,6 +94,7 @@ run_rollout() {
     --task Sugar-G129dof-CarryBox-Tracker-Rollout \
     --checkpoint "${ckpt}" \
     --motion_folder "${MOTION_DIR}" \
+    --teacher_motion_folder "${MOTION_DIR}" \
     --rollout_dir "${ROLLOUT_DIR}" \
     --num_envs 512 \
     --action_delay_prob 0.50 \
@@ -161,7 +162,7 @@ run_export() {
   echo "================================================================"
   echo "[Step D2] Exporting ONNX + NumPy Parity + TensorRT 8.5 Bundle"
   echo "================================================================"
-  python -u scripts/sim2real/export_onboard_models.py \
+  "${PYTHON_BIN}" -u scripts/sim2real/export_onboard_models.py \
     --tracker_ckpt "${trk_ckpt}" \
     --generator_ckpt "${gen_ckpt}" \
     --out_dir "${EXPORT_DIR}" \
@@ -174,6 +175,17 @@ case "${STAGE}" in
   generator) run_generator ;;
   eval)      run_eval ;;
   export)    run_export ;;
+  cd)
+    run_generator
+    run_eval
+    run_export
+    ;;
+  bcd)
+    run_rollout
+    run_generator
+    run_eval
+    run_export
+    ;;
   all)
     run_stage1
     run_rollout
@@ -182,7 +194,7 @@ case "${STAGE}" in
     run_export
     ;;
   *)
-    echo "Unknown stage '${STAGE}'. Use: stage1 | rollout | generator | eval | export | all" >&2
+    echo "Unknown stage '${STAGE}'. Use: stage1 | rollout | generator | eval | export | bcd | all" >&2
     exit 2
     ;;
 esac

@@ -109,6 +109,10 @@ class DepthE2EMuJoCoHarness:
         gen_async_delay_steps: int = 3,
         lio_zoh_period: int = 5,
         add_depth_noise: bool = True,
+        rtc_mode: str = "inpaint",
+        rtc_overlap_steps: int = 4,
+        rtc_delay_steps: int = 0,
+        rtc_guidance_weight: float = 1.0,
     ) -> None:
         self.device = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
         self.cfg_yaml = load_onboard_yaml_config(config_yaml)
@@ -217,7 +221,11 @@ class DepthE2EMuJoCoHarness:
             p_t = torch.as_tensor(prop, dtype=torch.float32, device=self.device).view(1, -1)
             return trk_b.policy.act_inference(d_t, c_t, p_t)[0].detach().cpu().numpy()
 
-        @torch.no_grad()
+        self.rtc_mode = str(rtc_mode)
+        self.rtc_overlap_steps = int(rtc_overlap_steps)
+        self.rtc_delay_steps = int(rtc_delay_steps)
+        self.rtc_guidance_weight = float(rtc_guidance_weight)
+
         def _depth_gen_fn(buf: dict[str, np.ndarray], sd: int | None) -> np.ndarray:
             assert gen_w is not None
             if sd is not None:
@@ -225,6 +233,19 @@ class DepthE2EMuJoCoHarness:
                 if torch.cuda.is_available():
                     torch.cuda.manual_seed_all(int(sd))
             g_obs = GeneratorObs(**{k: torch.as_tensor(v, dtype=torch.float32, device=self.device) for k, v in buf.items()})
+            prev_c = getattr(self, "runtime", None)
+            prev_arr = prev_c.rtc_prev_chunk_bfs if prev_c is not None else None
+            if self.rtc_mode != "off" and prev_arr is not None:
+                prev_t = torch.as_tensor(prev_arr, dtype=torch.float32, device=self.device)
+                return gen_w.predict_rtc(
+                    g_obs,
+                    prev_chunk_50hz=prev_t,
+                    exec_advance_50hz=int(prev_c.rtc_exec_advance_steps),
+                    rtc_mode=self.rtc_mode,
+                    rtc_delay_steps=self.rtc_delay_steps,
+                    rtc_overlap_steps=self.rtc_overlap_steps,
+                    rtc_guidance_weight=self.rtc_guidance_weight,
+                ).detach().cpu().numpy()
             return gen_w.predict(g_obs).detach().cpu().numpy()
 
         self.box_rest_z = float(box_cfg.get("rest_center_z_m", 0.14))
@@ -268,7 +289,11 @@ class DepthE2EMuJoCoHarness:
             cmd_lag_steps=int(rt_yaml.get("cmd_lag_steps", 5)),
             init_cmd_mode="zero_stand",
             start_blend_steps=int(rt_yaml.get("start_blend_steps", 10)),
-            crossfade_steps=int(rt_yaml.get("crossfade_steps", 4)),
+            crossfade_steps=int(rt_yaml.get("crossfade_steps", 2 if str(rtc_mode) != "off" else 4)),
+            rtc_mode=str(rtc_mode),
+            rtc_overlap_steps=int(rtc_overlap_steps),
+            rtc_delay_steps=int(rtc_delay_steps),
+            rtc_guidance_weight=float(rtc_guidance_weight),
             rest_obj_z=self.box_rest_z,
             action_delay_steps=int(action_delay_steps),
             simulated_gen_async_delay_steps=int(gen_async_delay_steps),
@@ -663,6 +688,10 @@ def main() -> None:
     p.add_argument("--action_delay_steps", type=int, default=1)
     p.add_argument("--cam_target_age_s", type=float, default=0.05)
     p.add_argument("--no_depth_noise", action="store_true", default=False)
+    p.add_argument("--rtc_mode", type=str, default="inpaint", choices=["off", "inpaint", "vjp"])
+    p.add_argument("--rtc_overlap_steps", type=int, default=4)
+    p.add_argument("--rtc_delay_steps", type=int, default=0)
+    p.add_argument("--rtc_guidance_weight", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out_json", type=str, default=None)
     args = p.parse_args()
@@ -674,6 +703,10 @@ def main() -> None:
         action_delay_steps=args.action_delay_steps,
         cam_target_age_s=args.cam_target_age_s,
         add_depth_noise=not args.no_depth_noise,
+        rtc_mode=args.rtc_mode,
+        rtc_overlap_steps=args.rtc_overlap_steps,
+        rtc_delay_steps=args.rtc_delay_steps,
+        rtc_guidance_weight=args.rtc_guidance_weight,
     )
     results: dict[str, Any] = {}
     try:

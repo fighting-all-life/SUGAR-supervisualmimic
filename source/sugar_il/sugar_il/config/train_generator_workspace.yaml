@@ -65,6 +65,8 @@ policy:
   use_proprio: ${use_proprio}
   last_action_drop_prob: null
   last_action_noise_std: 0.0
+  vel_loss_weight: 0.0
+  acc_loss_weight: 0.0
   start_ckpt_path: null
 
 

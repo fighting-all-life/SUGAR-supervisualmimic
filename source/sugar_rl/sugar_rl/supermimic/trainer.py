@@ -115,6 +115,16 @@ class SuperMimicTrainCfg:
     delay_warmup_iters: int = 0                      # Linearly ramp causal delay probs over first N iters (0 = immediate)
     cmd_noise_scale: float = 1.0                     # Tracker 36-D command noise multiplier
     palm_slip_weight: float = 0.35                   # Tangential palm-on-box zero-slip penalty weight during contact
+    # V2.0 Gait-Load Anti-Resonance (M2) & Symmetry / Wrist Protection (M3)
+    load_acc_weight: float = 0.0                     # World-frame box linear acceleration penalty during contact
+    load_jerk_weight: float = 0.0                    # World-frame box step-to-step acceleration delta (jerk*dt) penalty
+    load_tilt_weight: float = 0.0                    # Tight box local roll/pitch angular velocity wobble damping
+    load_vz_weight: float = 0.0                      # Box vertical velocity oscillation attenuation during carry
+    palm_sym_weight: float = 0.0                     # Bilateral palm-sync & equal-height symmetry penalty
+    wrist_sat_weight: float = 0.0                    # 4010 wrist pitch/yaw soft saturation guard (|a| > 6)
+    upper_smooth_mult: float = 1.0                   # Upper-body+waist (17-DoF) rate/jerk multiplier during contact
+    mirror_sym_weight: float = 0.0                   # Online BPTT XZ-plane left-right mirror equivariance weight
+    mirror_sym_frac: float = 0.25                    # Fraction of depth batch evaluated for online mirror symmetry
     grav_bias_lim: float = 0.03                      # Episodic IMU projected-gravity tilt bias (+-0.03 ~ +-1.7 deg)
     cam_delay2_prob: float = 0.50                    # Per-rollout prob of 2-step (40ms) G1 onboard camera pose delay
     cam_delay3_prob: float = 0.35                    # Per-rollout prob of 3-step (60ms) G1 onboard camera pose delay
@@ -530,6 +540,12 @@ class SuperMimicTrainer:
         self.task.flat_feet_weight = float(self.cfg.flat_feet_weight)
         self.task.cmd_noise_scale = float(self.cfg.cmd_noise_scale)
         self.task.palm_slip_weight = float(self.cfg.palm_slip_weight)
+        self.task.load_acc_weight = float(self.cfg.load_acc_weight)
+        self.task.load_tilt_weight = float(self.cfg.load_tilt_weight)
+        self.task.load_vz_weight = float(self.cfg.load_vz_weight)
+        self.task.palm_sym_weight = float(self.cfg.palm_sym_weight)
+        self.task.wrist_sat_weight = float(self.cfg.wrist_sat_weight)
+        self.task.upper_smooth_mult = float(self.cfg.upper_smooth_mult)
         if self.cfg.use_box_sdf:
             self.task.use_box_sdf = True
             self.task.wm_state_feat_dim = WM_STATE_FEAT_SDF_DIM
@@ -2299,6 +2315,8 @@ class SuperMimicTrainer:
         surv_accum = torch.zeros((), dtype=torch.float32, device=ldev)
         obj_rew_accum = torch.zeros((), dtype=torch.float32, device=ldev)
         res_jerk_accum = torch.zeros((), dtype=torch.float32, device=ldev)
+        sym_loss_accum = torch.zeros((), dtype=torch.float32, device=ldev)
+        load_jerk_accum = torch.zeros((), dtype=torch.float32, device=ldev)
         img_crit_loss_accum = torch.zeros((), dtype=torch.float32, device=ldev)
         img_crit_updates = 0
 
@@ -2311,6 +2329,8 @@ class SuperMimicTrainer:
                 mb_surv_sum = torch.zeros((), dtype=torch.float32, device=ldev)
                 mb_obj_sum = torch.zeros((), dtype=torch.float32, device=ldev)
                 mb_jerk_sum = torch.zeros((), dtype=torch.float32, device=ldev)
+                mb_sym_sum = torch.zeros((), dtype=torch.float32, device=ldev)
+                mb_ljerk_sum = torch.zeros((), dtype=torch.float32, device=ldev)
 
                 for _mb_i in range(num_mb):
                     starts = l_replay.sample_imagination_starts(
@@ -2517,6 +2537,10 @@ class SuperMimicTrainer:
                     step_lbc_list: list[Tensor] = []
                     step_rate_list: list[Tensor] = []
                     step_jerk_list: list[Tensor] = []
+                    sym_loss_terms: list[Tensor] = []
+                    sym_w_cfg = float(self.cfg.mirror_sym_weight)
+                    sym_stride = max(1, H // 4)
+                    upper_mult = float(self.cfg.upper_smooth_mult)
 
                     for tau in range(H):
                         t_cur = t_0 + tau
@@ -2623,10 +2647,39 @@ class SuperMimicTrainer:
                         else:
                             ref_da = (ref_jvel * l_task.step_dt) / l_fk.action_scale.clamp_min(1e-4).unsqueeze(0)
                             rate_diff = (res_cur - prev_res) - ref_da
-                        step_res_rate = (rate_diff ** 2).sum(dim=-1) * (1.0 - step0_f)
-                        step_res_jerk = ((res_cur - 2.0 * prev_res + prev2_res) ** 2).sum(dim=-1) * step_ge2_f
+                        if upper_mult > 1.0 + 1e-6:
+                            c_tau_u = ref_cur.contact_label.float().unsqueeze(-1)
+                            j_smooth_w = 1.0 + (upper_mult - 1.0) * c_tau_u * l_task._upper_joint_mask
+                            step_res_rate = (j_smooth_w * (rate_diff ** 2)).sum(dim=-1) * (1.0 - step0_f)
+                            step_res_jerk = (
+                                j_smooth_w * ((res_cur - 2.0 * prev_res + prev2_res) ** 2)
+                            ).sum(dim=-1) * step_ge2_f
+                        else:
+                            step_res_rate = (rate_diff ** 2).sum(dim=-1) * (1.0 - step0_f)
+                            step_res_jerk = ((res_cur - 2.0 * prev_res + prev2_res) ** 2).sum(dim=-1) * step_ge2_f
                         prev2_res = prev_res
                         prev_res = res_cur.detach() if tau == 0 else res_cur
+
+                        # M3: Online XZ-plane left-right mirror equivariance on depth policy slice (~1.5% compute)
+                        if (
+                            sym_w_cfg > 0.0
+                            and depth_n > 0
+                            and depth_img_d is not None
+                            and cmd_36_d is not None
+                            and (tau % sym_stride == 0)
+                        ):
+                            sym_n = max(1, min(depth_n, int(round(depth_n * float(self.cfg.mirror_sym_frac)))))
+                            d_mir = l_task.mirror_depth_img(depth_img_d[:sym_n].detach())
+                            c_mir = l_task.mirror_cmd_36(cmd_36_d[:sym_n].detach())
+                            p_mir = l_task.mirror_pure_proprio_history(
+                                prop_hist_cur[anchor_n : anchor_n + sym_n].detach(),
+                                history_len=self.cfg.history_len,
+                            )
+                            a_mir, _, _ = self._raw_policy.forward_depth(
+                                d_mir, c_mir, p_mir, q_ref=c_mir[:, :29]
+                            )
+                            a_orig_mir_tgt = l_task.mirror_action(a_cur[anchor_n : anchor_n + sym_n])
+                            sym_loss_terms.append(0.5 * ((a_mir - a_orig_mir_tgt) ** 2).mean())
 
                         if d1_mask is not None and d2_mask is not None:
                             w0 = (1.0 - d1_mask - d2_mask).clamp_min(0.0)
@@ -2855,8 +2908,37 @@ class SuperMimicTrainer:
                     lbc_term = lbc_loss_sum / denom_h
                     res_rate_loss = (self.cfg.residual_rate_weight * l_task.step_dt * res_smooth_sum) / denom_h
                     res_jerk_loss = (self.cfg.residual_jerk_weight * l_task.step_dt * res_jerk_sum) / denom_h
+                    # M2: World-frame box jerk (step-to-step acceleration delta) penalty during sustained contact
+                    ljerk_w = float(self.cfg.load_jerk_weight)
+                    if ljerk_w > 0.0 and H >= 3:
+                        obj_v_seq = torch.stack([s[:, 78:81] for s in s_next_list], dim=0)  # (H, B, 3)
+                        obj_a_seq = (obj_v_seq[1:] - obj_v_seq[:-1]) / l_task.step_dt      # (H-1, B, 3)
+                        obj_da_seq = obj_a_seq[1:] - obj_a_seq[:-1]                        # (H-2, B, 3)
+                        c_seq_j = ref_contact_hb.reshape(H, B).float()
+                        c_j_mask = c_seq_j[2:] * c_seq_j[1:-1] * c_seq_j[:-2]
+                        load_jerk_raw = (c_j_mask * (100.0 * torch.tanh((obj_da_seq ** 2).sum(dim=-1) / 100.0))).mean()
+                        load_jerk_loss = ljerk_w * load_jerk_raw
+                    else:
+                        load_jerk_raw = torch.zeros((), dtype=torch.float32, device=ldev)
+                        load_jerk_loss = load_jerk_raw
+
+                    # M3: Online mirror equivariance loss
+                    if sym_loss_terms:
+                        sym_loss_raw = torch.stack(sym_loss_terms).mean()
+                        sym_loss_term = sym_w_cfg * sym_loss_raw
+                    else:
+                        sym_loss_raw = torch.zeros((), dtype=torch.float32, device=ldev)
+                        sym_loss_term = sym_loss_raw
+
                     actor_obj = -imagined_return.mean() / denom_h
-                    policy_loss = (actor_obj + lbc_w * lbc_term + res_rate_loss + res_jerk_loss) / float(num_mb)
+                    policy_loss = (
+                        actor_obj
+                        + lbc_w * lbc_term
+                        + res_rate_loss
+                        + res_jerk_loss
+                        + load_jerk_loss
+                        + sym_loss_term
+                    ) / float(num_mb)
                     policy_loss.backward()
 
                     if crit_obs_seq is not None:
@@ -2869,6 +2951,8 @@ class SuperMimicTrainer:
                     mb_surv_sum = mb_surv_sum + discount_weight.mean().detach()
                     mb_obj_sum = mb_obj_sum + (step_obj_rew_sum / denom_h).detach()
                     mb_jerk_sum = mb_jerk_sum + (res_jerk_sum / denom_h).detach()
+                    mb_sym_sum = mb_sym_sum + sym_loss_raw.detach()
+                    mb_ljerk_sum = mb_ljerk_sum + load_jerk_raw.detach()
 
                 gn_pol = self._clip_and_step_opt(self._raw_policy, self.policy_opt)
                 if torch.isfinite(gn_pol):
@@ -2897,6 +2981,8 @@ class SuperMimicTrainer:
                 surv_accum = surv_accum + mb_surv_sum * inv_mb
                 obj_rew_accum = obj_rew_accum + mb_obj_sum * inv_mb
                 res_jerk_accum = res_jerk_accum + mb_jerk_sum * inv_mb
+                sym_loss_accum = sym_loss_accum + mb_sym_sum * inv_mb
+                load_jerk_accum = load_jerk_accum + mb_ljerk_sum * inv_mb
         finally:
             if not self.pipeline_active:
                 _freeze_params(l_wm, False)
@@ -2908,6 +2994,8 @@ class SuperMimicTrainer:
             "policy/tail_survival_weight": float((surv_accum / denom).item()),
             "policy/imagined_obj_rew": float((obj_rew_accum / denom).item()),
             "policy/res_jerk": float((res_jerk_accum / denom).item()),
+            "policy/mirror_sym": float((sym_loss_accum / denom).item()),
+            "policy/load_jerk": float((load_jerk_accum / denom).item()),
             "policy/action_std": float(self._raw_policy.std().mean().detach().item()),
             "policy/latent_bc": float((lbc_accum / denom).item()),
             "policy/anchor_frac": float(anchor_frac),

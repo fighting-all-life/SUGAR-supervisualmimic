@@ -240,6 +240,15 @@ parser.add_argument(
     default=0.35,
     help="Tangential palm-on-box zero-slip penalty weight during contact in BPTT (eliminates stick-slip re-grasping).",
 )
+parser.add_argument("--load_acc_weight", type=float, default=0.0, help="V2.0 world-frame box linear acc penalty during contact.")
+parser.add_argument("--load_jerk_weight", type=float, default=0.0, help="V2.0 world-frame box jerk*dt penalty during contact.")
+parser.add_argument("--load_tilt_weight", type=float, default=0.0, help="V2.0 box local roll/pitch angular velocity wobble damping.")
+parser.add_argument("--load_vz_weight", type=float, default=0.0, help="V2.0 box vertical velocity oscillation attenuation.")
+parser.add_argument("--palm_sym_weight", type=float, default=0.0, help="V2.0 bilateral palm-sync & equal-height symmetry weight.")
+parser.add_argument("--wrist_sat_weight", type=float, default=0.0, help="V2.0 4010 wrist pitch/yaw soft saturation guard (|a|>6).")
+parser.add_argument("--upper_smooth_mult", type=float, default=1.0, help="V2.0 upper-body+waist rate/jerk multiplier during contact.")
+parser.add_argument("--mirror_sym_weight", type=float, default=0.0, help="V2.0 online BPTT XZ-plane mirror equivariance loss weight.")
+parser.add_argument("--mirror_sym_frac", type=float, default=0.25, help="V2.0 depth batch fraction for online mirror symmetry loss.")
 parser.add_argument(
     "--cam_delay2_prob",
     type=float,
@@ -523,6 +532,15 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         delay_warmup_iters=delay_warmup_iters,
         cmd_noise_scale=args_cli.cmd_noise_scale,
         palm_slip_weight=args_cli.palm_slip_weight,
+        load_acc_weight=args_cli.load_acc_weight,
+        load_jerk_weight=args_cli.load_jerk_weight,
+        load_tilt_weight=args_cli.load_tilt_weight,
+        load_vz_weight=args_cli.load_vz_weight,
+        palm_sym_weight=args_cli.palm_sym_weight,
+        wrist_sat_weight=args_cli.wrist_sat_weight,
+        upper_smooth_mult=args_cli.upper_smooth_mult,
+        mirror_sym_weight=args_cli.mirror_sym_weight,
+        mirror_sym_frac=args_cli.mirror_sym_frac,
         cam_delay2_prob=args_cli.cam_delay2_prob,
         cam_delay3_prob=args_cli.cam_delay3_prob,
         cam_zoh_period=args_cli.cam_zoh_period,
