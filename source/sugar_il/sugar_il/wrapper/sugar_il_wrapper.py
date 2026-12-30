@@ -134,6 +134,8 @@ class GeneratorWrapper:
             )
         
         # Create policy
+        gen_mode = str(policy_cfg.get("gen_mode", "diffusion"))
+        flow_time_scale = float(policy_cfg.get("flow_time_scale", 100.0))
         policy = Generator(
             shape_meta=shape_meta,
             noise_scheduler=noise_scheduler,
@@ -145,6 +147,8 @@ class GeneratorWrapper:
             use_attn_mask=policy_cfg.use_attn_mask,
             use_proprio=use_proprio,
             last_action_drop_prob=last_action_drop_prob,
+            gen_mode=gen_mode,
+            flow_time_scale=flow_time_scale,
         )
         
         # Load model state dict (prefer EMA weights when trained with `use_ema=True`)
@@ -159,7 +163,10 @@ class GeneratorWrapper:
         print(f"  n_obs_steps: {cfg.n_obs_steps}")
         print(f"  n_action_steps: {cfg.n_action_steps}")
         print(f"  horizon: {cfg.n_obs_steps + cfg.n_action_steps - 1}")
-        print(f"  action_dim: {policy.action_dim} | use_proprio: {use_proprio} | use_depth: {use_depth} | ema: {use_ema_ckpt}")
+        print(
+            f"  action_dim: {policy.action_dim} | gen_mode: {gen_mode} ({policy.num_inference_steps} steps) | "
+            f"use_proprio: {use_proprio} | use_depth: {use_depth} | ema: {use_ema_ckpt}"
+        )
         
         return cls(policy, cfg, 
                    use_last_action=use_last_action,

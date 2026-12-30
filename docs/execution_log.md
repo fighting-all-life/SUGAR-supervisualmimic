@@ -1,9 +1,9 @@
 # 执行日志与任务追踪（G1 端到端深度感知搬箱）
 
-> **最后更新**：2026-12-30 21:35 (CST)
+> **最后更新**：2026-12-30 23:31 (CST)
 > **服务器工作区**：`airsea@222.210.35.205` → `/home/airsea/users/zhangxingming/sugar-supervisualmimic/fusion`
-> **Git 仓库与分支**：`fighting-all-life/SUGAR-supervisualmimic`（`feat/svm-e2e-195D` V2.2 195-D 最新旗舰 / `feat/svm-e2e-depth-v2` V2.1 183-D 贴腹低肘版 / `main` & `feat/svm-e2e-depth` V1.0 / `v3-carrybox-unified` 原版基线）
-> **当前状态**：已完成 **V2.2（P0 + P1 + 18 球 `195-D` + 姿态保真 Option B + 解析 3×3 有符号双腿自碰撞屏障 + 纯 12-DoF 腿部重参数化想象噪声）** 全部代码与服务器端 **10/10 离线核验**，并已从 `model_500.pt` 热重启 **GPU 3 `svm_v22_195d`（最新 `iter 520/3001`, `2143 FPS`, `wm_pos=2.0 mm`, `wm_obj=0.6 mm`, `v_loss=0.0229`, `depth_succ=0.08`, 显存 `26.6 GB`）**；同时 **GPU 4 上 V2.1 `183-D`（`svm_v21_183d`）零干扰推进至 `iter 1840/3001`（`t0_succ=0.97–1.00`, `depth_succ=0.65`, `wm_pos=1.4 mm`）**。
+> **Git 仓库与分支**：`fighting-all-life/SUGAR-supervisualmimic`（`feat/svm-e2e-195D` V2.2 195-D + Sim2Real DR + PASSAGE Flow/ReinFlow PPO 最新旗舰 / `feat/svm-e2e-depth-v2` V2.1 183-D 贴腹低肘版 / `main` & `feat/svm-e2e-depth` V1.0 / `v3-carrybox-unified` 原版基线）
+> **当前状态**：① 完成 `195-D` 全链路工程审计（修复 `play.py` 延迟双步推进 Bug、`deploy_g1_onboard.py` / `generator_numpy_runtime.py` 3 通道硬编码 Bug，并在 `train.py` 新增 `--robot_sim2real_dr` 补齐 5 项本体硬件 DR），已在 **GPU 2 启动全量 Sim2Real DR 主力版 `svm_v22_195d_sim2real`**（`3072 envs`，已平稳跨过 `iter 32` 进入 BPTT，`wm_pos=2.2mm`, `wm_obj=0.1mm`）；② **GPU 3 `svm_v22_195d`** 无干扰推进至 `iter 660+/3001`（`iter 640 t0_succ=0.74`）；③ **GPU 4 旧版 `V2.1 183-D`** 已在自动存完 `model_2000_depth_tracker.pt`（`t0_succ=1.00, depth_succ=0.80`）后安全停机；④ 完成 **PASSAGE 范式 4 步 Flow Matching（C1）+ 冻结 Tracker ReinFlow PPO（C2）** 实现与全量单测（6/6 PASS）+ GPU 4 真 IsaacLab 冒烟 + ONNX/NumPy 对齐（`1.43e-6`），并已在 **GPU 6 启动 `svm_passage_v21_gpu6`**（基于 `V2.1 model_2000_depth_tracker.pt` 抢跑完整 `Step B → C1 → C2 → D1/D2` 闭环推箱实效验证）。
 
 ---
 
@@ -77,27 +77,30 @@
   - **姿态保真（Option B）**：基于 V2.1 `iter 1500` 500 Hz 实测发现的“大后仰 `-15.7°` + 拉直手臂 `elb=+100.4°`”偷懒局部解，在 `hoi_task.py` 新增非饱和 Pseudo-Huber 上肢/躯干姿态保真（`upper_posture_weight=1.0`, `delta_q=0.45`）与躯干系双肘 3D 位置追踪（`elbow_pos_weight=20.0`, `delta_e=0.08`），下肢/腰偏航/手腕保持零约束柔顺；Test 8 验证 Stage-0 误差 `0.0`，正常负载适应代价 `0.036` vs 偷懒惩罚 `2.040`（`56.4×`），恢复梯度 `(-0.84/+0.79/+0.74)`。
   - **双腿自碰撞屏障（STL 标定解析 3×3 有符号胶囊 SDF）**：无需外部 `leg_gap_net.pt` 且零额外 FK，按 G1 实机 STL 网格标定大腿 (`r=5.2 cm`)/小腿 (`r=4.2 cm`)/脚掌 (`x∈[-2.8,+10.4] cm, r=3.8 cm`) 9 组配对（`leg_clearance_weight=2.5, margin=5 cm`）；采用骨盆局部系 $+Y$ 连续有符号延拓根治“越中线交叉穿透鞍点”；148,948 帧 V2.1 数据集全扫 `0.00%` 误报（最小净距 `+11.75 cm`）；Test 9 深度交叉排斥梯度 `(+187.23 / -187.23)` 完美对称，`mir_diff=0.00e+00`。
   - **纯腿部重参数化想象执行噪声**：在 `hoi_task.py:apply_imag_loco_noise` 与 `trainer.py` 的 `a_exec` 接入 `imag_loco_noise_std=0.025`，仅对 12 个腿部自由度（`hip/knee/ankle`）施加姿态门控噪声（直立 `100%` / 深蹲 `25%`），17 个手臂/手腕/腰部自由度严格零噪声以稳住夹持；Test 10 验证通过。
-  - 全量测试 `py_compile 16/16` + V2.0 `4/4` + Unified `3/3` + V2.2 **`10/10` PASS**；已从 `model_500.pt` 无缝热重启 GPU 3（`POLICY_BATCH_SIZE=1536`），`iter 520/3001` 吞吐 `2143 FPS`、显存 `26.6 GB` 稳定推进中。
+  - 全量测试 `py_compile 16/16` + V2.0 `4/4` + Unified `3/3` + V2.2 **`10/10` PASS**；已从 `model_500.pt` 无缝热重启 GPU 3（`POLICY_BATCH_SIZE=1536`），`iter 660/3001` 稳步推进中。
+- [x] **195-D 全链路工程审计修复 + 5 项机器人本体硬件 Sim2Real DR + GPU 2 主力版启动**
+  - 修复 4 项工程漏点：① `train.py` 新增 `--robot_sim2real_dr`（挂载 `add_joint_default_pos ±0.01 rad`、`base_com torso ±5cm`、`robot_mass 0.92–1.08×`、`robot_pd_gains 0.88–1.12×`、`robot_joint_friction_armature`，并自动注入 `xi[:,5:34]` 与 `xi[:,34:37]`）；② 修复 `play.py` 在 `use_act_delay=True` 时 `done_env.any()` 导致 `_infer_action` 双倍推进 `hist_states/depth_ring` 的隐藏 Bug；③ 修复 `deploy_g1_onboard.py` 与 `generator_numpy_runtime.py` 中 3 通道深度 `(1, 3, 58, 87)` 硬编码；④ `test_v22_p0_p1_architecture.py` 新增 Test 11（**11/11 PASS**）。
+  - GPU 2 真 IsaacLab 2 轮冒烟通过（`890-D obs` 误差 `3e-6`、`rew_p95=0.0093`），并正式在 **GPU 2** 启动 `svm_v22_195d_sim2real`（`zxm_svm_v22_sim2real`, `NUM_ENVS=3072`, `ROBOT_SIM2REAL_DR=1`），实测 `3072/3072 envs obs_diff=2.3e-5`、`max|jpos_off|=0.0100 rad`、`max|torso_com|=5.06 cm`、`obj_mass=[0.53, 4.00]×`，已平稳跨过 `iter 32` 进入 BPTT（进程显存 `19.5 GB`，GPU 2 余量 `15.7 GB`）。
+- [x] **PASSAGE 范式 4 步 Flow Matching（C1）+ 冻结 Tracker ReinFlow PPO（C2）实现与 GPU 6 抢跑启动**
+  - 升级 `generator.py`、`transformer_for_action_diffusion.py`、`sugar_il_wrapper.py`、`export_onboard_models.py`、`generator_numpy_runtime.py`、`deploy_g1_onboard.py` 支持 **4 步 Rectified Flow Matching + Flow RTC (`inpaint`/`vjp`) + float32 ONNX/NumPy 推理**（保留旧 16 步 DDIM 100% 兼容）。
+  - 新增 `source/sugar_il/sugar_il/rl/{reinflow_ppo.py, frozen_tracker_env.py}`、`scripts/sugar_il/train_generator_rl.py`、`scripts/server/train_generator_rl_passage.sh` 与 `tests/test_passage_flow_reinflow.py`（**6/6 PASS**：`logp_diff=0.00e+00`、Flow RTC 接缝 `0.00e+00`、零部署开销导出）。
+  - 在 GPU 4（安全停掉已存 `model_2000_depth_tracker.pt` 的 V2.1 后）通过真 IsaacLab 冻结 Tracker ReinFlow PPO 2 轮冒烟（`kl=0.0002–0.0004`，50% 主动推箱扰动 + 全量本体 DR）及 Step D2 ONNX/NumPy 导出对齐（**`1.43e-06`**）。
+  - 在 **GPU 6** 正式启动 `svm_passage_v21_gpu6`（`zxm_svm_passage_v21`，使用 `V2.1 model_2000_depth_tracker.pt` 全自动串行跑 `Step B Rollout → Step C1 4-Step Flow (401 ep) → Step C2 冻结 Tracker ReinFlow PPO (200 iter, 192 envs, 45% 推箱扰动) → Step D1/D2`）。
 
 ---
 
-## 三、 双版本实时训练对照与待办清单（2026-12-30 21:36）
+## 三、 三卡实时训练对照与待办清单（2026-12-30 23:31）
 
-| 指标 | 旧版 **V2.1** (`183-D`, `feat/svm-e2e-depth-v2`) | 新版 **V2.2+** (`195-D`, `feat/svm-e2e-195D`) |
-| :--- | :--- | :--- |
-| **GPU / `tmux` 会话 / 进程名** | GPU 4 / `svm_v21_183d` / `zxm_svm_v21_183d` | GPU 3 / `svm_v22_195d` / `zxm_svm_v22_195d` |
-| **显存占用 / 该卡剩余** | `29.2 GB` / 剩 `19.9 GB` (`NUM_ENVS=4096`) | `26.6 GB` / 剩 `21.9 GB` (`NUM_ENVS=3072, PB=1536`) |
-| **当前进度** | **`1840 / 3001`（61.3%）**（已存 `500/1000/1500`） | **`520 / 3001`（17.3%）**（已存 `500`，全护栏生效中） |
-| **世界模型精度** | `wm_pos=1.4 mm`, `wm_obj=1.8 mm` | **`wm_pos=2.0 mm`, `wm_obj=0.6 mm`**（含宽负载+偏心 DR） |
-| **特权 / 深度成功率** | **`t0_succ=0.97–1.00`** / `depth_succ=0.65` | 刚切入 3 帧深度分支 (`depth_succ=0.08`, `v_loss=0.0229`, `lbc=0.2556`) |
-| **Step A 剩余预计耗时** | ~11.5 小时（随后自动跑 Step B → C → D） | ~24 小时（随后自动跑 Step B → C → D1 Async-3 → D2） |
+| 指标 | **GPU 2（主力终极版）**<br>V2.2+ `195-D` + 全量本体 DR | **GPU 3（基础对照组）**<br>V2.2+ `195-D`（无本体 DR） | **GPU 6（PASSAGE RL 抢跑验证）**<br>V2.1 `m2000` + 4步Flow + ReinFlow PPO |
+| :--- | :--- | :--- | :--- |
+| **`tmux` 会话 / 进程名** | `svm_v22_195d_sim2real` / `zxm_svm_v22_sim2real` | `svm_v22_195d` / `zxm_svm_v22_195d` | `svm_passage_v21_gpu6` / `zxm_svm_passage_v21` |
+| **当前阶段与进度** | Step A **`iter 60+ / 3001`** (`wm_pos=2.2mm`, `t0_succ=0.07`) | Step A **`iter 660+ / 3001`** (`t0_succ=0.74`, `wm_pos=1.9mm`) | Step B Rollout → C1 Flow (401 ep) → C2 PPO (200 iter) → D1/D2 |
+| **进程显存 / 配置** | `19.5 GB` (`3072 envs, PB=1536, ROBOT_SIM2REAL_DR=1`) | `26.7 GB` (`3072 envs, PB=1536`) | `Rollout 512 / C2 192 envs`（GPU 6 空闲 `29.2 GB` 充裕） |
+| **预计完成** | Step A 后天凌晨 `~04:30`（随后接 PASSAGE C1+C2） | Step A 明晚 `~23:30`（明早 `~10:30` 出 `model_1500`） | **明早 `~04:00`** 完成全流程（约 `4–4.5` 小时） |
 
-- [ ] **持续监控 GPU 4（V2.1 `183-D`）与 GPU 3（V2.2 `195-D`）完成 Step A → B → C → D**
-  - 重点观测 V2.2 在 `iter 450` 切入 3 帧深度分支及 `iter 2000 → 3000` 二段退火后的 `depth_succ` 提升与 `L_sym / aux_load` 收敛。
-- [ ] **四代同场 500 Hz MuJoCo 扰动 & 宽负载闭环对比评测**
-  - 对比原版 `v6.0`、V2.0、V2.1 (`183-D`) 与 V2.2 (`195-D`) 在 `S1–S8`、`D0–D4` 推箱扰动、`[0.4, 3.0] kg` 重箱/偏心负载、以及 `gen_async_delay=3` 下 `rtc_mode=off/inpaint/vjp` 的端到端成功率、双掌触箱时差与放箱精度。
-- [ ] **Jetson Orin NX 板端 ONNX / TensorRT 8.5 打包交付**
-  - 导出最终 3 帧 `depth_tracker_58x87.onnx` + `depth_gen_obs_encoder.onnx` + `generator_denoiser_step.onnx`，配合 `rtc_mode="inpaint"` + `rtc_delay_50hz=3` 部署上机实测。
+- [ ] **验收 GPU 6 PASSAGE RL 闭环推箱效果（预计明早 `~04:00` 产出）**：使用 `eval_box_disturbance_video.py` 对比纯监督 C1 Flow vs 冻结 Tracker ReinFlow PPO C2 在 `D0–D4` 接近期动态推箱/偏航扰动下的重规划成功率并录屏对比。
+- [ ] **待 GPU 2 / GPU 3 完成 Step A 195-D Tracker 后启动正式版 PASSAGE C1+C2**：使用 `train_generator_rl_passage.sh full` 产出最终 `195-D + 全量 Sim2Real DR + 4 步 Flow ReinFlow PPO` 上机部署模型。
+- [ ] **Jetson Orin NX 板端 ONNX / TensorRT 8.5 打包交付**：导出 3 帧 `depth_tracker_58x87.onnx` + 4 步 Flow `depth_gen_obs_encoder.onnx` / `generator_denoiser_step.onnx`（~12 ms 推理，1 步异步 RTC），部署至 G1 实机测试。
 
 ---
 
@@ -115,3 +118,4 @@
 | 12-29 21:55 | V2.0 搬运肘部外翻且箱体偏高远、躯干前倾 `+3.0°`、`+15%` 大箱腿部余量偏紧；Step C 启动报 `source/sugar_il/train.py` 不存在 | 重定向零空间 `sh_r=±25°` 过外展、未设躯干微后仰与下蹲大退距；脚本 Step C 路径少一层目录 | 升级 **V2.1-rev3** 贴腹低肘微后仰数据（86,980 帧 **0 碰腿/0 碰胸腹**、`+15%` 大箱搬运零碰腿、`|wrist_pitch| ≤ 1.65°`、总 `comX=+4.28 cm`）并修复 `scripts/sugar_il/train.py` 路径；GPU 4 跑至 `iter 1630/3001` (`t0_succ=0.98`, `depth_succ=0.43–0.78`) |
 | 12-30 15:40 | `networks.py` 在 TorchScript 导出时触发 `TracerWarning`；V2.2 `195-D` 在 `z ∈ [0.50, 0.78] m` 仍缺骨盆/大腿 SDF 探针；GPU 3 首次冷编译耗时 `404.9 s` | ① `depth_img.shape[1]==1` 在 trace 期间动态分支；② 15 球未覆盖骨盆前壳与大腿前侧；③ 195-D + 3072 envs 首次 Inductor/Triton 自动调优 | ① 加 `not torch.jit.is_tracing()` 保护实现 `0.00e+00` 零警告 JIT/ONNX 导出；② 扩展为 **18 球 `195-D` 全包络 SDF**；③ `iter 1+` 进入稳态 `FPS≈7000 / 2100`，BPTT 显存稳控 `22.0 GB` |
 | 12-30 21:20 | V2.1 `iter 1500` 出现大后仰 `-15.7°` + 拉直手臂 `elb=+100.4°` 偷懒解；无符号 3D 双腿距离在深度交叉时出现反向逃逸鞍点（`g_lhr=-42.79`） | ① 原高斯跟踪核在大偏离处梯度趋零；② 腿部越过骨盆中线 `dy < 0` 后，增大无符号 3D 距离反而把双腿推向更深交叉 | ① 新增非饱和 Pseudo-Huber 上肢/躯干姿态保真 + 双肘位置追踪（`56.4×` 惩罚对比）；② 双腿屏障改用骨盆系 $+Y$ 连续有符号延拓（`g_lhr=+187.23, g_rhr=-187.23` 完美对称，V2.1 真轨 `0.00%` 误报）+ 纯 12-DoF 腿部重参数化想象噪声；10/10 全测通过并从 `model_500.pt` 热重启 GPU 3（`iter 520`, `2143 FPS`, `26.6 GB`） |
+| 12-30 23:18 | ① `unified_depth` 缺 5 项机器人本体硬件 DR；② `play.py` 延迟分支双倍推进历史/深度队列；③ `deploy_g1_onboard.py` / ORT 硬编码 1 通道深度；④ `ReinFlow` 训练期 `obs_encoder` 内 `Dropout(0.1)` 引发 PPO `logp` 偏移 `0.0075` | ① Refiner 基类未挂 Tracker 5 项本体事件；② `done_env.any()` 内误重调 `_infer_action`；③ 未读取 `meta["depth_in_channels"]`；④ PPO `act()` 与 `evaluate_chain()` 间 Dropout 掩码不同步 | ① 新增 `--robot_sim2real_dr`（GPU 2 实测 `obs_diff=2.3e-5`）；② `play.py` 改 `just_reset_delay` 单步重置；③ 全链适配 `1/3` 通道；④ `ReinFlowActorCritic` 强制锁定 `Dropout` 为 `eval`（`logp_diff=0.00e+00`），GPU 4 真 IsaacLab 冒烟 + ONNX/NumPy 导出误差 **`1.43e-06`** |

@@ -88,4 +88,7 @@
 ### 2. GPU 3 正式训练与热重启实跑基线（`svm_v22_195d`）
 - **配置**：`GPU 3`、`NUM_ENVS=3072`、`WM_BATCH_SIZE=2048`、`POLICY_BATCH_SIZE=1536`、`OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v22_195d`、`MOTION_DIR=data/CarryBoxUnified_V21_AbdomenCarry`；
 - **全套 V2.2+ 开关生效**：`--box_sdf_probes 18 --upper_posture_weight 1.0 --elbow_pos_weight 20.0 --leg_clearance_weight 2.5 --leg_clearance_margin 0.05 --imag_loco_noise_std 0.025 --auto_resume`；
-- **实时进展（12-30 21:36，`iter 520/3001`）**：从 `model_500.pt` 无缝续训后 3 帧深度分支与三大控制护栏全部在线生效，吞吐 **`2143–2172 FPS`**（零性能退化），`wm_pos=2.0 mm`、`wm_obj=0.6 mm`、`v_loss` 从 `0.0504` 降至 **`0.0229`**、`lbc=0.2556`、`depth_succ` 已起步至 `0.08`，显存稳控 **`26.6 GB`**（GPU 3 余量 `21.9 GB`）。
+- **实时进展（12-30 23:31）**：
+  - **GPU 3（V2.2+ `195-D` 基础版）**：已稳步推进至 `iter 660+/3001`（`iter 640 t0_succ=0.74`, `wm_pos=1.9 mm`, `wm_obj=0.6 mm`, `26.7 GB`）。
+  - **GPU 2（V2.2+ `195-D` + 全量 5 项本体硬件 Sim2Real DR 主力版）**：补齐 `--robot_sim2real_dr`（关节零偏 `±0.01 rad`、躯干 CoM `±5 cm`、整机质量 `0.92–1.08×`、PD 刚度阻尼 `0.88–1.12×`、关节摩擦/转子惯量）及 `play.py`/`deploy_g1_onboard.py` 审计修复（Test 11 PASS），已启动 `svm_v22_195d_sim2real` 并平稳进入 BPTT（`iter 60+`, `3072/3072 obs_diff=2.3e-5`, `wm_pos=2.2 mm`, `19.5 GB`）。
+  - **PASSAGE 范式高层 Generator 升级（4 步 Flow Matching C1 + 冻结 Tracker ReinFlow PPO C2）**：完成 `generator.py` Flow Matching + Flow RTC、`source/sugar_il/sugar_il/rl/{reinflow_ppo.py, frozen_tracker_env.py}`、`scripts/sugar_il/train_generator_rl.py` 与 `scripts/server/train_generator_rl_passage.sh`；6/6 单测全过（`logp_diff=0.00e+00`），GPU 4 真 IsaacLab 冒烟 + ONNX/NumPy 导出最大误差 **`1.43e-06`**，并已在 **GPU 6** 抢跑启动 `svm_passage_v21_gpu6`（基于 `V2.1 model_2000_depth_tracker.pt` 跑完 `Step B → C1 → C2 → D1/D2`）。

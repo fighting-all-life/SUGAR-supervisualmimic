@@ -1143,6 +1143,173 @@ def test_10_v22_lower_body_only_imagination_noise():
     )
 
 
+# -----------------------------------------------------------------------------
+# Test 11 (V2.2 End-to-End Audit Fixes: Sim2Real DR xi Parity + 3-Ch Onboard Deploy + Play Delay Single-Step)
+# -----------------------------------------------------------------------------
+
+def test_11_v22_sim2real_dr_onboard_3ch_and_play_delay_audit():
+    """Verify audit fixes:
+    1) `sync_from_isaaclab_robot` preserves `default_joint_pos_nominal` (zero double-offset under `add_joint_default_pos`),
+       and `SugarEnvBridge.extract_xi` recovers exact `xi[:, 5:34]` & `xi[:, 34:37]`.
+    2) `deploy_g1_onboard.build_inference_backends` + `load_onnxruntime_depth_tracker_fn` support 3-ch `(1, 3, 58, 87)`
+       V2.2 depth trackers seamlessly (both JIT & ONNX when installed).
+    3) `scripts/supermimic/play.py` never calls `_infer_action` inside `done_env` reset (no double-step of `depth_ring`).
+    """
+    import json
+    from scripts.sim2real.deploy_g1_onboard import build_inference_backends
+    from scripts.sim2sim.export_policy_onnx import export_supermimic_onnx
+    from sugar_rl.supermimic.urdf_kinematics import build_g1_actuator_params
+
+    torch.manual_seed(111)
+    fk, task = _build_fk_and_task(history_len=16)
+    N = 16
+    nom_q = fk.default_joint_pos.clone()
+    j_off = (torch.rand((N, 29)) * 2.0 - 1.0) * 0.01  # +-0.01 rad startup offset
+    rand_q_def = nom_q.unsqueeze(0) + j_off
+    torso_idx = 1  # mock body index for torso_link
+    nom_coms = torch.zeros((N, 2, 7), dtype=torch.float32)
+    nom_coms[:, torso_idx, :3] = torch.tensor([0.01, 0.0, 0.12])
+    t_off = torch.stack(
+        [
+            torch.linspace(-0.025, 0.025, N),
+            torch.linspace(-0.05, 0.05, N),
+            torch.linspace(-0.05, 0.05, N),
+        ],
+        dim=-1,
+    )
+    rand_coms = nom_coms.clone()
+    rand_coms[:, torso_idx, :3] += t_off
+
+    mock_robot = SimpleNamespace(
+        joint_names=list(fk.env_joint_names),
+        body_names=["pelvis", "torso_link"],
+        data=SimpleNamespace(
+            default_joint_pos=rand_q_def,
+            default_joint_pos_nominal=nom_q.clone(),
+            soft_joint_pos_limits=torch.stack([fk.soft_joint_lower, fk.soft_joint_upper], dim=-1).unsqueeze(0).expand(N, -1, -1),
+            default_com=nom_coms,
+        ),
+        root_physx_view=SimpleNamespace(
+            get_coms=lambda: rand_coms,
+            get_material_properties=lambda: torch.full((N, 2, 3), 1.0),
+        ),
+    )
+    mock_obj = SimpleNamespace(
+        data=SimpleNamespace(default_mass=torch.full((N, 1), 0.75)),
+        root_physx_view=SimpleNamespace(
+            get_masses=lambda: torch.linspace(0.4, 3.0, N).unsqueeze(-1),
+            get_material_properties=lambda: torch.full((N, 1, 3), 0.8),
+        ),
+    )
+
+    fk.sync_from_isaaclab_robot(mock_robot)
+    # Nominal default_joint_pos MUST NOT be contaminated by env-0's random offset!
+    assert float((fk.default_joint_pos - nom_q).abs().max().item()) < 1e-7
+    mock_bridge = SimpleNamespace(
+        num_envs=N,
+        device=torch.device("cpu"),
+        robot=mock_robot,
+        obj=mock_obj,
+        _use_delay_xi=True,
+    )
+    xi = SugarEnvBridge.extract_xi(mock_bridge)
+    assert xi.shape == (N, 38)
+    assert float((xi[:, 5:34] - j_off).abs().max().item()) < 1e-6
+    assert float((xi[:, 34:37] - t_off).abs().max().item()) < 1e-6
+    # effective_default_joint_pos(xi) MUST recover exact per-env randomized default_joint_pos!
+    eff_q = task.effective_default_joint_pos(xi)
+    assert float((eff_q - rand_q_def).abs().max().item()) < 1e-6
+
+    # 2. Export 3-ch V2.2 StandaloneDepthTrackerPolicy -> verify `deploy_g1_onboard.build_inference_backends` warmup!
+    pol = MultiEncoderDepthPolicy(
+        history_len=16,
+        depth_in_channels=3,
+        depth_stack_stride=4,
+        anchor_hidden_dims=(64, 32),
+        depth_hidden_dims=(64, 32),
+        dec_hidden_dims=(64, 32),
+        joint_names=fk.env_joint_names,
+    )
+    sd_export = pol.export_depth_tracker_state_dict()
+    with tempfile.TemporaryDirectory() as tmpd:
+        tmp_p = Path(tmpd)
+        ckpt_p = tmp_p / "v22_3ch_tracker.pt"
+        torch.save(
+            {
+                "format": "supervisualmimic_depth_tracker_v4",
+                "policy_arch": "depth_tracker",
+                "joint_names": list(fk.env_joint_names),
+                "cmd_dim": 36,
+                "history_len": 16,
+                "obs_dim": 36 + 16 * PROPRIO_STEP_DIM,
+                "action_dim": 29,
+                "depth_shape": (58, 87),
+                "depth_in_channels": 3,
+                "depth_stack_stride": 4,
+                "depth_feat_dim": 128,
+                "latent_dim": 32,
+                "depth_hidden_dims": (64, 32),
+                "dec_hidden_dims": (64, 32),
+                "use_ref_residual": False,
+                "legs_use_residual": False,
+                "policy_state_dict": sd_export,
+            },
+            ckpt_p,
+        )
+        export_dir = tmp_p / "export_3ch"
+        export_dir.mkdir(parents=True, exist_ok=True)
+        export_supermimic_onnx(ckpt_p, export_dir / "depth_tracker_58x87.onnx", allow_torchscript_fallback=True)
+        ap = build_g1_actuator_params(fk.env_joint_names, soft_limit_factor=0.90, device="cpu")
+        meta = {
+            "ckpt_source": str(ckpt_p),
+            "policy_arch": "depth_tracker",
+            "history_len": 16,
+            "depth_in_channels": 3,
+            "depth_shape": [3, 58, 87],
+            "depth_stack_stride": 4,
+            "soft_limit_factor": 0.90,
+            "joint_names": list(fk.env_joint_names),
+            "default_joint_pos": ap.default_joint_pos.tolist(),
+            "action_scale": ap.action_scale.tolist(),
+            "kp": ap.stiffness.tolist(),
+            "kd": ap.damping.tolist(),
+            "effort_limit": ap.effort_limit.tolist(),
+            "soft_lower": ap.soft_lower.tolist(),
+            "soft_upper": ap.soft_upper.tolist(),
+        }
+        (export_dir / "tracker_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        out_meta, trk_fn, _, _ = build_inference_backends(
+            export_dir,
+            tracker_ckpt=None,
+            generator_ckpt=None,
+            enable_generator=False,
+            soft_limit_factor=0.90,
+            perception_mode="e2e_depth",
+        )
+        assert int(out_meta["depth_in_channels"]) == 3
+        act3 = trk_fn(
+            np.zeros((1, 3, 58, 87), dtype=np.float32),
+            np.zeros((1, 36), dtype=np.float32),
+            np.zeros((1, 16 * 93), dtype=np.float32),
+        )
+        assert act3.shape == (29,) and np.isfinite(act3).all()
+
+    # 3. Verify `play.py` never double-calls `_infer_action` inside `done_env` branch & `train.py` exposes `--robot_sim2real_dr`
+    repo_root = Path(__file__).resolve().parents[1]
+    play_src = (repo_root / "scripts" / "supermimic" / "play.py").read_text(encoding="utf-8")
+    assert play_src.count("_infer_action(") == 2, (
+        f"Expected exactly 2 occurrences of `_infer_action(` in play.py (def + 1 loop call), found {play_src.count('_infer_action(')}"
+    )
+    assert "just_reset_delay" in play_src
+    train_src = (repo_root / "scripts" / "supermimic" / "train.py").read_text(encoding="utf-8")
+    assert "--robot_sim2real_dr" in train_src and "randomize_g1_joint_friction_and_armature" in train_src
+
+    print(
+        "[PASS] Test 11 (V2.2 Audit Fixes): robot_sim2real_dr xi parity exact, "
+        "deploy_g1_onboard+ORT 3-ch (1,3,58,87) verified, play.py single-step delay reset verified"
+    )
+
+
 if __name__ == "__main__":
     test_1_p0_anchor_annealing_schedule()
     test_2_p0_temporal_depth_stack_and_export()
@@ -1154,4 +1321,5 @@ if __name__ == "__main__":
     test_8_v22_upper_posture_and_elbow_fidelity()
     test_9_v22_leg_self_collision_barrier()
     test_10_v22_lower_body_only_imagination_noise()
-    print("\nALL 10 V2.2 (P0 + P1 + 195-D + POSTURE + LEG BARRIER + LOCO NOISE) TESTS PASSED!")
+    test_11_v22_sim2real_dr_onboard_3ch_and_play_delay_audit()
+    print("\nALL 11 V2.2 (P0 + P1 + 195-D + POSTURE + LEG BARRIER + LOCO NOISE + AUDIT FIXES) TESTS PASSED!")

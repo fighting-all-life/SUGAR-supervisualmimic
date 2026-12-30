@@ -221,6 +221,7 @@ def export_onboard_bundle(
         c_img = max(1, int(getattr(trk_bundle.policy, "depth_in_channels", 1)))
         trk_meta["history_len"] = int(trk_bundle.policy.history_len)
         trk_meta["proprio_dim"] = int(trk_bundle.policy.proprio_dim)
+        trk_meta["depth_in_channels"] = c_img
         trk_meta["depth_shape"] = [c_img, int(trk_bundle.policy.depth_shape[0]), int(trk_bundle.policy.depth_shape[1])]
         trk_meta["depth_stack_stride"] = int(getattr(trk_bundle.policy, "depth_stack_stride", 4))
         trk_meta["camera_policy_cfg"] = dict(DEFAULT_G1_POLICY_CAMERA)
@@ -231,6 +232,8 @@ def export_onboard_bundle(
     gen_wrap = GeneratorWrapper.load(str(generator_ckpt), device="cpu")
     pol = gen_wrap.policy.float().eval()
     gen_use_depth = bool(getattr(gen_wrap, "use_depth", False) or getattr(pol, "use_depth", False))
+    gen_mode = str(getattr(pol, "gen_mode", "diffusion"))
+    flow_time_scale = float(getattr(pol, "flow_time_scale", 100.0))
     sched_cfg = gen_wrap.cfg.policy.noise_scheduler
 
     npz_dict: dict[str, Any] = {
@@ -240,6 +243,8 @@ def export_onboard_bundle(
         "action_dim": np.int64(pol.action_dim),
         "downsample_rate": np.int64(DOWNSAMPLE_RATE),
         "num_inference_steps": np.int64(pol.num_inference_steps),
+        "gen_mode": np.array(gen_mode),
+        "flow_time_scale": np.float32(flow_time_scale),
         "use_last_action": np.bool_(gen_wrap.use_last_action),
         "use_target": np.bool_(gen_wrap.use_target),
         "use_proprio": np.bool_(gen_wrap.use_proprio),
@@ -250,6 +255,7 @@ def export_onboard_bundle(
         "beta_end": np.float32(sched_cfg.beta_end),
         "beta_schedule": np.array(str(sched_cfg.beta_schedule)),
         "clip_sample": np.bool_(sched_cfg.clip_sample),
+        "clip_sample_range": np.float32(sched_cfg.get("clip_sample_range", 1.0)),
         "set_alpha_to_one": np.bool_(sched_cfg.get("set_alpha_to_one", True)),
         "steps_offset": np.int64(sched_cfg.get("steps_offset", 0)),
         "prediction_type": np.array(str(sched_cfg.prediction_type)),
@@ -296,7 +302,11 @@ def export_onboard_bundle(
     with torch.no_grad():
         dummy_cond = enc_wrap(*enc_dummy_inputs)
     dummy_sample = torch.randn(1, int(pol.action_horizon), int(pol.action_dim), dtype=torch.float32)
-    dummy_t = torch.tensor([45], dtype=torch.long)
+    dummy_t = (
+        torch.tensor([25.0], dtype=torch.float32)
+        if gen_mode == "flow_matching"
+        else torch.tensor([45], dtype=torch.long)
+    )
 
     # Always save TorchScript JIT graphs + ONNX (when `onnx` package is installed)
     enc_jit_p = out_p / f"{enc_stem}.jit.pt"
@@ -444,13 +454,18 @@ def verify_generator_numpy_parity(
         nobs = gen_wrap.policy.normalizer.normalize(obs_dict)
     cond_pt = gen_wrap.policy.obs_encoder(nobs, training=False)
 
-    sched = gen_wrap.policy.noise_scheduler
-    sched.set_timesteps(gen_wrap.policy.num_inference_steps)
-    traj_pt = torch.from_numpy(init_noise.copy())
-    for t in sched.timesteps:
-        t_gpu = t.view(1).long()
-        eps_pt, _ = gen_wrap.policy.model(traj_pt, t_gpu, cond=cond_pt, training=False, gen_attn_map=False)
-        traj_pt = sched.step(eps_pt, t, traj_pt).prev_sample
+    if getattr(gen_wrap.policy, "gen_mode", "diffusion") == "flow_matching":
+        traj_pt, _ = gen_wrap.policy._conditional_sample_flow(
+            cond_pt, gen_attn_map=False, initial_noise=torch.from_numpy(init_noise.copy())
+        )
+    else:
+        sched = gen_wrap.policy.noise_scheduler
+        sched.set_timesteps(gen_wrap.policy.num_inference_steps)
+        traj_pt = torch.from_numpy(init_noise.copy())
+        for t in sched.timesteps:
+            t_gpu = t.view(1).long()
+            eps_pt, _ = gen_wrap.policy.model(traj_pt, t_gpu, cond=cond_pt, training=False, gen_attn_map=False)
+            traj_pt = sched.step(eps_pt, t, traj_pt).prev_sample
     act_unnorm_pt = gen_wrap.policy.normalizer["action"].unnormalize(traj_pt)
     out_pt = gen_wrap._parse_action(act_unnorm_pt).numpy()
 

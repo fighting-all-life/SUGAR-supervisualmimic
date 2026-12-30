@@ -393,7 +393,8 @@ class TransformerForActionDiffusion(ModuleAttrMixin):
         timesteps = timestep   # (B,)
         if not torch.is_tensor(timesteps):
             # TODO: this requires sync between CPU and GPU. So try to pass timesteps as tensors if you can
-            timesteps = torch.tensor([timesteps], dtype=torch.long, device=sample.device)
+            t_dtype = torch.float32 if isinstance(timesteps, float) else torch.long
+            timesteps = torch.tensor([timesteps], dtype=t_dtype, device=sample.device)
         elif torch.is_tensor(timesteps) and len(timesteps.shape) == 0:
             timesteps = timesteps[None].to(sample.device)
         # broadcast to batch dimension in a way that's compatible with ONNX/Core ML

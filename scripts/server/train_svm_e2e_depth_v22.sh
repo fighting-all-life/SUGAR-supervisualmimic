@@ -42,12 +42,17 @@ MAX_ITERS="${MAX_ITERS:-3001}"
 GEN_EPOCHS="${GEN_EPOCHS:-601}"
 RTC_MODE="${RTC_MODE:-inpaint}"
 GEN_ASYNC_DELAY="${GEN_ASYNC_DELAY:-3}"
+ROBOT_SIM2REAL_DR="${ROBOT_SIM2REAL_DR:-0}"
 PYTHON_BIN="${PYTHON_BIN:-${WS_ROOT}/bin/zxm_svm_v22_195d}"
 
 run_stage1() {
+  local extra_dr_args=()
+  if [[ "${ROBOT_SIM2REAL_DR}" == "1" ]]; then
+    extra_dr_args+=(--robot_sim2real_dr)
+  fi
   echo "================================================================"
   echo "[V2.2 Step A] Unified 195-D (18-Probe Full Front Envelope) Depth Tracker (GPU ${GPU_ID})"
-  echo "  motion_folder=${MOTION_DIR} | num_envs=${NUM_ENVS} | max_iterations=${MAX_ITERS}"
+  echo "  motion_folder=${MOTION_DIR} | num_envs=${NUM_ENVS} | max_iterations=${MAX_ITERS} | robot_sim2real_dr=${ROBOT_SIM2REAL_DR}"
   echo "  log_dir=${UNIFIED_DIR}"
   echo "================================================================"
   mkdir -p "${UNIFIED_DIR}"
@@ -114,6 +119,7 @@ run_stage1() {
     --save_interval 500 \
     --compile \
     --auto_resume \
+    "${extra_dr_args[@]}" \
     --headless
 }
 

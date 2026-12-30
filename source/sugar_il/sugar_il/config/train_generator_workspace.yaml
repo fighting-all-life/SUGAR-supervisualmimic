@@ -67,6 +67,8 @@ policy:
   last_action_noise_std: 0.0
   vel_loss_weight: 0.0
   acc_loss_weight: 0.0
+  gen_mode: "diffusion"
+  flow_time_scale: 100.0
   start_ckpt_path: null
 
 

@@ -206,18 +206,33 @@ flowchart TB
    CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_v2_stabilization_and_rtc.py
    CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_unified_depth_policy.py
    ```
-2. **V2.2 `195-D` 全流程一键训练（18 球全包络 SDF + 3 帧深度 + 二段退火 + D435i 视差镜像 + `[0.4, 3.0] kg / ±4 cm CoM` + 姿态保真 + 双腿自碰撞屏障 + 纯腿部想象噪声 + Async-3 RTC）**：
+2. **V2.2 `195-D` + 全量本体 Sim2Real DR Step A 训练（18 球全包络 SDF + 3 帧深度 + 二段退火 + D435i 视差镜像 + `[0.4, 3.0] kg / ±4 cm CoM` + 5 项本体硬件 DR + 三大 BPTT 控制护栏）**：
    ```bash
-   tmux new-session -d -s svm_v22_195d \
+   tmux new-session -d -s svm_v22_195d_sim2real \
      "cd /home/airsea/users/zhangxingming/sugar-supervisualmimic/fusion && \
       PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-      PYTHON_BIN=/home/airsea/users/zhangxingming/sugar-supervisualmimic/bin/zxm_svm_v22_195d \
-      OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v22_195d \
+      PYTHON_BIN=/home/airsea/users/zhangxingming/sugar-supervisualmimic/bin/zxm_svm_v22_sim2real \
+      OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v22_195d_sim2real \
+      ROBOT_SIM2REAL_DR=1 \
       NUM_ENVS=3072 WM_BATCH_SIZE=2048 POLICY_BATCH_SIZE=1536 RTC_MODE=inpaint GEN_ASYNC_DELAY=3 \
-      bash scripts/server/train_svm_e2e_depth_v22.sh all 3 \
-      2>&1 | tee -a /home/airsea/users/zhangxingming/sugar-supervisualmimic/train_v22_195d_gpu3.log"
+      bash scripts/server/train_svm_e2e_depth_v22.sh all 2 \
+      2>&1 | tee -a /home/airsea/users/zhangxingming/sugar-supervisualmimic/train_v22_195d_sim2real_gpu2.log"
    ```
-   > 48 GB 单卡独占时可用 `NUM_ENVS=4096, POLICY_BATCH_SIZE=2048`；与他任务共卡时推荐 `NUM_ENVS=3072, POLICY_BATCH_SIZE=1536`（实测 BPTT 3 帧深度全开后峰值显存稳控在 **`26.6 GB`**，余量 `21.9 GB` 杜绝 OOM）。详细设计见 [docs/v22_p0_p1_195d_upgrade_plan.md](v22_p0_p1_195d_upgrade_plan.md)。
+3. **PASSAGE 范式高层 Generator 训练（Step B Rollout → Step C1 4 步 Flow Matching 监督预训练 → Step C2 冻结 Tracker ReinFlow PPO 闭环后训练 → Step D1/D2 500 Hz 评测与 ONNX 导出）**：
+   ```bash
+   # 先运行 PASSAGE 6/6 单元测试
+   CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_passage_flow_reinflow.py
+
+   # 一键全流程（从已训好的 depth_tracker_latest.pt 出发，支持 stage: rollout | c1 | c2 | eval | export | all | full）
+   tmux new-session -d -s svm_passage_rl \
+     "cd /home/airsea/users/zhangxingming/sugar-supervisualmimic/fusion && \
+      OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v22_195d_sim2real \
+      TRACKER_CKPT=outputs/CarryBox_svm_e2e_depth_v22_195d_sim2real/unified_depth/depth_tracker_latest.pt \
+      C1_EPOCHS=601 C2_NUM_ENVS=256 C2_ITERS=300 BOX_DISTURB_PROB=0.45 ROBOT_SIM2REAL_DR=1 \
+      bash scripts/server/train_generator_rl_passage.sh full <GPU_ID> \
+      2>&1 | tee -a /home/airsea/users/zhangxingming/sugar-supervisualmimic/train_passage_rl.log"
+   ```
+   > 48 GB 单卡独占时 Step A 可用 `NUM_ENVS=4096, POLICY_BATCH_SIZE=2048`；与他任务共卡时推荐 `NUM_ENVS=3072, POLICY_BATCH_SIZE=1536`（峰值显存 `~26.5 GB`）；PASSAGE Step C2 用 `C2_NUM_ENVS=192..256`（峰值显存 `~11–16 GB`）。详细设计见 [docs/v22_p0_p1_195d_upgrade_plan.md](v22_p0_p1_195d_upgrade_plan.md)。
 
 ---
 

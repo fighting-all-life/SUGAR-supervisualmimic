@@ -683,12 +683,18 @@ def _load_onnxruntime_generator_fns(enc_onnx: Path, den_onnx: Path, use_depth: b
         def _encode(nobs_flat: np.ndarray) -> np.ndarray:
             return enc_sess.run(["cond"], {"nobs_flat": np.asarray(nobs_flat, dtype=np.float32)})[0]
 
+    ts_dtype = np.int64
+    for inp in den_sess.get_inputs():
+        if inp.name == "timestep" and "float" in str(inp.type).lower():
+            ts_dtype = np.float32
+            break
+
     def _denoise(sample: np.ndarray, timestep: np.ndarray, cond: np.ndarray) -> np.ndarray:
         return den_sess.run(
             ["eps_pred"],
             {
                 "sample": np.asarray(sample, dtype=np.float32),
-                "timestep": np.asarray(timestep, dtype=np.int64),
+                "timestep": np.asarray(timestep, dtype=ts_dtype),
                 "cond": np.asarray(cond, dtype=np.float32),
             },
         )[0]
@@ -716,9 +722,13 @@ def build_inference_backends(
 
         b = load_tracker_checkpoint(tracker_ckpt, device="cpu")
         ap = build_g1_actuator_params(b.joint_names, soft_limit_factor=float(soft_limit_factor), device="cpu")
+        c_img = max(1, int(getattr(b.policy, "depth_in_channels", 1)))
         meta = {
             "policy_arch": getattr(b.policy, "policy_arch", "enc_dec"),
             "history_len": int(getattr(b.policy, "history_len", 10 if is_e2e_depth else 5)),
+            "depth_in_channels": c_img,
+            "depth_shape": [c_img, 58, 87],
+            "depth_stack_stride": int(getattr(b.policy, "depth_stack_stride", 4)),
             "joint_names": b.joint_names,
             "default_joint_pos": b.default_joint_pos.tolist(),
             "action_scale": b.action_scale.tolist(),
@@ -732,6 +742,16 @@ def build_inference_backends(
         raise FileNotFoundError(f"Missing `{meta_path}` and no `--tracker_ckpt` specified.")
 
     history_len = int(meta.get("history_len", 10 if is_e2e_depth else 5))
+    depth_shape_meta = meta.get("depth_shape", [1, 58, 87])
+    depth_in_channels = max(
+        1,
+        int(
+            meta.get(
+                "depth_in_channels",
+                depth_shape_meta[0] if isinstance(depth_shape_meta, (list, tuple)) and len(depth_shape_meta) >= 3 else 1,
+            )
+        ),
+    )
     trk_stem = "depth_tracker_58x87" if is_e2e_depth else "tracker_510d"
     trk_eng = export_dir / f"{trk_stem}_fp16.engine"
     trk_onnx = export_dir / f"{trk_stem}.onnx"
@@ -742,7 +762,7 @@ def build_inference_backends(
         trt_trk = TensorRT85EngineWrapper(trk_eng)
         tracker_fn = lambda d, c, p: trt_trk.run(
             {
-                "depth_img": np.asarray(d, dtype=np.float32).reshape(1, 1, 58, 87),
+                "depth_img": np.asarray(d, dtype=np.float32).reshape(1, depth_in_channels, 58, 87),
                 "cmd_36": np.asarray(c, dtype=np.float32).reshape(1, 36),
                 "proprio_hist": np.asarray(p, dtype=np.float32).reshape(1, -1),
             }
@@ -763,7 +783,7 @@ def build_inference_backends(
         jit_trk = torch.jit.load(str(trk_jit), map_location="cpu").eval()
         if is_e2e_depth:
             tracker_fn = lambda d, c, p: jit_trk(
-                torch.as_tensor(d, dtype=torch.float32).view(1, 1, 58, 87),
+                torch.as_tensor(d, dtype=torch.float32).view(1, depth_in_channels, 58, 87),
                 torch.as_tensor(c, dtype=torch.float32).view(1, 36),
                 torch.as_tensor(p, dtype=torch.float32).view(1, -1),
             ).detach().cpu().numpy()[0]
@@ -780,7 +800,7 @@ def build_inference_backends(
         trk_b = load_tracker_checkpoint(ckpt_src, device="cpu")
         if is_e2e_depth:
             tracker_fn = lambda d, c, p: trk_b.policy.act_inference(
-                torch.as_tensor(d, dtype=torch.float32).view(1, 1, 58, 87),
+                torch.as_tensor(d, dtype=torch.float32).view(1, depth_in_channels, 58, 87),
                 torch.as_tensor(c, dtype=torch.float32).view(1, 36),
                 torch.as_tensor(p, dtype=torch.float32).view(1, -1),
             ).detach().cpu().numpy()[0]
@@ -844,7 +864,7 @@ def build_inference_backends(
                 encode_fn=enc_call,
                 denoise_step_fn=lambda s, t, c: jit_den(
                     torch.as_tensor(s, dtype=torch.float32),
-                    torch.as_tensor(t, dtype=torch.long),
+                    torch.as_tensor(t, dtype=torch.float32 if np.issubdtype(np.asarray(t).dtype, np.floating) else torch.long),
                     torch.as_tensor(c, dtype=torch.float32),
                 ).detach().cpu().numpy(),
             )
@@ -875,7 +895,7 @@ def build_inference_backends(
     for _ in range(2):
         if is_e2e_depth:
             action = tracker_fn(
-                np.zeros((1, 1, 58, 87), dtype=np.float32),
+                np.zeros((1, depth_in_channels, 58, 87), dtype=np.float32),
                 np.zeros((1, 36), dtype=np.float32),
                 np.zeros((1, history_len * 93), dtype=np.float32),
             )
@@ -1042,6 +1062,17 @@ def main() -> None:
         perception_mode=args.perception_mode,
     )
     history_len = int(meta.get("history_len", 10 if is_e2e_depth else 5))
+    depth_shape_meta = meta.get("depth_shape", [1, 58, 87])
+    depth_in_channels = max(
+        1,
+        int(
+            meta.get(
+                "depth_in_channels",
+                depth_shape_meta[0] if isinstance(depth_shape_meta, (list, tuple)) and len(depth_shape_meta) >= 3 else 1,
+            )
+        ),
+    )
+    depth_stack_stride = max(1, int(meta.get("depth_stack_stride", 4)))
 
     pol_names = list(meta["joint_names"])
     pol_to_sdk = build_joint_permutation(pol_names, G1_29DOF_SDK_JOINT_NAMES)
@@ -1116,6 +1147,8 @@ def main() -> None:
         rest_obj_z=box_rest_z,
         perception_mode=args.perception_mode,
         history_len=history_len,
+        depth_in_channels=depth_in_channels,
+        depth_stack_stride=depth_stack_stride,
     )
     runtime = PolicyRuntime(
         rt_cfg,

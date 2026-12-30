@@ -167,6 +167,10 @@ class NumpyDDIMGeneratorRuntime:
         self.use_proprio = bool(data["use_proprio"])
         self.use_depth = bool(data["use_depth"]) if "use_depth" in data.files else False
         self.supports_stand_start = bool(data["supports_stand_start"])
+        self.gen_mode = str(data["gen_mode"].item()) if "gen_mode" in data.files else "diffusion"
+        self.flow_time_scale = float(data["flow_time_scale"]) if "flow_time_scale" in data.files else 100.0
+        self.clip_sample = bool(data["clip_sample"])
+        self.clip_sample_range = float(data["clip_sample_range"]) if "clip_sample_range" in data.files else 1.0
 
         self.scales: dict[str, np.ndarray] = {}
         self.offsets: dict[str, np.ndarray] = {}
@@ -256,10 +260,21 @@ class NumpyDDIMGeneratorRuntime:
         else:
             traj = self._rng.standard_normal(size=(B, self.action_horizon, self.action_dim)).astype(np.float32)
 
-        for t in self.scheduler.timesteps:
-            t_arr = np.full((B,), int(t), dtype=np.int64)
-            eps_pred = self.denoise_step_fn(traj, t_arr, cond)
-            traj = self.scheduler.step(eps_pred, int(t), traj)
+        if self.gen_mode == "flow_matching":
+            K = max(1, int(self.num_inference_steps))
+            dt = np.float32(1.0 / float(K))
+            for k in range(K):
+                t_val = np.float32((float(k) / float(K)) * self.flow_time_scale)
+                t_arr = np.full((B,), t_val, dtype=np.float32)
+                v_pred = self.denoise_step_fn(traj, t_arr, cond)
+                traj = (traj + dt * v_pred).astype(np.float32)
+            if self.clip_sample:
+                traj = np.clip(traj, -self.clip_sample_range, self.clip_sample_range).astype(np.float32)
+        else:
+            for t in self.scheduler.timesteps:
+                t_arr = np.full((B,), int(t), dtype=np.int64)
+                eps_pred = self.denoise_step_fn(traj, t_arr, cond)
+                traj = self.scheduler.step(eps_pred, int(t), traj)
 
         action_full = self._unnorm_action(traj)
         act_slice = action_full[:, self.n_obs_steps - 1 :, :]
@@ -302,12 +317,17 @@ def load_onnxruntime_depth_tracker_fn(
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
     out_name = sess.get_outputs()[0].name
+    depth_in_channels = 1
+    for inp in sess.get_inputs():
+        if inp.name == "depth_img" and len(inp.shape) >= 2 and isinstance(inp.shape[1], int) and inp.shape[1] >= 1:
+            depth_in_channels = int(inp.shape[1])
+            break
 
     def _infer(depth_img: np.ndarray, cmd_36: np.ndarray, proprio_hist: np.ndarray) -> np.ndarray:
         return sess.run(
             [out_name],
             {
-                "depth_img": np.asarray(depth_img, dtype=np.float32).reshape(1, 1, 58, 87),
+                "depth_img": np.asarray(depth_img, dtype=np.float32).reshape(1, depth_in_channels, 58, 87),
                 "cmd_36": np.asarray(cmd_36, dtype=np.float32).reshape(1, 36),
                 "proprio_hist": np.asarray(proprio_hist, dtype=np.float32).reshape(1, -1),
             },

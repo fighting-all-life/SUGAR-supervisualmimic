@@ -285,6 +285,7 @@ def main() -> None:
     prev2_act: torch.Tensor | None = None
     d1_mask: torch.Tensor | None = None
     d2_mask: torch.Tensor | None = None
+    just_reset_delay = torch.zeros(n_envs, dtype=torch.bool, device=device)
     if use_act_delay:
         u_d = torch.rand((n_envs, 1), device=device)
         d1_mask = (u_d < p_d1).float()
@@ -301,6 +302,12 @@ def main() -> None:
                     if prev_act is None or prev2_act is None:
                         prev_act = actions.clone()
                         prev2_act = actions.clone()
+                        just_reset_delay.zero_()
+                    elif bool(just_reset_delay.any().item()):
+                        # Seed newly-reset envs with their first post-reset action without double-calling `_infer_action`
+                        prev_act[just_reset_delay] = actions[just_reset_delay]
+                        prev2_act[just_reset_delay] = actions[just_reset_delay]
+                        just_reset_delay.zero_()
                     w0 = (1.0 - d1_mask - d2_mask).clamp_min(0.0)
                     exec_actions = w0 * actions + d1_mask * prev_act + d2_mask * prev2_act
                     prev2_act = prev_act
@@ -311,16 +318,12 @@ def main() -> None:
                 done_env = (terminated.bool() | truncated.bool()).view(-1)
                 if is_depth_policy and hist_ready is not None and bool(done_env.any().item()):
                     hist_ready[done_env] = False
-                if use_act_delay:
-                    if done_env.any():
-                        n_rst = int(done_env.sum().item())
-                        u_r = torch.rand((n_rst, 1), device=device)
-                        d1_mask[done_env] = (u_r < p_d1).float()
-                        d2_mask[done_env] = ((u_r >= p_d1) & (u_r < (p_d1 + p_d2))).float()
-                        # Re-seed delayed action slots on next step after reset
-                        rst_act = _infer_action(obs_dict["policy"])[done_env]
-                        prev_act[done_env] = rst_act
-                        prev2_act[done_env] = rst_act
+                if use_act_delay and bool(done_env.any().item()):
+                    n_rst = int(done_env.sum().item())
+                    u_r = torch.rand((n_rst, 1), device=device)
+                    d1_mask[done_env] = (u_r < p_d1).float()
+                    d2_mask[done_env] = ((u_r >= p_d1) & (u_r < (p_d1 + p_d2))).float()
+                    just_reset_delay[done_env] = True
                 obs_pol = obs_dict["policy"]
 
             if args_cli.video:

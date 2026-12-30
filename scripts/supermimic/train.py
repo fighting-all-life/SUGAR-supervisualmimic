@@ -115,6 +115,12 @@ parser.add_argument("--mirror_sym_stride", type=int, default=0, help="V2.2 P0-3:
 parser.add_argument("--aux_load_weight", type=float, default=0.0, help="V2.2 P1-1: training-only aux load (mass+CoM) Smooth-L1 weight.")
 parser.add_argument("--obj_mass_range", type=str, default=None, help="V2.2 P1-1: override box mass uniform abs range in kg, e.g. '0.4,3.0'.")
 parser.add_argument("--obj_com_range", type=float, default=0.0, help="V2.2 P1-1: eccentric box CoM +-range in meters (e.g. 0.04 for +-4cm).")
+parser.add_argument(
+    "--robot_sim2real_dr",
+    action="store_true",
+    default=False,
+    help="Mount full G1 robot-hardware Sim2Real startup DR (joint_default_pos +-0.01rad, torso_com, robot_mass 0.92-1.08x, PD gains 0.88-1.12x, gearbox friction/armature).",
+)
 parser.add_argument("--depth_bg_boxes", type=int, default=3, help="Random clutter boxes in analytical depth camera.")
 parser.add_argument("--depth_box_size_rand", type=float, default=0.15, help="Target box size +-scale randomization in depth camera.")
 parser.add_argument("--no_depth_noise", action="store_true", default=False, help="Disable D435i depth noise.")
@@ -459,6 +465,71 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         )
         print(f"[SuperMimic V2.2] Eccentric box CoM DR enabled -> uniform +-({r_com * 100.0:.1f} cm) xyz")
 
+    # V2.2 Sim2Real: Mount G1 robot-side hardware DR from BaseTracker EventCfg onto unified_depth (Refiner base)
+    if bool(args_cli.robot_sim2real_dr) and hasattr(env_cfg, "events"):
+        from isaaclab.managers import EventTermCfg as EventTerm, SceneEntityCfg
+        import sugar_rl.tasks.locomanip.mdp as locomanip_mdp
+
+        if getattr(env_cfg.events, "add_joint_default_pos", None) is None:
+            env_cfg.events.add_joint_default_pos = EventTerm(
+                func=locomanip_mdp.randomize_joint_default_pos,
+                mode="startup",
+                params={
+                    "asset_cfg": SceneEntityCfg("robot", joint_names=[".*"]),
+                    "pos_distribution_params": (-0.01, 0.01),
+                    "operation": "add",
+                },
+            )
+        if getattr(env_cfg.events, "base_com", None) is None:
+            env_cfg.events.base_com = EventTerm(
+                func=locomanip_mdp.randomize_rigid_body_com,
+                mode="startup",
+                params={
+                    "asset_cfg": SceneEntityCfg("robot", body_names="torso_link"),
+                    "com_range": {"x": (-0.025, 0.025), "y": (-0.05, 0.05), "z": (-0.05, 0.05)},
+                },
+            )
+        if getattr(env_cfg.events, "robot_mass", None) is None:
+            env_cfg.events.robot_mass = EventTerm(
+                func=locomanip_mdp.randomize_rigid_body_mass,
+                mode="startup",
+                params={
+                    "asset_cfg": SceneEntityCfg("robot", body_names=".*"),
+                    "operation": "scale",
+                    "mass_distribution_params": (0.92, 1.08),
+                    "distribution": "uniform",
+                    "recompute_inertia": True,
+                },
+            )
+        if getattr(env_cfg.events, "robot_pd_gains", None) is None:
+            env_cfg.events.robot_pd_gains = EventTerm(
+                func=locomanip_mdp.randomize_actuator_gains,
+                mode="startup",
+                params={
+                    "asset_cfg": SceneEntityCfg("robot", joint_names=[".*"]),
+                    "stiffness_distribution_params": (0.88, 1.12),
+                    "damping_distribution_params": (0.88, 1.12),
+                    "operation": "scale",
+                    "distribution": "uniform",
+                },
+            )
+        if getattr(env_cfg.events, "robot_joint_friction_armature", None) is None:
+            env_cfg.events.robot_joint_friction_armature = EventTerm(
+                func=locomanip_mdp.randomize_g1_joint_friction_and_armature,
+                mode="startup",
+                params={
+                    "asset_cfg": SceneEntityCfg("robot"),
+                    "leg_friction_range": (0.15, 0.65),
+                    "arm_friction_range": (0.04, 0.20),
+                    "armature_scale_range": (0.90, 1.10),
+                },
+            )
+        print(
+            "[SuperMimic V2.2] Robot Sim2Real DR enabled -> "
+            "joint_default_pos(+-0.01rad), torso_com(x+-2.5cm,yz+-5cm), "
+            "robot_mass(0.92-1.08x), pd_gains(0.88-1.12x), joint_friction_armature"
+        )
+
     if args_cli.log_dir is not None:
         log_dir = os.path.abspath(args_cli.log_dir)
     else:
@@ -634,6 +705,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         history_len=max(1, int(args_cli.history_len)),
         use_delay_xi=bool(args_cli.use_delay_xi),
     )
+    if bool(args_cli.robot_sim2real_dr):
+        joff_max = float(bridge.env_xi[:, 5:34].abs().max().item())
+        tcom_max = float(bridge.env_xi[:, 34:37].abs().max().item())
+        omass_lo = float(bridge.env_xi[:, 4].min().item())
+        omass_hi = float(bridge.env_xi[:, 4].max().item())
+        print(
+            f"[SuperMimic V2.2] Live xi DR verified -> "
+            f"max|jpos_off|={joff_max:.4f} rad, max|torso_com|={tcom_max * 100.0:.2f} cm, "
+            f"obj_mass_ratio=[{omass_lo:.2f}, {omass_hi:.2f}]"
+        )
     trainer = SuperMimicTrainer(
         bridge=bridge,
         log_dir=log_dir,

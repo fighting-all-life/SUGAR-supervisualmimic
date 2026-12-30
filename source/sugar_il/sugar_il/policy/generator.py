@@ -28,6 +28,8 @@ class Generator(ModuleAttrMixin):
             last_action_noise_std: float = 0.0,
             vel_loss_weight: float = 0.0,
             acc_loss_weight: float = 0.0,
+            gen_mode: str = "diffusion",
+            flow_time_scale: float = 100.0,
             start_ckpt_path=None,
             # parameters passed to step
             **kwargs):
@@ -73,14 +75,18 @@ class Generator(ModuleAttrMixin):
         self.last_action_noise_std = float(last_action_noise_std)
         self.vel_loss_weight = float(vel_loss_weight)
         self.acc_loss_weight = float(acc_loss_weight)
+        self.gen_mode = str(gen_mode).lower().strip()
+        if self.gen_mode not in ("diffusion", "flow_matching"):
+            raise ValueError(f"Unsupported gen_mode='{gen_mode}'. Expected 'diffusion' or 'flow_matching'.")
+        self.flow_time_scale = float(flow_time_scale)
         self.start_ckpt_path = start_ckpt_path
         self.kwargs = kwargs
         # Plain non-Module cache so GPU depth renderer never enters `state_dict()`
         self._depth_synth_cache: Dict[str, object] = {}
 
         if num_inference_steps is None:
-            num_inference_steps = noise_scheduler.config.num_train_timesteps
-        self.num_inference_steps = num_inference_steps
+            num_inference_steps = 4 if self.gen_mode == "flow_matching" else noise_scheduler.config.num_train_timesteps
+        self.num_inference_steps = int(num_inference_steps)
 
     @torch.no_grad()
     def _synthesize_depth_from_geom(self, geom: Dict[str, torch.Tensor], training: bool) -> torch.Tensor:
@@ -275,6 +281,18 @@ class Generator(ModuleAttrMixin):
         """
         if rtc_mode not in ("inpaint", "vjp"):
             raise ValueError(f"Unsupported rtc_mode='{rtc_mode}'. Expected 'inpaint' or 'vjp'.")
+        if self.gen_mode == "flow_matching":
+            return self._conditional_sample_flow_rtc(
+                cond=cond,
+                prev_action_chunk_norm=prev_action_chunk_norm,
+                rtc_mode=rtc_mode,
+                rtc_delay_steps=rtc_delay_steps,
+                rtc_overlap_steps=rtc_overlap_steps,
+                rtc_prefix_offset=rtc_prefix_offset,
+                rtc_guidance_weight=rtc_guidance_weight,
+                rtc_max_guidance_weight=rtc_max_guidance_weight,
+                gen_attn_map=gen_attn_map,
+            )
         model = self.model
         scheduler = self.noise_scheduler
         B = cond.shape[0]
@@ -375,8 +393,152 @@ class Generator(ModuleAttrMixin):
 
         return trajectory, all_timestep_attention_maps
 
+    def _conditional_sample_flow_rtc(
+        self,
+        cond: torch.Tensor,
+        prev_action_chunk_norm: torch.Tensor,
+        *,
+        rtc_mode: str = "inpaint",
+        rtc_delay_steps: int = 0,
+        rtc_overlap_steps: int = 4,
+        rtc_prefix_offset: int = 0,
+        rtc_guidance_weight: float = 1.0,
+        rtc_max_guidance_weight: float = 5.0,
+        gen_attn_map: bool = False,
+        initial_noise: torch.Tensor = None,
+    ):
+        """PASSAGE Rectified Flow Matching + VLA Real-Time Chunking (RTC) guided ODE integration."""
+        B = cond.shape[0]
+        target_prev = prev_action_chunk_norm.to(device=self.device, dtype=self.dtype)
+        assert target_prev.shape == (B, self.action_horizon, self.action_dim)
+
+        contact_idx = 35 if self.action_dim == 36 else None
+        W = self.build_rtc_mask(
+            horizon=self.action_horizon,
+            action_dim=self.action_dim,
+            delay_steps=rtc_delay_steps,
+            overlap_steps=rtc_overlap_steps,
+            prefix_offset=rtc_prefix_offset,
+            device=self.device,
+            dtype=self.dtype,
+            contact_dim=contact_idx,
+        )
+        if initial_noise is not None:
+            trajectory = initial_noise.to(device=self.device, dtype=self.dtype).clone()
+        else:
+            trajectory = torch.randn(
+                size=(B, self.action_horizon, self.action_dim),
+                dtype=self.dtype,
+                device=self.device,
+            )
+
+        K = max(1, int(self.num_inference_steps))
+        dt = 1.0 / float(K)
+        gamma_cfg = float(rtc_guidance_weight)
+        max_beta = float(rtc_max_guidance_weight)
+        clip_sample = bool(getattr(self.noise_scheduler.config, "clip_sample", True))
+        clip_r = float(getattr(self.noise_scheduler.config, "clip_sample_range", 1.0))
+
+        all_timestep_attention_maps = {}
+        for k in range(K):
+            t_val = float(k) / float(K)
+            rem = max(1e-4, 1.0 - t_val)
+            t_scaled = torch.full((B,), t_val * self.flow_time_scale, dtype=torch.float32, device=self.device)
+
+            if rtc_mode == "vjp":
+                with torch.enable_grad():
+                    x_in = trajectory.detach().requires_grad_(True)
+                    v_pred, attention_maps = self.model(
+                        x_in, t_scaled, cond.detach(), training=False, gen_attn_map=gen_attn_map
+                    )
+                    x1_hat = x_in + rem * v_pred
+                    if clip_sample:
+                        x1_hat = x1_hat.clamp(-clip_r, clip_r)
+                    err = (target_prev - x1_hat) * W
+                    grad_x = torch.autograd.grad(
+                        outputs=x1_hat,
+                        inputs=x_in,
+                        grad_outputs=err.detach(),
+                        retain_graph=False,
+                        create_graph=False,
+                    )[0]
+                eta = min(max_beta, gamma_cfg * (t_val / max(rem, 0.05) + 0.5))
+                x1_guided = x1_hat.detach() + (eta * grad_x.detach()).clamp(-0.5, 0.5)
+                if rtc_delay_steps > 0:
+                    hard_w = (W >= 0.999).to(dtype=self.dtype)
+                    x1_guided = x1_guided + hard_w * (target_prev - x1_guided)
+                if clip_sample:
+                    x1_guided = x1_guided.clamp(-clip_r, clip_r)
+            else:
+                v_pred, attention_maps = self.model(
+                    trajectory, t_scaled, cond, training=False, gen_attn_map=gen_attn_map
+                )
+                x1_hat = trajectory + rem * v_pred
+                if clip_sample:
+                    x1_hat = x1_hat.clamp(-clip_r, clip_r)
+                gamma_eff = min(1.0, max(0.0, gamma_cfg))
+                x1_guided = x1_hat + gamma_eff * W * (target_prev - x1_hat)
+                if clip_sample:
+                    x1_guided = x1_guided.clamp(-clip_r, clip_r)
+
+            if gen_attn_map:
+                all_timestep_attention_maps[k] = attention_maps
+
+            v_guided = (x1_guided - trajectory) / rem
+            trajectory = trajectory + dt * v_guided
+
+        if clip_sample:
+            trajectory = trajectory.clamp(-clip_r, clip_r)
+        return trajectory, all_timestep_attention_maps
+
+    def _conditional_sample_flow(
+        self,
+        cond: torch.Tensor,
+        gen_attn_map: bool = False,
+        initial_noise: torch.Tensor = None,
+    ):
+        """Clean deterministic K-step Rectified Flow Matching Euler ODE sampling (`x0 ~ N(0,I) -> x1`)."""
+        B = cond.shape[0]
+        if initial_noise is not None:
+            trajectory = initial_noise.to(device=self.device, dtype=self.dtype).clone()
+        else:
+            trajectory = torch.randn(
+                size=(B, self.action_horizon, self.action_dim),
+                dtype=self.dtype,
+                device=self.device,
+            )
+        K = max(1, int(self.num_inference_steps))
+        dt = 1.0 / float(K)
+        clip_sample = bool(getattr(self.noise_scheduler.config, "clip_sample", True))
+        clip_r = float(getattr(self.noise_scheduler.config, "clip_sample_range", 1.0))
+        all_timestep_attention_maps = {}
+
+        for k in range(K):
+            t_val = float(k) / float(K)
+            t_scaled = torch.full((B,), t_val * self.flow_time_scale, dtype=torch.float32, device=self.device)
+            v_pred, attention_maps = self.model(
+                trajectory,
+                t_scaled,
+                cond,
+                training=False,
+                gen_attn_map=gen_attn_map,
+            )
+            if gen_attn_map:
+                all_timestep_attention_maps[k] = attention_maps
+            trajectory = trajectory + dt * v_pred
+
+        if clip_sample:
+            trajectory = trajectory.clamp(-clip_r, clip_r)
+        return trajectory, all_timestep_attention_maps
+
     # ========= inference  ============
     def conditional_sample(self, cond=None, gen_attn_map=True, **kwargs):
+        if self.gen_mode == "flow_matching":
+            return self._conditional_sample_flow(
+                cond=cond,
+                gen_attn_map=gen_attn_map,
+                initial_noise=kwargs.get("initial_noise", None),
+            )
         model = self.model
         scheduler = self.noise_scheduler
         B = cond.shape[0]
@@ -544,7 +706,40 @@ class Generator(ModuleAttrMixin):
         # process input
         obs_tokens = self.obs_encoder(nobs, training)
         # (B, N, n_emb)
-        
+
+        if self.gen_mode == "flow_matching":
+            # PASSAGE Rectified Flow Matching (`x0 ~ N(0,I)`, `x1 = trajectory`, `x_t = (1-t)*x0 + t*x1`, `u = x1 - x0`)
+            x0 = torch.randn_like(trajectory)
+            t = torch.rand((trajectory.shape[0],), device=trajectory.device, dtype=trajectory.dtype)
+            t_view = t.view(-1, 1, 1)
+            x_t = (1.0 - t_view) * x0 + t_view * trajectory
+            target_vel = trajectory - x0
+            t_scaled = t * self.flow_time_scale
+
+            pred_vel, _ = self.model(
+                x_t,
+                t_scaled,
+                cond=obs_tokens,
+                training=training,
+                gen_attn_map=False,
+            )
+            loss = F.mse_loss(pred_vel, target_vel)
+
+            # V2.0 M4 C1/C2 smoothness on reconstructed x1_hat = x_t + (1-t)*pred_vel weighted by t^2
+            if (self.vel_loss_weight > 0.0 or self.acc_loss_weight > 0.0) and trajectory.shape[1] >= 3:
+                pred_x1 = x_t + (1.0 - t_view) * pred_vel
+                w_snr = (t_view ** 2).detach()
+                c_dim = 35 if trajectory.shape[-1] == 36 else trajectory.shape[-1]
+                d1_pred = pred_x1[:, 1:, :c_dim] - pred_x1[:, :-1, :c_dim]
+                d1_gt = trajectory[:, 1:, :c_dim] - trajectory[:, :-1, :c_dim]
+                if self.vel_loss_weight > 0.0:
+                    loss = loss + self.vel_loss_weight * (w_snr * (d1_pred - d1_gt).pow(2)).mean()
+                if self.acc_loss_weight > 0.0 and trajectory.shape[1] >= 3:
+                    d2_pred = d1_pred[:, 1:, :] - d1_pred[:, :-1, :]
+                    d2_gt = d1_gt[:, 1:, :] - d1_gt[:, :-1, :]
+                    loss = loss + self.acc_loss_weight * (w_snr * (d2_pred - d2_gt).pow(2)).mean()
+            return loss
+
         # Sample independent Gaussian noise matching the inference prior p(eps | c) = N(0, I)
         noise = torch.randn_like(trajectory)
 

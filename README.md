@@ -6,7 +6,7 @@
 > - `v3-carrybox-unified`：原版 `misaka142/fusion` 基线代码（完整保留，可直接通过 GitHub Compare 查看本方案的全部代码改动）。
 > - `main` / `feat/svm-e2e-depth`：V1.0 端到端深度感知升级版（单阶段统一 `Refiner + Depth-Tracker` + 183-D 15 球全身 SDF + 零存储 `Depth Diffusion Generator`）。
 > - `feat/svm-e2e-depth-v2`：V2.1 `183-D` 稳态贴腹版（M1–M4 抗共振/在线镜像等变/VLA-RTC + V2.1-rev3 贴腹低肘微后仰数据集 + Step C 脚本修复）。
-> - **`feat/svm-e2e-195D`（当前分支，V2.2 旗舰推荐）**：在 V2.1 基础上升级 **18 球全包络 `195-D` 世界模型（+骨盆前缘 +左右大腿前侧探针）+ P0/P1 五大架构增强 + 三大 BPTT 稳健控制护栏**（`anc_ratio` 二段后期退火、3 帧时序深度堆叠 `(3, 58, 87)`、D435i `y=+1.753 cm` 视差镜像纠偏、`[0.4, 3.0] kg` + `±4 cm` CoM 宽负载 `aux_load_head` 自适应、真机 60 ms 异步延迟感知 RTC、非饱和上肢/躯干姿态保真、STL 标定解析 3×3 有符号双腿自碰撞屏障、仅 12-DoF 腿部重参数化想象执行噪声），**100% 向后兼容 V2.0/V2.1 权重**。
+> - **`feat/svm-e2e-195D`（当前分支，V2.2 旗舰推荐）**：在 V2.1 基础上升级 **18 球全包络 `195-D` 世界模型（+骨盆前缘 +左右大腿前侧探针）+ P0/P1 五大架构增强 + 三大 BPTT 稳健控制护栏 + 5 项机器人本体硬件 Sim2Real DR + PASSAGE 范式 4 步 Flow Matching & 冻结 Tracker ReinFlow PPO 闭环规划器**（`anc_ratio` 二段后期退火、3 帧时序深度堆叠 `(3, 58, 87)`、D435i `y=+1.753 cm` 视差镜像纠偏、`[0.4, 3.0] kg` + `±4 cm` CoM 宽负载 `aux_load_head` 自适应、5 项本体硬件 DR `--robot_sim2real_dr`、真机异步延迟感知 RTC、非饱和上肢/躯干姿态保真、解析 3×3 有符号双腿自碰撞屏障、仅 12-DoF 腿部重参数化想象噪声、**PASSAGE 4 步 Rectified Flow Matching + 冻结 50 Hz 深度 Tracker 的 2.5 Hz ReinFlow PPO 闭环推箱重规划后训练**），**100% 向后兼容 V2.0/V2.1 与旧版 16 步 DDIM 权重**。
 
 ---
 
@@ -90,6 +90,8 @@
 | **姿态保真护栏（Option B）** | 非饱和 Pseudo-Huber 上肢/腰部关节与躯干倾角惩罚（`upper_posture_weight=1.0`）+ 躯干系双肘 3D 位置追踪（`elbow_pos_weight=20.0`），堵死“大后仰+直臂”偷懒局部解（腿/腕/腰偏航保持零约束柔顺） | Stage-0 误差 `0.0`；正常适应代价 `0.036` vs 直臂大后仰惩罚 **`2.040` (`56.4×`)**；恢复梯度 `(-0.84/+0.79/+0.74)`；`SE2_diff=0.00e+00` |
 | **双腿自碰撞屏障（解析 3×3 有符号 SDF）** | 零外部 `.pt` 依赖、零额外 FK，按 G1 实机 STL 标定大腿 (`5.2 cm`)/小腿 (`4.2 cm`)/脚掌 (`3.8 cm`) 3×3 胶囊间隙（`leg_clearance_weight=2.5, margin=5 cm`），骨盆系 $+Y$ 连续有符号延拓彻底消除交叉穿透鞍点 | 148,948 帧 V2.1 真轨 **`0.00%` 误报**（最小净距 `+11.75 cm`）；深度交叉排斥梯度 **`(+187.23 / -187.23)`**；`mir_diff=0.00e+00`、`SE2_diff=7.15e-07` |
 | **纯腿部重参数化想象噪声** | BPTT 展开期间仅对 **12 个腿部自由度**（`hip/knee/ankle`）的 `a_exec` 注入姿态门控高斯执行噪声（`imag_loco_noise_std=0.025`，深蹲衰减至 `25%`），**17 个手臂/手腕/腰部自由度严格零噪声**以稳住夹持 | 腿部直立/深蹲实测 `std=(0.02516/0.00626)`，17 上肢自由度最大噪声 **`0.0`**，重参数化梯度精确 `1.0` |
+| **5 项本体硬件 Sim2Real DR + 全链审计修复** | `train.py --robot_sim2real_dr` 补齐关节零偏（`±0.01 rad` → `xi[:,5:34]`）、躯干 CoM（`x±2.5cm, yz±5cm` → `xi[:,34:37]`）、整机质量（`0.92–1.08×`）、PD 刚度阻尼（`0.88–1.12×`）与关节摩擦/转子惯量；同步修复 `play.py` 延迟双步推进 Bug 及 `deploy_g1_onboard.py`/`generator_numpy_runtime.py` 3 通道深度硬编码 | `Test 11` PASS；GPU 2 真 IsaacLab 3,072 envs `890-D obs` 最大误差 **`2.3e-5`**、`rew_p95=0.0112`、`max\|jpos_off\|=0.0100 rad`、`max\|torso_com\|=5.06 cm` |
+| **PASSAGE 4 步 Flow Matching + 冻结 Tracker ReinFlow PPO** | 参考 PASSAGE (`arXiv:2609.18732`) 与 ReinFlow (`arXiv:2505.22094`)：Step C1 升级为 **4 步 Rectified Flow Matching**（推理提速 `4×` 至 `~12 ms`，原生支持 Flow RTC `inpaint/vjp`）；Step C2 **冻结 50 Hz 深度 Tracker**，在 IsaacLab 并行仿真中叠加 **45% 行进中推箱/偏航扰动**，用训练期专用噪声头 `ReinFlowNoiseNet` + `144-D` 非对称特权 Critic + C1 先验锚定执行 Clipped PPO 闭环后训练（部署零额外参数） | `tests/test_passage_flow_reinflow.py` **6/6 PASS**（`logp_diff=0.00e+00`，Flow RTC 接缝 `0.00e+00`）；GPU 4 真 IsaacLab 闭环 PPO 冒烟 + Step D2 ONNX/NumPy 导出最大误差 **`1.43e-06`** |
 
 ---
 
@@ -106,25 +108,32 @@
 ### 常用命令速查
 
 ```bash
-# 1. 运行 V2.2 专项核验（10/10：P0+P1+195-D+姿态保真+双腿屏障+纯腿部噪声+旧权重兼容）+ V2.0/Unified 回归单测
+# 1. 运行全量专项核验（V2.2 11/11 + PASSAGE Flow/ReinFlow PPO 6/6 + V2.0 4/4 + Unified 3/3）
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_v22_p0_p1_architecture.py
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_passage_flow_reinflow.py
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_v2_stabilization_and_rtc.py
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_unified_depth_policy.py
 
-# 2. 启动 V2.2 195-D 全包络 + P0/P1 + 三大 BPTT 护栏全流程训练（Step A -> B -> C -> D1 Async-3 RTC -> D2 ONNX）
+# 2. 启动 V2.2 195-D + 全量本体 Sim2Real DR Step A 底层深度 Tracker 训练
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v22_195d \
-MOTION_DIR=data/CarryBoxUnified_V21_AbdomenCarry \
-TEST_MOTION_DIR=data/CarryBoxUnified_V21_AbdomenCarry_test \
+OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v22_195d_sim2real \
+ROBOT_SIM2REAL_DR=1 \
 NUM_ENVS=3072 WM_BATCH_SIZE=2048 POLICY_BATCH_SIZE=1536 RTC_MODE=inpaint GEN_ASYNC_DELAY=3 \
 bash scripts/server/train_svm_e2e_depth_v22.sh all <GPU_ID>
 
-# 3. 单独运行 500 Hz MuJoCo 端到端 3 帧深度 + Async-3 RTC 评测（支持 --rtc_mode off | inpaint | vjp）
+# 3. 启动 PASSAGE 范式高层 Generator 全流程（Step B Rollout -> Step C1 4步Flow监督 -> Step C2 冻结Tracker ReinFlow PPO -> Step D 500Hz评测 & ONNX导出）
+OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v22_195d_sim2real \
+TRACKER_CKPT=outputs/CarryBox_svm_e2e_depth_v22_195d_sim2real/unified_depth/depth_tracker_latest.pt \
+C2_NUM_ENVS=256 C2_ITERS=300 BOX_DISTURB_PROB=0.45 ROBOT_SIM2REAL_DR=1 \
+bash scripts/server/train_generator_rl_passage.sh full <GPU_ID>
+# 注：若已完成 Step B Zarr，可改用 stage=`all`（仅跑 C1->C2->D1->D2），或单跑 `rollout` / `c1` / `c2` / `eval` / `export`
+
+# 4. 单独运行 500 Hz MuJoCo 端到端 3 帧深度 + Flow/DDIM Async RTC 评测（支持 --rtc_mode off | inpaint | vjp）
 MUJOCO_GL=egl python -u scripts/sim2real/eval_depth_e2e_mujoco.py \
-  --tracker_ckpt outputs/CarryBox_svm_e2e_depth_v22_195d/unified_depth/depth_tracker_latest.pt \
-  --generator_ckpt outputs/CarryBox_svm_e2e_depth_v22_195d/depth_generator/checkpoints/latest.ckpt \
+  --tracker_ckpt outputs/CarryBox_svm_e2e_depth_v22_195d_sim2real/unified_depth/depth_tracker_latest.pt \
+  --generator_ckpt outputs/CarryBox_svm_e2e_depth_v22_195d_sim2real/depth_flow_generator_c2_rl/checkpoints/latest.ckpt \
   --motion_folder data/CarryBoxUnified_V21_AbdomenCarry_test \
-  --gen_async_delay_steps 3 --rtc_delay_50hz 3 \
+  --gen_async_delay_steps 1 --rtc_delay_50hz 1 \
   --rtc_mode inpaint --rtc_overlap_steps 4 --rtc_guidance_weight 1.0
 ```
 

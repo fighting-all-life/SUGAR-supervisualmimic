@@ -230,4 +230,20 @@
 | **M** | `source/sugar_il/sugar_il/wrapper/sugar_il_wrapper.py` & `scripts/sim2real/policy_runtime.py` | P1-2 Async RTC | `predict_rtc(rtc_delay_50hz=...)` 异步延迟硬冻结 + 修复 `AsyncPlanner` 异步安装分支 + 3 帧深度 FIFO |
 | **M** | `scripts/sim2real/eval_depth_e2e_mujoco.py` & `scripts/sim2sim/policy_runner.py` | 评测 & Sim2Sim | 支持 3 帧 FIFO 与 `--gen_async_delay_steps 3 --rtc_delay_50hz 3`，100% 兼容 V2.0/V2.1 旧权重 |
 | **M** | `scripts/sim2sim/export_policy_onnx.py` & `scripts/sim2real/export_onboard_models.py` | 导出 | 导出 `(1, 3, 58, 87)` ONNX/TorchScript（`0.00e+00` 对齐误差，零 `aux_load_head` 泄漏） |
-| **A** | `scripts/server/train_svm_e2e_depth_v22.sh` & `tests/test_v22_p0_p1_architecture.py` | 流水线 & 核验 | V2.2 `195-D` 一键全流程训练脚本与 10/10 项全架构/姿态/双腿屏障/腿部噪声/导出/兼容性自动化测试套件 |
+| **A** | `scripts/server/train_svm_e2e_depth_v22.sh` & `tests/test_v22_p0_p1_architecture.py` | 流水线 & 核验 | V2.2 `195-D` 一键全流程训练脚本（新增 `ROBOT_SIM2REAL_DR=1` 开关）与 11/11 项全架构/姿态/双腿屏障/腿部噪声/Sim2Real DR/3 通道部署/兼容性自动化测试套件 |
+
+---
+
+## 8. 机器人本体 Sim2Real DR 补齐 + PASSAGE 范式高层 Generator RL 后训练（`feat/svm-e2e-195D` 最新追加）
+
+参考 **PASSAGE** (*Scaling Scene-Aligned Motion Learning for Perceptive Humanoid Traversal in Cluttered Environments*, `arXiv:2609.18732`) 与 **ReinFlow** (`NeurIPS 2025`, `arXiv:2505.22094`)，将高层 Generator 从纯监督 16 步 DDIM 升级为 **“Step C1（4 步 Flow Matching 监督预训练）+ Step C2（冻结 50 Hz 深度 Tracker 的 2.5 Hz ReinFlow PPO 闭环后训练）”**，并补齐底层 5 项机器人本体硬件 DR 与全链工程漏点：
+
+| 状态 | 文件路径 | 所属模块 | 改动摘要 |
+| :---: | :--- | :---: | :--- |
+| **M** | `scripts/supermimic/train.py` & `scripts/server/train_svm_e2e_depth_v22.sh` | 本体 Sim2Real DR | 新增 `--robot_sim2real_dr` / `ROBOT_SIM2REAL_DR=1`，挂载 5 项本体硬件 DR（`add_joint_default_pos ±0.01rad`、`base_com torso ±5cm`、`robot_mass 0.92–1.08×`、`robot_pd_gains 0.88–1.12×`、`robot_joint_friction_armature`），自动回填 `xi[:,5:34]` 与 `xi[:,34:37]` |
+| **M** | `scripts/supermimic/play.py` | Step B 修复 | 引入 `just_reset_delay` 掩码，修复 `use_act_delay=True` 时 `done_env.any()` 误双倍调用 `_infer_action` 导致 `hist_states` 与 `depth_ring` 步长减半的隐藏 Bug |
+| **M** | `source/sugar_il/sugar_il/policy/generator.py` & `transformer_for_action_diffusion.py` & `train_generator_workspace.yaml` & `sugar_il_wrapper.py` | Step C1 Flow Matching | 新增 `gen_mode="flow_matching"`（4 步 Rectified Flow + $t^2$ 加权 C1/C2 平滑 + 原生 Flow RTC `inpaint/vjp`），推理提速 `4×` 至 `~12 ms`，100% 兼容旧版 16 步 DDIM |
+| **A** | `source/sugar_il/sugar_il/rl/reinflow_ppo.py` | Step C2 ReinFlow PPO | 实现训练期专用探索噪声头 `ReinFlowNoiseNet`（导出自动剥离零部署开销）、`144-D` 非对称特权 Critic、精确 4 步高斯马尔可夫链 Clipped PPO（锁定 `obs_encoder` Dropout 为 `eval`，`logp_diff=0.00e+00`）及冻结 C1 速度场先验锚定 |
+| **A** | `source/sugar_il/sugar_il/rl/frozen_tracker_env.py` & `scripts/sugar_il/train_generator_rl.py` | Step C2 冻结 Tracker 环境 | 在 IsaacLab 中冻结 50 Hz 深度 Tracker（自动兼容 V2.1 `C=1/L=10` 与 V2.2 `C=3/L=16`），以 2.5 Hz 闭环执行搬箱任务奖励 + **45% 行进中推箱/偏航主动扰动课程** + 宽负载/本体 DR |
+| **M** | `scripts/sim2real/{export_onboard_models.py, generator_numpy_runtime.py, deploy_g1_onboard.py}` | 导出 & 板端 | 全链支持 3 通道深度 `(1, 3, 58, 87)` 及 4 步 float32 Flow Matching ONNX/TRT8.5/纯 NumPy 推理（校验误差 `1.43e-06`） |
+| **A** | `scripts/server/train_generator_rl_passage.sh` & `tests/test_passage_flow_reinflow.py` | 流水线 & 单测 | 独立 PASSAGE 启动脚本（`rollout\|c1\|c2\|eval\|export\|all\|full`）与 6/6 项 PASSAGE 专项单元测试 |
