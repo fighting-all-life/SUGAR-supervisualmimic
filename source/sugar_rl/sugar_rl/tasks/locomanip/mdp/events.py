@@ -92,6 +92,50 @@ def randomize_rigid_body_com(
     # Set the new coms
     asset.root_physx_view.set_coms(coms, env_ids)
 
+
+def randomize_rigid_object_com(
+    env: ManagerBasedEnv,
+    env_ids: torch.Tensor | None,
+    com_range: dict[str, tuple[float, float]],
+    asset_cfg: SceneEntityCfg,
+):
+    """Randomize center of mass (CoM) of a `RigidObject` (2-D `(N, 7)` or 3-D `(N, 1, 7)`) or `Articulation`.
+
+    Caches exact sampled `(num_envs, 3)` offset on `asset._sugar_com_offset_cpu` so
+    `SugarEnvBridge.extract_obj_load_gt()` recovers exact eccentric CoM ground truth for V2.2 `aux_load_head`.
+    """
+    asset = env.scene[asset_cfg.name]
+    num_envs = int(env.scene.num_envs)
+    if env_ids is None:
+        env_ids = torch.arange(num_envs, device="cpu")
+    else:
+        env_ids = env_ids.cpu()
+
+    range_list = [com_range.get(key, (0.0, 0.0)) for key in ["x", "y", "z"]]
+    ranges = torch.tensor(range_list, dtype=torch.float32, device="cpu")
+    rand_samples = math_utils.sample_uniform(ranges[:, 0], ranges[:, 1], (len(env_ids), 3), device="cpu")
+
+    coms = asset.root_physx_view.get_coms().clone()
+    if coms.ndim == 2:
+        # IsaacLab `RigidObject` PhysX view: shape `(num_envs, 7)`
+        coms[env_ids, :3] += rand_samples
+    else:
+        # 3-D shape `(num_envs, num_bodies, 7)`
+        if asset_cfg.body_ids == slice(None):
+            num_b = int(coms.shape[1])
+            body_ids = torch.arange(num_b, dtype=torch.long, device="cpu")
+        else:
+            body_ids = torch.tensor(asset_cfg.body_ids, dtype=torch.long, device="cpu")
+        coms[env_ids[:, None], body_ids, :3] += rand_samples.unsqueeze(1)
+
+    asset.root_physx_view.set_coms(coms, env_ids)
+
+    cached = getattr(asset, "_sugar_com_offset_cpu", None)
+    if not isinstance(cached, torch.Tensor) or tuple(cached.shape) != (num_envs, 3):
+        cached = torch.zeros((num_envs, 3), dtype=torch.float32, device="cpu")
+    cached[env_ids] = rand_samples
+    asset._sugar_com_offset_cpu = cached
+
 def push_by_setting_velocity_on_contact(
     env: ManagerBasedEnv,
     env_ids: torch.Tensor,

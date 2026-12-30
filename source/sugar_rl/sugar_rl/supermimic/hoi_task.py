@@ -65,6 +65,9 @@ WM_STATE_FEAT_DIM = 123  # robot(71) + obj_rel(16) + contact_pts_in_obj(21) + an
 WM_BOX_SDF_NUM_SPHERES = 15  # 7 upper (L/R palm, wrist, forearm, chest) + 8 lower (L/R knee, shin, forefoot, heel)
 WM_BOX_SDF_DIM = 4 * WM_BOX_SDF_NUM_SPHERES  # 60: 15 spheres x [clearance_norm(1) + faded_normal_h(3)] to 6-DoF box
 WM_STATE_FEAT_SDF_DIM = WM_STATE_FEAT_DIM + WM_BOX_SDF_DIM  # 183
+WM_BOX_SDF_NUM_SPHERES_V22 = 18  # 15 base + 1 pelvis anterior + 2 L/R anterior thigh midpoints (full front envelope)
+WM_BOX_SDF_DIM_V22 = 4 * WM_BOX_SDF_NUM_SPHERES_V22  # 72
+WM_STATE_FEAT_SDF_DIM_V22 = WM_STATE_FEAT_DIM + WM_BOX_SDF_DIM_V22  # 195
 TERM_FEAT_DIM = 9        # [d_anc_pos(1), d_anc_ori(1), ee_err(4), d_obj_pos(1), d_obj_ori(1), ref_anc_z(1)]
 CONTACT_DIM = 5          # [hoi_obj, feet_obj, left_foot_gnd, right_foot_gnd, undesired]
 
@@ -315,6 +318,7 @@ class SugarHOITask:
         cmd_noise_scale: float = 1.0,
         palm_slip_weight: float = 0.35,
         use_box_sdf: bool = False,
+        box_sdf_probes: int = WM_BOX_SDF_NUM_SPHERES,
         box_half_extents: tuple[float, float, float] = (0.17, 0.15, 0.14),
         history_len: int = HISTORY_LEN,
         load_acc_weight: float = 0.0,
@@ -342,22 +346,31 @@ class SugarHOITask:
         self.upper_smooth_mult = float(upper_smooth_mult)
         self.use_box_sdf = bool(use_box_sdf)
         self.history_len = max(1, int(history_len))
-        self.wm_state_feat_dim = WM_STATE_FEAT_SDF_DIM if self.use_box_sdf else WM_STATE_FEAT_DIM
         self.anchor_idx = fk.anchor_tracked_idx  # 7 (`torso_link`)
         self.ee_indices = [SUGAR_TRACKED_BODY_NAMES.index(n) for n in SUGAR_EE_TERMINATION_BODY_NAMES]
         dev = fk.default_joint_pos.device
         self._box_half = torch.tensor(box_half_extents, dtype=torch.float32, device=dev)
-        self._sdf_sphere_radii = torch.tensor(
+        self._sdf_sphere_radii_18 = torch.tensor(
             [
                 # Upper body (7): L/R palm, L/R wrist_yaw, L/R forearm midpoint, torso chest
                 0.030, 0.030, 0.035, 0.035, 0.045, 0.045, 0.110,
                 # Lower body (8): L/R knee (patella), L/R shin midpoint, L/R forefoot (toe), L/R heel
                 0.055, 0.055, 0.045, 0.045, 0.028, 0.028, 0.028, 0.028,
+                # V2.2 full front envelope (+3 -> 18): pelvis anterior shell + L/R anterior thigh midpoint
+                0.095, 0.070, 0.070,
             ],
             dtype=torch.float32,
             device=dev,
         )
+        self.box_sdf_probes: int = WM_BOX_SDF_NUM_SPHERES
+        self.wm_box_sdf_dim: int = WM_BOX_SDF_DIM
+        self.wm_state_feat_dim: int = WM_STATE_FEAT_DIM
+        self._sdf_sphere_radii: Tensor = self._sdf_sphere_radii_18[:WM_BOX_SDF_NUM_SPHERES]
+        self.set_box_sdf_probes(box_sdf_probes)
         self._chest_local_offset = torch.tensor([0.06, 0.0, 0.08], dtype=torch.float32, device=dev)
+        # V2.2 pelvis anterior shell offset in `pelvis` frame (idx 0) & anterior thigh offset in `*_hip_roll_link` (idx [1, 4])
+        self._pelvis_local_offset = torch.tensor([0.040, 0.0, -0.020], dtype=torch.float32, device=dev)
+        self._thigh_local_offset = torch.tensor([0.035, 0.0, 0.0], dtype=torch.float32, device=dev)
         # Anterior patella cap offset in `*_knee_link` frame (idx [2, 5])
         self._knee_local_offset = torch.tensor([0.025, 0.0, -0.020], dtype=torch.float32, device=dev)
         # Forefoot (toe) and heel offsets in `*_ankle_roll_link` frame (idx [3, 6], sole x in [-0.05..+0.12], z=-0.035)
@@ -397,12 +410,27 @@ class SugarHOITask:
         self._mirror_vel_sign = torch.tensor([1.0, -1.0, 1.0], dtype=torch.float32, device=dev)
         self._mirror_ang_sign = torch.tensor([-1.0, 1.0, -1.0], dtype=torch.float32, device=dev)
 
+    def set_box_sdf_probes(self, num_probes: int) -> None:
+        """Configure analytical 6-DoF box SDF probe count (`15` = 183-D V2.1, `18` = 195-D V2.2 pelvis+thighs)."""
+        n = int(num_probes)
+        if n not in (WM_BOX_SDF_NUM_SPHERES, WM_BOX_SDF_NUM_SPHERES_V22):
+            raise ValueError(
+                f"Unsupported box_sdf_probes={n}; expected {WM_BOX_SDF_NUM_SPHERES} or {WM_BOX_SDF_NUM_SPHERES_V22}."
+            )
+        self.box_sdf_probes = n
+        self.wm_box_sdf_dim = 4 * n
+        self._sdf_sphere_radii = self._sdf_sphere_radii_18[:n]
+        self.wm_state_feat_dim = (WM_STATE_FEAT_DIM + self.wm_box_sdf_dim) if self.use_box_sdf else WM_STATE_FEAT_DIM
+
     def to(self, device: torch.device | str) -> "SugarHOITask":
         """Move all internal task constant buffers onto `device` (used by 2-GPU async pipeline)."""
         dev = torch.device(device)
         self._box_half = self._box_half.to(dev)
-        self._sdf_sphere_radii = self._sdf_sphere_radii.to(dev)
+        self._sdf_sphere_radii_18 = self._sdf_sphere_radii_18.to(dev)
+        self._sdf_sphere_radii = self._sdf_sphere_radii_18[: self.box_sdf_probes]
         self._chest_local_offset = self._chest_local_offset.to(dev)
+        self._pelvis_local_offset = self._pelvis_local_offset.to(dev)
+        self._thigh_local_offset = self._thigh_local_offset.to(dev)
         self._knee_local_offset = self._knee_local_offset.to(dev)
         self._forefoot_local_offset = self._forefoot_local_offset.to(dev)
         self._heel_local_offset = self._heel_local_offset.to(dev)
@@ -423,9 +451,63 @@ class SugarHOITask:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def mirror_depth_img(depth_img: Tensor) -> Tensor:
-        """Horizontally flip `(..., H, W)` depth image under XZ-plane reflection."""
-        return torch.flip(depth_img, dims=[-1])
+    def mirror_depth_img(
+        depth_img: Tensor,
+        *,
+        cam_y_offset: float = 0.0,
+        fx: float = 45.844,
+        near: float = 0.28,
+        far: float = 3.00,
+    ) -> Tensor:
+        """Horizontally reflect `(..., H, W)` normalized depth image under XZ-plane symmetry.
+
+        When `cam_y_offset != 0.0` (e.g. G1 D435i optical center `y_cam = +0.01753 m` left of
+        torso centerline), applies an exact depth-dependent horizontal parallax warp:
+            `u_mir = u_flip + (2 * fx * y_cam) / d_m`
+        using forward z-buffered splatting (closest surface wins at foreground edges) with
+        backward-warped disocclusion fill, eliminating the ~2.5 px (~3.5 cm) mirror parallax bias
+        that otherwise causes one-handed early grasp asymmetry.
+        """
+        d_flip = torch.flip(depth_img, dims=[-1])
+        y_off = float(cam_y_offset)
+        if abs(y_off) < 1e-7:
+            return d_flip
+
+        orig_shape = d_flip.shape
+        H, W = int(orig_shape[-2]), int(orig_shape[-1])
+        d4 = d_flip.reshape(-1, 1, H, W)
+        N = d4.shape[0]
+        dev, dt = d4.device, d4.dtype
+
+        span = float(far - near)
+        d_m = ((d4 + 0.5) * span + float(near)).clamp(min=float(near), max=float(far))  # (N, 1, H, W)
+        delta_u = (2.0 * float(fx) * y_off) / d_m  # positive shift in pixel columns
+
+        # 1. Backward warp baseline (smooth everywhere & exact for disoccluded background pixels)
+        u_col = torch.arange(W, device=dev, dtype=dt) + 0.5
+        v_row = torch.arange(H, device=dev, dtype=dt) + 0.5
+        v_norm = (2.0 * v_row / float(H) - 1.0).view(1, H, 1).expand(N, H, W)
+        u_src = (u_col.view(1, 1, 1, W) - delta_u).squeeze(1)  # (N, H, W)
+        u_norm = 2.0 * u_src / float(W) - 1.0
+        grid = torch.stack([u_norm, v_norm], dim=-1)
+        bg_fill = F.grid_sample(d4, grid, mode="bilinear", padding_mode="border", align_corners=False)
+
+        # 2. Exact forward z-buffered splat (`amin` in depth) so foreground box edges shift accurately
+        u_dst = (torch.arange(W, device=dev, dtype=dt).view(1, 1, 1, W) + delta_u).squeeze(1)  # (N, H, W)
+        u_lo = torch.floor(u_dst).long()
+        u_hi = u_lo + 1
+        d_src = d4.squeeze(1)  # (N, H, W)
+
+        sentinel = torch.full((N, H, W), 1e4, device=dev, dtype=dt)
+        zbuf = sentinel.clone()
+        for u_idx in (u_lo, u_hi):
+            in_b = (u_idx >= 0) & (u_idx < W)
+            idx_c = u_idx.clamp(0, W - 1)
+            val_c = torch.where(in_b, d_src, sentinel)
+            zbuf.scatter_reduce_(2, idx_c, val_c, reduce="amin", include_self=True)
+
+        out4 = torch.where(zbuf < 1e3, zbuf, bg_fill.squeeze(1)).unsqueeze(1)
+        return out4.reshape(orig_shape)
 
     def mirror_action(self, action: Tensor) -> Tensor:
         """Mirror 29-DoF policy action / joint vector under XZ-plane reflection."""
@@ -563,10 +645,11 @@ class SugarHOITask:
         R_h_inv: Tensor,
         reach: float = 0.25,
     ) -> Tensor:
-        """Differentiable 15-sphere analytical OBB SDF `(B, 60)` adapted from SuperVisualMimic `TerrainProbe`.
+        """Differentiable 15-sphere (183-D) or 18-sphere (195-D) analytical OBB SDF adapted from SuperVisualMimic.
 
         Upper body (7): L/R rubber palm, L/R wrist_yaw, L/R forearm midpoints, torso chest.
         Lower body (8): L/R knee (patella), L/R shin midpoints, L/R forefoot (toe), L/R heel.
+        V2.2 full front envelope (+3 when `box_sdf_probes == 18`): pelvis anterior shell, L/R anterior thigh midpoints.
         Returns `[clearance / reach (1), faded_outward_normal_in_heading_frame (3)]` per sphere.
         """
         B = obj_pos.shape[0]
@@ -590,32 +673,39 @@ class SugarHOITask:
         heel_off = self._heel_local_offset.to(obj_pos.device).view(1, 1, 3)
         heels_w = tp[:, [3, 6]] + mat_vec(tm[:, [3, 6]], heel_off)           # (B, 2, 3)
 
-        centers_w = torch.cat(
-            [palms_w, wrists_w, forearms_w, chest_w, knees_w, shins_w, forefeet_w, heels_w], dim=1
-        )  # (B, 15, 3)
-        p_loc = mat_t_vec(R_obj.unsqueeze(1), centers_w - obj_pos.unsqueeze(1))  # (B, 15, 3)
+        probe_list = [palms_w, wrists_w, forearms_w, chest_w, knees_w, shins_w, forefeet_w, heels_w]
+        if self.box_sdf_probes >= WM_BOX_SDF_NUM_SPHERES_V22:
+            # V2.2 full front envelope (+3): pelvis anterior shell [0] + L/R anterior thigh midpoint [1,4]-[2,5]
+            pelvis_off = self._pelvis_local_offset.to(obj_pos.device).unsqueeze(0).expand(B, -1)
+            pelvis_w = (tp[:, 0] + mat_vec(tm[:, 0], pelvis_off)).unsqueeze(1)  # (B, 1, 3)
+            thigh_off = self._thigh_local_offset.to(obj_pos.device).view(1, 1, 3)
+            thighs_w = 0.5 * (tp[:, [1, 4]] + tp[:, [2, 5]]) + mat_vec(tm[:, [1, 4]], thigh_off)  # (B, 2, 3)
+            probe_list.extend([pelvis_w, thighs_w])
+
+        centers_w = torch.cat(probe_list, dim=1)                             # (B, P, 3)
+        p_loc = mat_t_vec(R_obj.unsqueeze(1), centers_w - obj_pos.unsqueeze(1))  # (B, P, 3)
 
         h = self._box_half.to(obj_pos.device).view(1, 1, 3)
-        radii = self._sdf_sphere_radii.to(obj_pos.device).view(1, WM_BOX_SDF_NUM_SPHERES)
-        q = p_loc.abs() - h                                                  # (B, 15, 3)
+        radii = self._sdf_sphere_radii.to(obj_pos.device).view(1, self.box_sdf_probes)
+        q = p_loc.abs() - h                                                  # (B, P, 3)
         q_pos = q.clamp_min(0.0)
-        d_out = torch.sqrt((q_pos * q_pos).sum(dim=-1) + 1e-12)              # (B, 15) NaN-safe at 0
+        d_out = torch.sqrt((q_pos * q_pos).sum(dim=-1) + 1e-12)              # (B, P) NaN-safe at 0
         q_max, q_argmax = q.max(dim=-1)
         d_in = q_max.clamp_max(0.0)
-        sdf = d_out + d_in - radii                                           # (B, 15)
+        sdf = d_out + d_in - radii                                           # (B, P)
 
         signs = torch.where(p_loc >= 0.0, 1.0, -1.0)
         n_out = signs * q_pos / torch.sqrt((q_pos * q_pos).sum(dim=-1, keepdim=True) + 1e-8)
         n_in = signs * F.one_hot(q_argmax, num_classes=3).to(dtype=p_loc.dtype)
-        n_loc = torch.where((q_max > 0.0).unsqueeze(-1), n_out, n_in)        # (B, 15, 3)
+        n_loc = torch.where((q_max > 0.0).unsqueeze(-1), n_out, n_in)        # (B, P, 3)
 
         R_h_obj = mat_mul(R_h_inv, R_obj)                                    # (B, 3, 3)
-        n_h = mat_vec(R_h_obj.unsqueeze(1), n_loc)                           # (B, 15, 3)
+        n_h = mat_vec(R_h_obj.unsqueeze(1), n_loc)                           # (B, P, 3)
 
         inv_r = 1.0 / float(reach)
-        c_norm = (sdf * inv_r).clamp(-1.0, 1.0).unsqueeze(-1)                # (B, 15, 1)
-        fade = (1.0 - sdf.clamp(0.0, float(reach)) * inv_r).unsqueeze(-1)    # (B, 15, 1)
-        return torch.cat([c_norm, n_h * fade], dim=-1).reshape(B, WM_BOX_SDF_DIM)
+        c_norm = (sdf * inv_r).clamp(-1.0, 1.0).unsqueeze(-1)                # (B, P, 1)
+        fade = (1.0 - sdf.clamp(0.0, float(reach)) * inv_r).unsqueeze(-1)    # (B, P, 1)
+        return torch.cat([c_norm, n_h * fade], dim=-1).reshape(B, self.wm_box_sdf_dim)
 
     def state_features(
         self,

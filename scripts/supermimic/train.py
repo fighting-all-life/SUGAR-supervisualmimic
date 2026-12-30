@@ -92,16 +92,29 @@ parser.add_argument(
     help="Training stage override ('unified_depth' merges Stage 1 Refiner + Stage 3 Depth Tracker).",
 )
 parser.add_argument("--history_len", type=int, default=5, help="Proprioception history window length (10 for unified_depth).")
-parser.add_argument("--use_box_sdf", action="store_true", default=False, help="Enable 15-sphere full-body analytical 6-DoF box SDF (+60D -> 183D) in WM.")
+parser.add_argument("--use_box_sdf", action="store_true", default=False, help="Enable analytical 6-DoF box SDF probes in WM (15->183D or 18->195D).")
+parser.add_argument("--box_sdf_probes", type=int, default=15, choices=[15, 18], help="Box SDF probe count: 15 (183D V2.1) or 18 (195D V2.2 +pelvis+thighs).")
 parser.add_argument("--use_delay_xi", action="store_true", default=False, help="Enable explicit actuator delay channel (+1D) in WM xi.")
 parser.add_argument("--depth_feat_dim", type=int, default=128, help="Depth CNN feature dimension for unified_depth.")
 parser.add_argument("--depth_hidden", type=str, default="1024,512,256", help="DepthGoalEncoder MLP hidden widths.")
 parser.add_argument("--anchor_warmup_iters", type=int, default=450, help="Initial 100%% Anchor warmup iters before Anchor/Depth mix.")
 parser.add_argument("--anchor_mix_frac", type=float, default=0.50, help="Anchor env fraction after warmup in unified_depth.")
+parser.add_argument("--anchor_anneal_start_iter", type=int, default=0, help="V2.2 P0-1: iter to begin annealing anchor_frac (<=0 disables).")
+parser.add_argument("--anchor_anneal_end_iter", type=int, default=2700, help="V2.2 P0-1: iter reaching anchor_final_frac.")
+parser.add_argument("--anchor_final_frac", type=float, default=0.15, help="V2.2 P0-1: anchor_frac after main annealing stage.")
+parser.add_argument("--anchor_tail_end_iter", type=int, default=3000, help="V2.2 P0-1: tail iter reaching anchor_tail_frac.")
+parser.add_argument("--anchor_tail_frac", type=float, default=0.05, help="V2.2 P0-1: final tail anchor_frac.")
 parser.add_argument("--latent_bc_weight", type=float, default=0.25, help="Latent alignment weight ||z_depth - sg(z_anchor)||^2.")
 parser.add_argument("--depth_lag_min", type=int, default=2, help="Min D435i transport lag steps (50Hz).")
 parser.add_argument("--depth_lag_max", type=int, default=3, help="Max D435i transport lag steps (50Hz).")
 parser.add_argument("--depth_zoh_period", type=int, default=2, help="Depth camera ZOH refresh period in 50Hz steps.")
+parser.add_argument("--depth_stack_frames", type=int, default=1, help="V2.2 P0-2: stacked depth frames along channel dim (1 or 3).")
+parser.add_argument("--depth_stack_stride", type=int, default=4, help="V2.2 P0-2: 50Hz step spacing between stacked depth frames.")
+parser.add_argument("--depth_mirror_cam_y", type=float, default=0.0, help="V2.2 P0-3: D435i +Y mount offset (0.01753m) for parallax-exact L_sym.")
+parser.add_argument("--mirror_sym_stride", type=int, default=0, help="V2.2 P0-3: BPTT step stride for L_sym (0=auto).")
+parser.add_argument("--aux_load_weight", type=float, default=0.0, help="V2.2 P1-1: training-only aux load (mass+CoM) Smooth-L1 weight.")
+parser.add_argument("--obj_mass_range", type=str, default=None, help="V2.2 P1-1: override box mass uniform abs range in kg, e.g. '0.4,3.0'.")
+parser.add_argument("--obj_com_range", type=float, default=0.0, help="V2.2 P1-1: eccentric box CoM +-range in meters (e.g. 0.04 for +-4cm).")
 parser.add_argument("--depth_bg_boxes", type=int, default=3, help="Random clutter boxes in analytical depth camera.")
 parser.add_argument("--depth_box_size_rand", type=float, default=0.15, help="Target box size +-scale randomization in depth camera.")
 parser.add_argument("--no_depth_noise", action="store_true", default=False, help="Disable D435i depth noise.")
@@ -415,6 +428,32 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
             env_cfg.commands.motion.teacher_motion_folder,
         )
 
+    # V2.2 P1-1: Wide box mass DR (e.g. [0.4, 3.0] kg) & eccentric CoM DR (e.g. +-4 cm)
+    if args_cli.obj_mass_range is not None and hasattr(env_cfg, "events") and hasattr(env_cfg.events, "obj_mass"):
+        parts = [float(x.strip()) for x in str(args_cli.obj_mass_range).split(",") if x.strip()]
+        if len(parts) != 2 or parts[0] <= 0.0 or parts[1] < parts[0]:
+            raise ValueError(f"Invalid --obj_mass_range='{args_cli.obj_mass_range}' (expected 'min_kg,max_kg').")
+        env_cfg.events.obj_mass.params["operation"] = "abs"
+        env_cfg.events.obj_mass.params["mass_distribution_params"] = (parts[0], parts[1])
+        env_cfg.events.obj_mass.params["distribution"] = "uniform"
+        env_cfg.events.obj_mass.params["recompute_inertia"] = True
+        print(f"[SuperMimic V2.2] Box mass DR overridden -> uniform abs [{parts[0]:.2f}, {parts[1]:.2f}] kg")
+
+    if float(args_cli.obj_com_range) > 0.0 and hasattr(env_cfg, "events"):
+        from isaaclab.managers import EventTermCfg as EventTerm, SceneEntityCfg
+        import sugar_rl.tasks.locomanip.mdp as locomanip_mdp
+
+        r_com = float(args_cli.obj_com_range)
+        env_cfg.events.obj_com = EventTerm(
+            func=locomanip_mdp.randomize_rigid_object_com,
+            mode="startup",
+            params={
+                "asset_cfg": SceneEntityCfg("obj"),
+                "com_range": {"x": (-r_com, r_com), "y": (-r_com, r_com), "z": (-r_com, r_com)},
+            },
+        )
+        print(f"[SuperMimic V2.2] Eccentric box CoM DR enabled -> uniform +-({r_com * 100.0:.1f} cm) xyz")
+
     if args_cli.log_dir is not None:
         log_dir = os.path.abspath(args_cli.log_dir)
     else:
@@ -480,15 +519,26 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         replay_capacity=args_cli.replay_capacity,
         history_len=max(1, int(args_cli.history_len)),
         use_box_sdf=bool(args_cli.use_box_sdf),
+        box_sdf_probes=int(args_cli.box_sdf_probes),
         use_delay_xi=bool(args_cli.use_delay_xi),
         depth_feat_dim=int(args_cli.depth_feat_dim),
         depth_hidden_dims=_dims(args_cli.depth_hidden),
         anchor_warmup_iters=int(args_cli.anchor_warmup_iters),
         anchor_mix_frac=float(args_cli.anchor_mix_frac),
+        anchor_anneal_start_iter=int(args_cli.anchor_anneal_start_iter),
+        anchor_anneal_end_iter=int(args_cli.anchor_anneal_end_iter),
+        anchor_final_frac=float(args_cli.anchor_final_frac),
+        anchor_tail_end_iter=int(args_cli.anchor_tail_end_iter),
+        anchor_tail_frac=float(args_cli.anchor_tail_frac),
         latent_bc_weight=float(args_cli.latent_bc_weight),
         depth_lag_min=int(args_cli.depth_lag_min),
         depth_lag_max=int(args_cli.depth_lag_max),
         depth_zoh_period=int(args_cli.depth_zoh_period),
+        depth_stack_frames=max(1, int(args_cli.depth_stack_frames)),
+        depth_stack_stride=max(1, int(args_cli.depth_stack_stride)),
+        depth_mirror_cam_y=float(args_cli.depth_mirror_cam_y),
+        mirror_sym_stride=max(0, int(args_cli.mirror_sym_stride)),
+        aux_load_weight=max(0.0, float(args_cli.aux_load_weight)),
         depth_bg_boxes=int(args_cli.depth_bg_boxes),
         depth_box_size_rand=float(args_cli.depth_box_size_rand),
         depth_noise_enabled=not bool(args_cli.no_depth_noise),
@@ -570,6 +620,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         obs_verify_atol=args_cli.obs_verify_atol,
         verify_reward_on_init=not args_cli.no_verify_reward,
         use_box_sdf=bool(args_cli.use_box_sdf),
+        box_sdf_probes=int(args_cli.box_sdf_probes),
         history_len=max(1, int(args_cli.history_len)),
         use_delay_xi=bool(args_cli.use_delay_xi),
     )

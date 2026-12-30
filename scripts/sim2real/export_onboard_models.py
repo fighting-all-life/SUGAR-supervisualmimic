@@ -218,9 +218,11 @@ def export_onboard_bundle(
         "soft_upper": [float(x) for x in act_params.soft_upper.tolist()],
     }
     if is_depth_trk:
+        c_img = max(1, int(getattr(trk_bundle.policy, "depth_in_channels", 1)))
         trk_meta["history_len"] = int(trk_bundle.policy.history_len)
         trk_meta["proprio_dim"] = int(trk_bundle.policy.proprio_dim)
-        trk_meta["depth_shape"] = [1, int(trk_bundle.policy.depth_shape[0]), int(trk_bundle.policy.depth_shape[1])]
+        trk_meta["depth_shape"] = [c_img, int(trk_bundle.policy.depth_shape[0]), int(trk_bundle.policy.depth_shape[1])]
+        trk_meta["depth_stack_stride"] = int(getattr(trk_bundle.policy, "depth_stack_stride", 4))
         trk_meta["camera_policy_cfg"] = dict(DEFAULT_G1_POLICY_CAMERA)
     meta_json_path = out_p / "tracker_meta.json"
     meta_json_path.write_text(json.dumps(trk_meta, indent=2), encoding="utf-8")

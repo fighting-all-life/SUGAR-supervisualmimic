@@ -160,17 +160,28 @@ class SuperMimicTrainCfg:
     bc_anneal_iters: int = 3500                      # Reaches bc_min_coef=0.0 at 70% of standard 5001-iter run
 
     # SuperVisualMimic-style Unified Single-Stage Depth (`stage="unified_depth"`, `policy_arch="multi_enc_depth"`)
-    history_len: int = HISTORY_LEN                   # 5 for legacy Tracker, 10 for unified_depth
-    use_box_sdf: bool = False                        # Append 15-sphere analytical 6-DoF box SDF (+60D -> 183D) to WM
+    history_len: int = HISTORY_LEN                   # 5 for legacy Tracker, 10 (V2.1) or 16 (V2.2) for unified_depth
+    use_box_sdf: bool = False                        # Append analytical 6-DoF box SDF (15 probes -> 183D, 18 -> 195D)
+    box_sdf_probes: int = 15                         # 15 (V2.1 183D) or 18 (V2.2 195D: +pelvis anterior +L/R thighs)
     use_delay_xi: bool = False                       # Append explicit actuator delay level (+1D -> 38D) to WM xi
     depth_feat_dim: int = 128                        # CNN depth embedding dimension
     depth_hidden_dims: tuple[int, ...] = (1024, 512, 256)
     anchor_warmup_iters: int = 450                   # Initial 100% Anchor warmup before 50/50 Anchor+Depth mix
     anchor_mix_frac: float = 0.50                    # Fraction of envs using AnchorEncoder after warmup
+    anchor_anneal_start_iter: int = 0                # V2.2 P0-1: iter to begin annealing anchor_frac (<=0 disables)
+    anchor_anneal_end_iter: int = 2700               # V2.2 P0-1: iter reaching anchor_final_frac
+    anchor_final_frac: float = 0.15                  # V2.2 P0-1: anchor_frac after main annealing stage
+    anchor_tail_end_iter: int = 3000                 # V2.2 P0-1: final tail iter reaching anchor_tail_frac
+    anchor_tail_frac: float = 0.05                   # V2.2 P0-1: final tail anchor_frac (<= anchor_final_frac)
     latent_bc_weight: float = 0.25                   # ||z_depth - sg(z_anchor)||^2 weight on depth slice
     depth_lag_min: int = 2                           # Minimum D435i transport lag in 50Hz steps (40ms)
     depth_lag_max: int = 3                           # Maximum D435i transport lag in 50Hz steps (60ms)
     depth_zoh_period: int = 2                        # Camera refresh cadence (2 = 25Hz ZOH)
+    depth_stack_frames: int = 1                      # V2.2 P0-2: temporal depth frames stacked along channel dim (1 or 3)
+    depth_stack_stride: int = 4                      # V2.2 P0-2: 50Hz control steps between stacked depth frames (4 = 0.08s)
+    depth_mirror_cam_y: float = 0.0                  # V2.2 P0-3: D435i +Y mount offset (0.01753m) for parallax-exact L_sym
+    mirror_sym_stride: int = 0                       # V2.2 P0-3: BPTT step stride for L_sym (0 = auto H//4 or H//8)
+    aux_load_weight: float = 0.0                     # V2.2 P1-1: training-only aux load (mass+CoM) Smooth-L1 weight
     depth_bg_boxes: int = 3                          # Random clutter boxes in analytical depth camera
     depth_box_size_rand: float = 0.15                # +-15% target box size randomization in depth camera
     depth_noise_enabled: bool = True                 # Enable realistic D435i Sobel/hole/Gaussian noise
@@ -333,7 +344,7 @@ def _build_optimizer(
 
     # Identify terminal linear output heads so only internal hidden 2D weight matrices use Muon
     excluded_ids: set[int] = set()
-    for attr in ("delta_head", "contact_head", "term_head"):
+    for attr in ("delta_head", "contact_head", "term_head", "aux_load_head"):
         sub = getattr(module, attr, None)
         if isinstance(sub, nn.Module):
             for p in sub.parameters():
@@ -421,13 +432,29 @@ def load_supermimic_policy(
     has_mask = any(k.endswith("residual_mask") for k in clean_sd)
     legs_res = bool(payload.get("legs_use_residual", not has_mask))
 
+    inferred_depth_ch = (
+        int(clean_sd["depth_encoder.cnn.0.weight"].shape[1])
+        if "depth_encoder.cnn.0.weight" in clean_sd
+        else 1
+    )
+    depth_in_ch = int(payload.get("depth_in_channels", inferred_depth_ch))
+    depth_stride = int(payload.get("depth_stack_stride", 4))
+    inferred_hist_len = (
+        int(clean_sd["proprio_rms.mean"].shape[0]) // 93
+        if "proprio_rms.mean" in clean_sd
+        else 10
+    )
+
     if arch == "multi_enc_depth":
+        use_aux_load = bool(payload.get("use_aux_load_head", any(k.startswith("aux_load_head.") for k in clean_sd)))
         policy: nn.Module = MultiEncoderDepthPolicy(
             priv_obs_dim=int(payload.get("obs_dim", PRIVILEGED_OBS_DIM)),
             cmd_dim=int(payload.get("cmd_dim", 36)),
-            history_len=int(payload.get("history_len", 10)),
+            history_len=int(payload.get("history_len", inferred_hist_len)),
             action_dim=int(payload.get("action_dim", 29)),
             depth_shape=tuple(payload.get("depth_shape", (58, 87))),
+            depth_in_channels=depth_in_ch,
+            depth_stack_stride=depth_stride,
             depth_feat_dim=int(payload.get("depth_feat_dim", 128)),
             latent_dim=int(payload.get("latent_dim", 32)),
             anchor_hidden_dims=tuple(payload.get("anchor_hidden_dims", (2048, 1024, 512, 256))),
@@ -436,13 +463,17 @@ def load_supermimic_policy(
             use_ref_residual=bool(payload.get("use_ref_residual", False)),
             joint_names=payload.get("joint_names"),
             legs_use_residual=legs_res,
+            use_aux_load_head=use_aux_load,
+            aux_load_dim=int(payload.get("aux_load_dim", 4)),
         ).to(device)
     elif arch == "depth_tracker":
         policy = StandaloneDepthTrackerPolicy(
             cmd_dim=int(payload.get("cmd_dim", 36)),
-            history_len=int(payload.get("history_len", 10)),
+            history_len=int(payload.get("history_len", inferred_hist_len)),
             action_dim=int(payload.get("action_dim", 29)),
             depth_shape=tuple(payload.get("depth_shape", (58, 87))),
+            depth_in_channels=depth_in_ch,
+            depth_stack_stride=depth_stride,
             depth_feat_dim=int(payload.get("depth_feat_dim", 128)),
             latent_dim=int(payload.get("latent_dim", 32)),
             depth_hidden_dims=tuple(payload.get("depth_hidden_dims", (1024, 512, 256))),
@@ -548,7 +579,7 @@ class SuperMimicTrainer:
         self.task.upper_smooth_mult = float(self.cfg.upper_smooth_mult)
         if self.cfg.use_box_sdf:
             self.task.use_box_sdf = True
-            self.task.wm_state_feat_dim = WM_STATE_FEAT_SDF_DIM
+            self.task.set_box_sdf_probes(int(self.cfg.box_sdf_probes))
         self.task.history_len = max(1, int(self.cfg.history_len))
 
         # Auto-detect Refiner vs Tracker vs Unified-Depth
@@ -606,6 +637,8 @@ class SuperMimicTrainer:
                 history_len=self.cfg.history_len,
                 action_dim=29,
                 depth_shape=(58, 87),
+                depth_in_channels=max(1, int(self.cfg.depth_stack_frames)),
+                depth_stack_stride=max(1, int(self.cfg.depth_stack_stride)),
                 depth_feat_dim=self.cfg.depth_feat_dim,
                 latent_dim=self.cfg.actor_latent_dim,
                 anchor_hidden_dims=self.cfg.actor_hidden_dims,
@@ -617,6 +650,8 @@ class SuperMimicTrainer:
                 joint_names=self.fk.env_joint_names,
                 legs_use_residual=self.cfg.legs_use_residual,
                 init_std=self.cfg.init_noise_std,
+                use_aux_load_head=(float(self.cfg.aux_load_weight) > 0.0),
+                aux_load_dim=4,
             ).to(self.learner_device)
         elif pol_arch == "enc_dec":
             self._raw_policy = EncDecSuperMimicPolicy(
@@ -783,6 +818,13 @@ class SuperMimicTrainer:
         elif raw_xi.shape[-1] > self._xi_dim:
             raw_xi = raw_xi[:, : self._xi_dim]
         self.replay.set_env_xi(raw_xi)
+        if hasattr(self.bridge, "extract_obj_load_gt"):
+            self._env_obj_load_gt: Tensor = self.bridge.extract_obj_load_gt().to(self.device)
+        else:
+            self._env_obj_load_gt = torch.zeros((self.num_envs, 4), dtype=torch.float32, device=self.device)
+            if raw_xi.shape[-1] > 4:
+                self._env_obj_load_gt[:, 0] = torch.log(raw_xi[:, 4].clamp(0.1, 20.0))
+        self._learner_env_obj_load_gt: Tensor = self._env_obj_load_gt.to(self.learner_device)
 
         # Analytical D435i depth cameras & Actor proprio/depth rings for `unified_depth`
         self._actor_depth_cam: DynamicBoxDepthCamera | None = None
@@ -813,6 +855,8 @@ class SuperMimicTrainer:
                 lag_min=self.cfg.depth_lag_min,
                 lag_max=self.cfg.depth_lag_max,
                 zoh_period=self.cfg.depth_zoh_period,
+                stack_frames=self.cfg.depth_stack_frames,
+                stack_stride=self.cfg.depth_stack_stride,
                 device=self.device,
             )
             self._actor_depth_ctx = self._actor_depth_cam.sample_episode_context(
@@ -944,12 +988,34 @@ class SuperMimicTrainer:
         self._sync_ema_buffers()
 
     def current_anchor_frac(self, iteration: int) -> float:
-        """Return fraction of envs/batch driven by `AnchorEncoder` (`1.0` during warmup, else `anchor_mix_frac`)."""
+        """Return fraction of envs/batch driven by `AnchorEncoder`.
+
+        - `it < anchor_warmup_iters`: `1.0` (100% Anchor warmup)
+        - `anchor_anneal_start_iter <= 0` or `it <= anchor_anneal_start_iter`: constant `anchor_mix_frac`
+        - V2.2 P0-1 two-stage late annealing:
+            `anchor_anneal_start_iter -> anchor_anneal_end_iter`: linear `anchor_mix_frac -> anchor_final_frac`
+            `anchor_anneal_end_iter   -> anchor_tail_end_iter`:   linear `anchor_final_frac -> anchor_tail_frac`
+        """
         if self.stage != "unified_depth":
             return 1.0
-        if int(iteration) < int(self.cfg.anchor_warmup_iters):
+        it = int(iteration)
+        if it < int(self.cfg.anchor_warmup_iters):
             return 1.0
-        return max(0.0, min(1.0, float(self.cfg.anchor_mix_frac)))
+        base = max(0.0, min(1.0, float(self.cfg.anchor_mix_frac)))
+        a_start = int(self.cfg.anchor_anneal_start_iter)
+        if a_start <= 0 or it <= a_start:
+            return base
+        a_end = max(a_start + 1, int(self.cfg.anchor_anneal_end_iter))
+        fin = max(0.0, min(base, float(self.cfg.anchor_final_frac)))
+        if it <= a_end:
+            prog = float(it - a_start) / float(a_end - a_start)
+            return float(base + (fin - base) * prog)
+        t_end = int(self.cfg.anchor_tail_end_iter)
+        tail = max(0.0, min(fin, float(self.cfg.anchor_tail_frac)))
+        if t_end <= a_end:
+            return fin
+        prog2 = min(1.0, float(it - a_end) / float(t_end - a_end))
+        return float(fin + (tail - fin) * prog2)
 
     def current_delay_probs(self, iteration: int) -> tuple[float, float]:
         """Return causal 1-step & 2-step delay probs, with optional linear ramp over `delay_warmup_iters`."""
@@ -1109,13 +1175,14 @@ class SuperMimicTrainer:
         dones_buf = torch.empty((T, N), dtype=torch.bool, device=self.device)
         values_buf = torch.empty((T, N), dtype=torch.float32, device=self.device)
 
-        is_proxy = self._env_index_vec < self.proxy_env_count
-        proxy_done = torch.zeros((), device=self.device)
-        proxy_succ = torch.zeros((), device=self.device)
-        proxy_prog = torch.zeros((), device=self.device)
         is_unified_depth = self.stage == "unified_depth"
         anchor_frac_cur = self.current_anchor_frac(iteration) if is_unified_depth else 1.0
         anchor_n_cur = int(round(N * anchor_frac_cur)) if is_unified_depth else N
+        eff_proxy_count = min(self.proxy_env_count, anchor_n_cur) if is_unified_depth else self.proxy_env_count
+        is_proxy = self._env_index_vec < eff_proxy_count
+        proxy_done = torch.zeros((), device=self.device)
+        proxy_succ = torch.zeros((), device=self.device)
+        proxy_prog = torch.zeros((), device=self.device)
         depth_env_mask = (self._env_index_vec >= anchor_n_cur) if (is_unified_depth and anchor_n_cur < N) else None
         depth_det_n = max(1, int(round((N - anchor_n_cur) * self.cfg.collect_det_frac))) if (is_unified_depth and anchor_n_cur < N) else 0
         is_depth_det = (
@@ -2317,8 +2384,10 @@ class SuperMimicTrainer:
         res_jerk_accum = torch.zeros((), dtype=torch.float32, device=ldev)
         sym_loss_accum = torch.zeros((), dtype=torch.float32, device=ldev)
         load_jerk_accum = torch.zeros((), dtype=torch.float32, device=ldev)
+        aux_load_accum = torch.zeros((), dtype=torch.float32, device=ldev)
         img_crit_loss_accum = torch.zeros((), dtype=torch.float32, device=ldev)
         img_crit_updates = 0
+        aux_load_w = float(self.cfg.aux_load_weight)
 
         try:
             for _ in range(self.cfg.policy_updates_per_iter):
@@ -2331,6 +2400,7 @@ class SuperMimicTrainer:
                 mb_jerk_sum = torch.zeros((), dtype=torch.float32, device=ldev)
                 mb_sym_sum = torch.zeros((), dtype=torch.float32, device=ldev)
                 mb_ljerk_sum = torch.zeros((), dtype=torch.float32, device=ldev)
+                mb_aux_sum = torch.zeros((), dtype=torch.float32, device=ldev)
 
                 for _mb_i in range(num_mb):
                     starts = l_replay.sample_imagination_starts(
@@ -2391,8 +2461,9 @@ class SuperMimicTrainer:
                     )
                     fk_cur = l_task.run_fk(s_cur, with_quat=False, with_anchor_quat=False)
 
-                    # Pre-fill lagged DepthPoseRing for depth slice `[anchor_n:]` from real history frames
+                    # Pre-fill lagged DepthPoseRing (+ temporal depth stack when stack_frames > 1) from true history
                     depth_ring: DepthPoseRing | None = None
+                    depth_img_d0: Tensor | None = None
                     d_ctx: Any = None
                     if depth_n > 0:
                         d_ctx = l_cam.sample_episode_context(
@@ -2407,6 +2478,8 @@ class SuperMimicTrainer:
                             lag_min=self.cfg.depth_lag_min,
                             lag_max=self.cfg.depth_lag_max,
                             zoh_period=self.cfg.depth_zoh_period,
+                            stack_frames=self.cfg.depth_stack_frames,
+                            stack_stride=self.cfg.depth_stack_stride,
                             device=ldev,
                         )
                         sync_ph = (
@@ -2414,44 +2487,12 @@ class SuperMimicTrainer:
                             if self.cfg.depth_zoh_period > 1
                             else 0
                         )
-                        all_d_ids = torch.arange(depth_n, dtype=torch.long, device=ldev)
-                        with torch.no_grad():
-                            hs_d = starts.hist_states[anchor_n:]  # (depth_n, L, 84)
-                            r_len = depth_ring.ring_len
-                            seed_len = min(r_len, hs_d.shape[1])
-                            s_seed0 = hs_d[:, -seed_len]
-                            fk_seed0 = l_task.run_fk(s_seed0, with_quat=False, with_anchor_quat=False)
-                            depth_ring.reset_envs(
-                                all_d_ids,
-                                fk_seed0,
-                                s_seed0[:, 71:74],
-                                quat_to_rotmat(s_seed0[:, 74:78]),
-                                d_ctx,
-                                sync_zoh_phase=sync_ph,
-                            )
-                            for k_s in range(1, seed_len):
-                                s_k = hs_d[:, -seed_len + k_s]
-                                fk_k = l_task.run_fk(s_k, with_quat=False, with_anchor_quat=False)
-                                # Fill ring history slots without triggering unnecessary renders until final slot
-                                depth_ring._head = (depth_ring._head + 1) % r_len
-                                cap_sk, cap_ek = extract_g1_capsules_from_fk(fk_k)
-                                depth_ring._torso_pos[depth_ring._head, all_d_ids] = fk_k.anchor_pos_w
-                                depth_ring._torso_rot[depth_ring._head, all_d_ids] = fk_k.anchor_rotmat_w
-                                depth_ring._obj_pos[depth_ring._head, all_d_ids] = s_k[:, 71:74]
-                                depth_ring._obj_rot[depth_ring._head, all_d_ids] = quat_to_rotmat(s_k[:, 74:78])
-                                depth_ring._cap_s[depth_ring._head, all_d_ids] = cap_sk
-                                depth_ring._cap_e[depth_ring._head, all_d_ids] = cap_ek
-                            # Render initial lagged depth frame at tau=0
-                            slot0 = (depth_ring._head - depth_ring._lag) % r_len
-                            depth_ring._cached_img = l_cam.render_from_poses(
-                                depth_ring._torso_pos[slot0, all_d_ids],
-                                depth_ring._torso_rot[slot0, all_d_ids],
-                                depth_ring._obj_pos[slot0, all_d_ids],
-                                depth_ring._obj_rot[slot0, all_d_ids],
-                                depth_ring._cap_s[slot0, all_d_ids],
-                                depth_ring._cap_e[slot0, all_d_ids],
-                                d_ctx,
-                            )
+                        depth_img_d0 = depth_ring.seed_from_state_history(
+                            l_task,
+                            starts.hist_states[anchor_n:],
+                            d_ctx,
+                            sync_zoh_phase=sync_ph,
+                        )
 
                     if has_slice_api:
                         ref_slice = l_mref.get_imagination_slice(m_ids, t_0, H, need_ref_cur=True)
@@ -2538,8 +2579,24 @@ class SuperMimicTrainer:
                     step_rate_list: list[Tensor] = []
                     step_jerk_list: list[Tensor] = []
                     sym_loss_terms: list[Tensor] = []
+                    aux_load_terms: list[Tensor] = []
                     sym_w_cfg = float(self.cfg.mirror_sym_weight)
-                    sym_stride = max(1, H // 4)
+                    if int(self.cfg.mirror_sym_stride) > 0:
+                        sym_stride = max(1, int(self.cfg.mirror_sym_stride))
+                    else:
+                        sym_stride = max(1, H // 8) if float(self.cfg.mirror_sym_frac) >= 0.40 else max(1, H // 4)
+                    cam_y_mir = float(self.cfg.depth_mirror_cam_y)
+                    use_aux_load = (
+                        aux_load_w > 0.0
+                        and bool(getattr(self._raw_policy, "use_aux_load_head", False))
+                        and depth_n > 0
+                        and starts.env_ids is not None
+                    )
+                    load_gt_d = (
+                        self._learner_env_obj_load_gt[starts.env_ids[anchor_n:]]
+                        if use_aux_load
+                        else None
+                    )
                     upper_mult = float(self.cfg.upper_smooth_mult)
 
                     for tau in range(H):
@@ -2599,7 +2656,7 @@ class SuperMimicTrainer:
 
                         if depth_n > 0 and depth_ring is not None:
                             if tau == 0:
-                                depth_img_d: Tensor | None = depth_ring._cached_img
+                                depth_img_d: Tensor | None = depth_img_d0
                             else:
                                 fk_d = FKResult(
                                     tracked_pos_w=fk_cur.tracked_pos_w[anchor_n:].detach(),
@@ -2630,15 +2687,36 @@ class SuperMimicTrainer:
                             depth_img_d = None
                             cmd_36_d = None
 
-                        a_cur, res_cur, step_lbc = self._raw_policy.forward_unified(
-                            obs_priv_cur,
-                            depth_img_d,
-                            cmd_36_d,
-                            prop_hist_cur,
-                            anchor_count=anchor_n,
-                            q_ref=ref_jpos,
-                            compute_latent_bc=(depth_n > 0),
-                        )
+                        if use_aux_load:
+                            a_cur, res_cur, step_lbc, z_d_cur = self._raw_policy.forward_unified(
+                                obs_priv_cur,
+                                depth_img_d,
+                                cmd_36_d,
+                                prop_hist_cur,
+                                anchor_count=anchor_n,
+                                q_ref=ref_jpos,
+                                compute_latent_bc=(depth_n > 0),
+                                return_depth_latent=True,
+                            )
+                            if z_d_cur is not None and load_gt_d is not None:
+                                c_d_tau = ref_cur.contact_label[anchor_n:].float()
+                                c_sum = c_d_tau.sum()
+                                if float(c_sum.item()) > 0.5:
+                                    pred_load = self._raw_policy.predict_aux_load(z_d_cur)
+                                    per_env_load = F.smooth_l1_loss(
+                                        pred_load, load_gt_d, beta=0.5, reduction="none"
+                                    ).mean(dim=-1)
+                                    aux_load_terms.append((per_env_load * c_d_tau).sum() / c_sum.clamp_min(1.0))
+                        else:
+                            a_cur, res_cur, step_lbc = self._raw_policy.forward_unified(
+                                obs_priv_cur,
+                                depth_img_d,
+                                cmd_36_d,
+                                prop_hist_cur,
+                                anchor_count=anchor_n,
+                                q_ref=ref_jpos,
+                                compute_latent_bc=(depth_n > 0),
+                            )
 
                         step0_f = 1.0 if tau == 0 else 0.0
                         step_ge2_f = 1.0 if tau >= 2 else 0.0
@@ -2669,7 +2747,10 @@ class SuperMimicTrainer:
                             and (tau % sym_stride == 0)
                         ):
                             sym_n = max(1, min(depth_n, int(round(depth_n * float(self.cfg.mirror_sym_frac)))))
-                            d_mir = l_task.mirror_depth_img(depth_img_d[:sym_n].detach())
+                            d_mir = l_task.mirror_depth_img(
+                                depth_img_d[:sym_n].detach(),
+                                cam_y_offset=cam_y_mir,
+                            )
                             c_mir = l_task.mirror_cmd_36(cmd_36_d[:sym_n].detach())
                             p_mir = l_task.mirror_pure_proprio_history(
                                 prop_hist_cur[anchor_n : anchor_n + sym_n].detach(),
@@ -2922,13 +3003,21 @@ class SuperMimicTrainer:
                         load_jerk_raw = torch.zeros((), dtype=torch.float32, device=ldev)
                         load_jerk_loss = load_jerk_raw
 
-                    # M3: Online mirror equivariance loss
+                    # M3: Online mirror equivariance loss (V2.2 parallax-corrected)
                     if sym_loss_terms:
                         sym_loss_raw = torch.stack(sym_loss_terms).mean()
                         sym_loss_term = sym_w_cfg * sym_loss_raw
                     else:
                         sym_loss_raw = torch.zeros((), dtype=torch.float32, device=ldev)
                         sym_loss_term = sym_loss_raw
+
+                    # P1-1: Training-only contact-gated auxiliary load (mass + CoM) prediction loss
+                    if aux_load_terms:
+                        aux_load_raw = torch.stack(aux_load_terms).mean()
+                        aux_load_term = aux_load_w * aux_load_raw
+                    else:
+                        aux_load_raw = torch.zeros((), dtype=torch.float32, device=ldev)
+                        aux_load_term = aux_load_raw
 
                     actor_obj = -imagined_return.mean() / denom_h
                     policy_loss = (
@@ -2938,6 +3027,7 @@ class SuperMimicTrainer:
                         + res_jerk_loss
                         + load_jerk_loss
                         + sym_loss_term
+                        + aux_load_term
                     ) / float(num_mb)
                     policy_loss.backward()
 
@@ -2953,6 +3043,7 @@ class SuperMimicTrainer:
                     mb_jerk_sum = mb_jerk_sum + (res_jerk_sum / denom_h).detach()
                     mb_sym_sum = mb_sym_sum + sym_loss_raw.detach()
                     mb_ljerk_sum = mb_ljerk_sum + load_jerk_raw.detach()
+                    mb_aux_sum = mb_aux_sum + aux_load_raw.detach()
 
                 gn_pol = self._clip_and_step_opt(self._raw_policy, self.policy_opt)
                 if torch.isfinite(gn_pol):
@@ -2983,6 +3074,7 @@ class SuperMimicTrainer:
                 res_jerk_accum = res_jerk_accum + mb_jerk_sum * inv_mb
                 sym_loss_accum = sym_loss_accum + mb_sym_sum * inv_mb
                 load_jerk_accum = load_jerk_accum + mb_ljerk_sum * inv_mb
+                aux_load_accum = aux_load_accum + mb_aux_sum * inv_mb
         finally:
             if not self.pipeline_active:
                 _freeze_params(l_wm, False)
@@ -2996,6 +3088,7 @@ class SuperMimicTrainer:
             "policy/res_jerk": float((res_jerk_accum / denom).item()),
             "policy/mirror_sym": float((sym_loss_accum / denom).item()),
             "policy/load_jerk": float((load_jerk_accum / denom).item()),
+            "policy/aux_load": float((aux_load_accum / denom).item()),
             "policy/action_std": float(self._raw_policy.std().mean().detach().item()),
             "policy/latent_bc": float((lbc_accum / denom).item()),
             "policy/anchor_frac": float(anchor_frac),
@@ -3873,12 +3966,18 @@ class SuperMimicTrainer:
             payload["cmd_dim"] = raw_pol.cmd_dim
             payload["history_len"] = raw_pol.history_len
             payload["depth_shape"] = raw_pol.depth_shape
+            payload["depth_in_channels"] = raw_pol.depth_in_channels
+            payload["depth_stack_stride"] = raw_pol.depth_stack_stride
             payload["depth_feat_dim"] = raw_pol.depth_feat_dim
             payload["latent_dim"] = raw_pol.latent_dim
             payload["anchor_hidden_dims"] = raw_pol.anchor_hidden_dims
             payload["depth_hidden_dims"] = raw_pol.depth_hidden_dims
             payload["dec_hidden_dims"] = raw_pol.dec_hidden_dims
+            payload["use_aux_load_head"] = bool(raw_pol.use_aux_load_head)
+            payload["aux_load_dim"] = int(raw_pol.aux_load_dim)
             payload["use_box_sdf"] = bool(self.task.use_box_sdf)
+            payload["box_sdf_probes"] = int(self.task.box_sdf_probes)
+            payload["wm_state_feat_dim"] = int(self.task.wm_state_feat_dim)
             payload["xi_dim"] = int(self._xi_dim)
         elif is_enc_dec:
             payload["goal_dim"] = raw_pol.goal_dim
@@ -3932,6 +4031,8 @@ class SuperMimicTrainer:
                 "obs_dim": raw_pol.cmd_dim + raw_pol.proprio_dim,
                 "action_dim": raw_pol.action_dim,
                 "depth_shape": raw_pol.depth_shape,
+                "depth_in_channels": raw_pol.depth_in_channels,
+                "depth_stack_stride": raw_pol.depth_stack_stride,
                 "depth_feat_dim": raw_pol.depth_feat_dim,
                 "latent_dim": raw_pol.latent_dim,
                 "depth_hidden_dims": raw_pol.depth_hidden_dims,
@@ -4083,6 +4184,11 @@ class SuperMimicTrainer:
                 if "policy/bc_loss" in pol_stats
                 else (
                     f" | lbc={pol_stats.get('policy/latent_bc', 0.0):.4f} (anc={pol_stats.get('policy/anchor_frac', 1.0):.2f})"
+                    + (
+                        f" | aux={pol_stats['policy/aux_load']:.3f}"
+                        if pol_stats.get("policy/aux_load", 0.0) > 0.0
+                        else ""
+                    )
                     if "policy/latent_bc" in pol_stats
                     else ""
                 )

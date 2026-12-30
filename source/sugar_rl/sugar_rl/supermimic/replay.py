@@ -39,16 +39,17 @@ class WMSequenceBatch:
 
 @dataclass
 class ImaginationStartBatch:
-    """Sampled starting states (and optional 5-frame history) for 32-step BPTT."""
+    """Sampled starting states (and optional L-frame history) for 32-step BPTT."""
 
     states: Tensor              # (B, 84)
     prev_actions: Tensor        # (B, 29)
     motion_ids: Tensor          # (B,) long
     time_steps: Tensor          # (B,) long
-    xi: Tensor                  # (B, 37)
+    xi: Tensor                  # (B, 37 or 38)
     feet_air_time: Tensor       # (B, 2)
-    hist_states: Tensor | None = None        # (B, 5, 84) when `need_history=True`
-    hist_last_actions: Tensor | None = None  # (B, 5, 29) when `need_history=True`
+    hist_states: Tensor | None = None        # (B, L, 84) when `need_history=True`
+    hist_last_actions: Tensor | None = None  # (B, L, 29) when `need_history=True`
+    env_ids: Tensor | None = None            # (B,) long source environment index for per-env GT supervision
 
 
 class HOIReplayBuffer:
@@ -366,6 +367,7 @@ class HOIReplayBuffer:
                 time_steps=time_steps,
                 xi=xi,
                 feet_air_time=feet_air,
+                env_ids=env_ids,
             )
 
         # Reconstruct L-step history [t-(L-1), ..., t] within the same episode (`ep_id >= 0`),
@@ -411,6 +413,7 @@ class HOIReplayBuffer:
             feet_air_time=feet_air,
             hist_states=hist_states,
             hist_last_actions=hist_actions,
+            env_ids=env_ids,
         )
 
     @torch.no_grad()

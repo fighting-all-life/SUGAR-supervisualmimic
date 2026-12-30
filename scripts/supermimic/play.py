@@ -179,12 +179,16 @@ def main() -> None:
             noise=DepthNoiseCfg(enabled=not bool(args_cli.no_depth_noise)),
         )
         depth_cam = DynamicBoxDepthCamera(cam_cfg, compile_kernels=False).to(device)
+        d_stack_c = int(getattr(policy, "depth_in_channels", 1))
+        d_stack_s = int(getattr(policy, "depth_stack_stride", 4))
         depth_ring = DepthPoseRing(
             n_envs,
             depth_cam,
             lag_min=int(args_cli.depth_lag_min),
             lag_max=int(args_cli.depth_lag_max),
             zoh_period=int(args_cli.depth_zoh_period),
+            stack_frames=d_stack_c,
+            stack_stride=d_stack_s,
             device=device,
         )
         depth_ctx = depth_cam.sample_episode_context(
@@ -195,7 +199,8 @@ def main() -> None:
         hist_ready = torch.zeros((n_envs,), dtype=torch.bool, device=device)
         print(
             f"[SuperMimic Play] End-to-End Depth Policy active (arch={policy.policy_arch}, "
-            f"history_len={h_len}, lag={args_cli.depth_lag_min}..{args_cli.depth_lag_max}, "
+            f"history_len={h_len}, depth_stack={d_stack_c}x(stride={d_stack_s}), "
+            f"lag={args_cli.depth_lag_min}..{args_cli.depth_lag_max}, "
             f"zoh={args_cli.depth_zoh_period}, noise={not args_cli.no_depth_noise})"
         )
 

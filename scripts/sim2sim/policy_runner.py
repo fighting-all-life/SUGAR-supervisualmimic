@@ -155,6 +155,8 @@ def load_tracker_checkpoint(
                 history_len=pol.history_len,
                 action_dim=pol.action_dim,
                 depth_shape=pol.depth_shape,
+                depth_in_channels=getattr(pol, "depth_in_channels", 1),
+                depth_stack_stride=getattr(pol, "depth_stack_stride", 4),
                 depth_feat_dim=pol.depth_feat_dim,
                 latent_dim=pol.latent_dim,
                 depth_hidden_dims=pol.depth_hidden_dims,
@@ -422,6 +424,10 @@ class MuJoCoSim2SimRunner:
         # 2. Load Tracker policy & resolve exact 29-DoF joint bijection
         self.tracker = load_tracker_checkpoint(tracker_ckpt, device=self.device)
         self.history_len: int = int(getattr(self.tracker.policy, "history_len", HISTORY_LEN))
+        self.depth_in_channels: int = max(1, int(getattr(self.tracker.policy, "depth_in_channels", 1)))
+        self.depth_stack_stride: int = max(1, int(getattr(self.tracker.policy, "depth_stack_stride", 4)))
+        self._depth_ring_len: int = (self.depth_in_channels - 1) * self.depth_stack_stride + 1
+        self._depth_stack_ring: Tensor | None = None
         self._depth_cam: Any = None
         self._depth_fk: Any = None
         self.last_depth_img: np.ndarray | None = None
@@ -1063,6 +1069,7 @@ class MuJoCoSim2SimRunner:
         self.is_safe_standing = False
         self._pending_async_gen = None
         self._latched_lio_anchor = None
+        self._depth_stack_ring = None
         if self.onboard_depth_sim:
             st_obs = self._render_and_fuse_onboard_sensors(st_obs, contact_intent=0.0, is_reset=True)
         init_cam = (st_obs["obj_pos_b"].clone(), st_obs["obj_quat_b"].clone(), st_obs["obj_ori_6d"].clone())
@@ -1185,6 +1192,7 @@ class MuJoCoSim2SimRunner:
                 exec_advance_50hz=adv,
                 rtc_mode=self.rtc_mode,
                 rtc_delay_steps=self.rtc_delay_steps,
+                rtc_delay_50hz=self.gen_async_delay_steps,
                 rtc_overlap_steps=self.rtc_overlap_steps,
                 rtc_guidance_weight=self.rtc_guidance_weight,
             )
@@ -1295,6 +1303,16 @@ class MuJoCoSim2SimRunner:
                 apply_noise=False,
             )
             self.last_depth_img = depth_img[0, 0].detach().cpu().numpy()
+            if self.depth_in_channels > 1:
+                if self._depth_stack_ring is None:
+                    self._depth_stack_ring = depth_img.expand(1, self._depth_ring_len, -1, -1).clone()
+                else:
+                    if self._depth_ring_len > 1:
+                        self._depth_stack_ring[:, :-1] = self._depth_stack_ring[:, 1:].clone()
+                    self._depth_stack_ring[:, -1] = depth_img[:, 0]
+                depth_in = self._depth_stack_ring[:, :: self.depth_stack_stride]
+            else:
+                depth_in = depth_img
             proprio_hist = torch.cat(
                 [
                     self.history.base_ang_vel.reshape(1, -1),
@@ -1305,7 +1323,7 @@ class MuJoCoSim2SimRunner:
                 ],
                 dim=-1,
             )
-            raw_action = self.tracker.policy.act_inference(depth_img, self.current_cmd_36, proprio_hist)
+            raw_action = self.tracker.policy.act_inference(depth_in, self.current_cmd_36, proprio_hist)
         else:
             obs_510 = torch.cat(
                 [

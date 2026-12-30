@@ -53,6 +53,7 @@ class RuntimeConfig:
     rtc_mode: str = "off"                     # "off" | "inpaint" | "vjp" (V2.0 VLA-style Real-Time Chunking)
     rtc_overlap_steps: int = 4                # 10 Hz soft-decay overlap window (4 steps = 0.4 s)
     rtc_delay_steps: int = 0                  # 10 Hz hard-locked latency prefix
+    rtc_delay_50hz: int = -1                  # V2.2 P1-2: 50 Hz async delay prefix (-1 = auto from simulated_gen_async_delay_steps)
     rtc_guidance_weight: float = 1.0          # RTC guidance strength
     enable_settle_latch: bool = True
     settle_latch_xy_thresh: float = 0.55
@@ -67,7 +68,9 @@ class RuntimeConfig:
     action_ema_alpha: float = 1.0
     simulated_gen_async_delay_steps: int = 0  # Stage 0 simulation of 40-80ms (2-4 steps) async Generator latency
     perception_mode: str = "legacy_pose"      # "legacy_pose" | "e2e_depth"
-    history_len: int = HISTORY_LEN            # 5 for legacy 510-D Tracker, 10 for E2E Depth Tracker
+    history_len: int = HISTORY_LEN            # 5 for legacy 510-D Tracker, 10 (V2.1) or 16 (V2.2) for E2E Depth Tracker
+    depth_in_channels: int = 1                # V2.2 P0-2: stacked depth frames along channel dim (1 or 3)
+    depth_stack_stride: int = 4               # V2.2 P0-2: 50 Hz control steps between stacked depth frames
 
 
 @dataclass
@@ -208,6 +211,11 @@ class PolicyRuntime:
         self.gen_interval = min(int(cfg.generator_call_interval), self.act_buf_len)
         self.history_len = max(1, int(cfg.history_len))
         self.is_e2e_depth = str(cfg.perception_mode).lower() == "e2e_depth"
+        self.depth_in_channels = max(1, int(cfg.depth_in_channels))
+        self.depth_stack_stride = max(1, int(cfg.depth_stack_stride))
+        self._depth_ring_len = (self.depth_in_channels - 1) * self.depth_stack_stride + 1
+        self._depth_stack_ring = np.zeros((self._depth_ring_len, 58, 87), dtype=np.float32)
+        self._depth_stack_seeded = False
 
         # Rolling buffers
         self.hist_ang_vel = np.zeros((self.history_len, 3), dtype=np.float32)
@@ -273,6 +281,50 @@ class PolicyRuntime:
         self._pending_async_plan: tuple[int, int, np.ndarray] | None = None
         self.rtc_prev_chunk_bfs: np.ndarray | None = None
         self.rtc_exec_advance_steps: int = 0  # (trigger_step, ready_step, pred_bfs)
+
+    @property
+    def effective_rtc_delay_50hz(self) -> int:
+        """Resolved 50 Hz async RTC prefix delay (explicit `rtc_delay_50hz` or `simulated_gen_async_delay_steps`)."""
+        if int(self.cfg.rtc_delay_50hz) >= 0:
+            return int(self.cfg.rtc_delay_50hz)
+        return max(0, int(self.cfg.simulated_gen_async_delay_steps))
+
+    def _seed_depth_stack(self, depth_img: Optional[np.ndarray]) -> None:
+        if not self.is_e2e_depth or depth_img is None:
+            self._depth_stack_seeded = False
+            return
+        frame = np.asarray(depth_img, dtype=np.float32).reshape(-1, 58, 87)[-1]
+        self._depth_stack_ring[:] = frame[None, :, :]
+        self._depth_stack_seeded = True
+
+    def _push_depth_stack(self, depth_img: Optional[np.ndarray]) -> None:
+        if not self.is_e2e_depth or depth_img is None or self.depth_in_channels <= 1:
+            return
+        frame = np.asarray(depth_img, dtype=np.float32).reshape(-1, 58, 87)[-1]
+        if not self._depth_stack_seeded:
+            self._depth_stack_ring[:] = frame[None, :, :]
+            self._depth_stack_seeded = True
+            return
+        if self._depth_ring_len > 1:
+            self._depth_stack_ring[:-1] = self._depth_stack_ring[1:]
+        self._depth_stack_ring[-1] = frame
+
+    def _get_stacked_depth_input(self, depth_img: np.ndarray) -> np.ndarray:
+        arr = np.asarray(depth_img, dtype=np.float32)
+        if self.depth_in_channels <= 1:
+            return arr.reshape(1, 1, 58, 87)
+        if arr.ndim == 4 and arr.shape[1] == self.depth_in_channels:
+            return arr.reshape(1, self.depth_in_channels, 58, 87)
+        if arr.ndim == 3 and arr.shape[0] == self.depth_in_channels:
+            return arr.reshape(1, self.depth_in_channels, 58, 87)
+        frame = arr.reshape(-1, 58, 87)[-1]
+        if not self._depth_stack_seeded:
+            self._depth_stack_ring[:] = frame[None, :, :]
+            self._depth_stack_seeded = True
+        else:
+            self._depth_stack_ring[-1] = frame
+        # Return chronological oldest -> newest `(1, C, 58, 87)`
+        return self._depth_stack_ring[:: self.depth_stack_stride][None, :, :, :].copy()
 
     def _resolve_init_cmd_mode(self) -> str:
         if self.cfg.init_cmd_mode == "auto":
@@ -409,6 +461,7 @@ class PolicyRuntime:
         self._action_delay_seeded = False
         self._ema_action = None
         self._pending_async_plan = None
+        self._seed_depth_stack(init_obs.depth_img)
 
         if initial_fixed_cmd_bfs is not None or self.generator_infer_fn is None:
             init_bfs = (
@@ -481,6 +534,8 @@ class PolicyRuntime:
         self.deadlock_counter = 0
         self.deadlock_escapes = 0
         self._pending_async_plan = None
+        if not self._depth_stack_seeded:
+            self._seed_depth_stack(obs.depth_img)
 
         start_tail_bfs: np.ndarray | None = None
         if self._resolve_init_cmd_mode() == "zero_stand":
@@ -569,7 +624,7 @@ class PolicyRuntime:
         if self.is_e2e_depth:
             if obs.depth_img is None:
                 raise ValueError("`RuntimeObservation.depth_img` is required in `e2e_depth` mode!")
-            dep = np.asarray(obs.depth_img, dtype=np.float32).reshape(1, 1, 58, 87)
+            dep = self._get_stacked_depth_input(obs.depth_img)
             cmd = self.current_cmd_36_pol.astype(np.float32).reshape(1, 36)
             prop = self.assemble_proprio_hist_flat()
             raw_act = np.asarray(self.tracker_infer_fn(dep, cmd, prop), dtype=np.float64).reshape(29)  # type: ignore[call-arg]
@@ -622,6 +677,7 @@ class PolicyRuntime:
         self.hist_actions[-1] = np.asarray(raw_action_pol, dtype=np.float32).reshape(29)
         self.hist_proj_grav[:-1] = self.hist_proj_grav[1:]
         self.hist_proj_grav[-1] = np.asarray(next_obs.project_gravity, dtype=np.float32).reshape(3)
+        self._push_depth_stack(next_obs.depth_img)
 
         has_box_metrics = (
             math.isfinite(float(next_obs.obj_z_m))
@@ -790,6 +846,12 @@ class PolicyRuntime:
                 elif not escaped:
                     if planner is not None:
                         if planner.pending is None and self.step_count - self.gen_plan_step >= self.gen_interval:
+                            if self.cfg.rtc_mode != "off" and self.gen_cmd_buffer_bfs is not None and self.gen_cmd_buffer_bfs.shape[1] > 1:
+                                self.rtc_prev_chunk_bfs = self.gen_cmd_buffer_bfs.copy()
+                                self.rtc_exec_advance_steps = max(0, int(self.step_count - self.gen_plan_step))
+                            else:
+                                self.rtc_prev_chunk_bfs = None
+                                self.rtc_exec_advance_steps = 0
                             planner.request(self.step_count, self.gen_obs_buffer, None)
                     elif (
                         self._pending_async_plan is None

@@ -125,11 +125,12 @@ def export_depth_tracker_onnx(
     wrapper = _DeterministicDepthPolicyONNXWrapper(policy, output_joint_targets=output_joint_targets).eval()
 
     H_img, W_img = policy.depth_shape
+    C_img = max(1, int(getattr(policy, "depth_in_channels", 1)))
     cmd_dim = int(policy.cmd_dim)
     prop_dim = int(policy.proprio_dim)
     out_name = "joint_pos_target" if output_joint_targets else "raw_action"
 
-    d1 = torch.randn(1, 1, H_img, W_img, dtype=torch.float32)
+    d1 = torch.randn(1, C_img, H_img, W_img, dtype=torch.float32)
     c1 = torch.randn(1, cmd_dim, dtype=torch.float32)
     p1 = torch.randn(1, prop_dim, dtype=torch.float32)
 
@@ -139,7 +140,7 @@ def export_depth_tracker_onnx(
     if not has_onnx and not allow_torchscript_fallback:
         raise ModuleNotFoundError("Python package `onnx` is required for strict `.onnx` export.")
 
-    td = torch.randn(8, 1, H_img, W_img, dtype=torch.float32)
+    td = torch.randn(8, C_img, H_img, W_img, dtype=torch.float32)
     tc = torch.randn(8, cmd_dim, dtype=torch.float32)
     tp = torch.randn(8, prop_dim, dtype=torch.float32)
     with torch.no_grad():
@@ -199,7 +200,8 @@ def export_depth_tracker_onnx(
         "torchscript_jit_path": str(jit_p),
         "onnx_path": str(out_p) if has_onnx else None,
         "policy_arch": "depth_tracker",
-        "depth_shape": [1, H_img, W_img],
+        "depth_shape": [C_img, H_img, W_img],
+        "depth_stack_stride": int(getattr(policy, "depth_stack_stride", 4)),
         "cmd_dim": cmd_dim,
         "history_len": int(policy.history_len),
         "proprio_dim": prop_dim,
@@ -257,6 +259,8 @@ def export_supermimic_onnx(
             history_len=policy.history_len,
             action_dim=policy.action_dim,
             depth_shape=policy.depth_shape,
+            depth_in_channels=getattr(policy, "depth_in_channels", 1),
+            depth_stack_stride=getattr(policy, "depth_stack_stride", 4),
             depth_feat_dim=policy.depth_feat_dim,
             latent_dim=policy.latent_dim,
             depth_hidden_dims=policy.depth_hidden_dims,

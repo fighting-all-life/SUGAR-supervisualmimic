@@ -417,6 +417,7 @@ class SugarEnvBridge:
         verify_reward_on_init: bool = True,
         rew_verify_atol: float = 2.5e-2,
         use_box_sdf: bool = False,
+        box_sdf_probes: int = 15,
         history_len: int = HISTORY_LEN,
         use_delay_xi: bool = False,
     ) -> None:
@@ -459,6 +460,7 @@ class SugarEnvBridge:
             task_name_or_id=task_name_or_id,
             step_dt=self.step_dt,
             use_box_sdf=use_box_sdf,
+            box_sdf_probes=box_sdf_probes,
             history_len=history_len,
         )
         self.profile = self.task.profile
@@ -513,8 +515,9 @@ class SugarEnvBridge:
         except Exception:
             pass
 
-        # Cache static startup domain randomization vector `xi`
+        # Cache static startup domain randomization vector `xi` & ground-truth box load `[log(m/0.75), com_xyz/0.04]`
         self.env_xi: Tensor = self.extract_xi()
+        self.env_obj_load_gt: Tensor = self.extract_obj_load_gt()
 
         # Reset env once to initialize buffers cleanly
         obs_dict, _ = self.wrapped_env.reset()
@@ -718,6 +721,57 @@ class SugarEnvBridge:
             delay_col = torch.zeros((self.num_envs, 1), dtype=torch.float32, device=self.device)
             xi = torch.cat([xi, delay_col], dim=-1)
         return xi
+
+    @torch.no_grad()
+    def extract_obj_load_gt(
+        self,
+        nominal_mass_kg: float = 0.75,
+        com_norm_m: float = 0.04,
+    ) -> Tensor:
+        """Extract 4-D ground-truth box load vector `[log(mass / nominal_mass_kg), com_xyz / com_norm_m]`.
+
+        Used exclusively for V2.2 training-time `aux_load_head` supervision on `z_depth` (dropped at deploy).
+        Safely handles both PhysX `RigidObject` 2-D `(N, 7)` and 3-D `(N, 1, 7)` CoM tensors.
+        """
+        if hasattr(self, "env_obj_load_gt"):
+            return self.env_obj_load_gt.clone()
+
+        out = torch.zeros((self.num_envs, 4), dtype=torch.float32, device=self.device)
+        try:
+            masses = self.obj.root_physx_view.get_masses().to(self.device).float()
+            if masses.ndim > 1:
+                masses = masses.sum(dim=tuple(range(1, masses.ndim)))
+            masses = masses.reshape(self.num_envs)
+            out[:, 0] = torch.log((masses / max(1e-4, float(nominal_mass_kg))).clamp(0.1, 20.0))
+        except Exception:
+            pass
+
+        try:
+            cached_off = getattr(self.obj, "_sugar_com_offset_cpu", None)
+            if isinstance(cached_off, Tensor) and cached_off.shape[0] == self.num_envs:
+                com_off = cached_off[:, :3].to(device=self.device, dtype=torch.float32)
+            else:
+                coms_raw = self.obj.root_physx_view.get_coms().to(device=self.device, dtype=torch.float32)
+                if coms_raw.ndim == 3:
+                    com_xyz = coms_raw[:, 0, :3]
+                else:
+                    com_xyz = coms_raw[:, :3]
+                if hasattr(self.obj.data, "default_com"):
+                    d_com = self.obj.data.default_com.to(device=self.device, dtype=torch.float32)
+                    d_xyz = d_com[:, 0, :3] if d_com.ndim == 3 else d_com[:, :3]
+                    com_off = com_xyz - d_xyz
+                elif hasattr(self.obj.data, "default_com_pos"):
+                    d_com = self.obj.data.default_com_pos.to(device=self.device, dtype=torch.float32)
+                    d_xyz = d_com[:, 0, :3] if d_com.ndim == 3 else d_com[:, :3]
+                    com_off = com_xyz - d_xyz
+                elif self.num_envs >= 2:
+                    com_off = com_xyz - com_xyz.mean(dim=0, keepdim=True)
+                else:
+                    com_off = torch.zeros_like(com_xyz)
+            out[:, 1:4] = (com_off / max(1e-4, float(com_norm_m))).clamp(-5.0, 5.0)
+        except Exception:
+            pass
+        return out
 
     @torch.no_grad()
     def get_joint_state(self) -> Tensor:

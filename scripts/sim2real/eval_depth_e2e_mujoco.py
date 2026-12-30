@@ -112,6 +112,7 @@ class DepthE2EMuJoCoHarness:
         rtc_mode: str = "inpaint",
         rtc_overlap_steps: int = 4,
         rtc_delay_steps: int = 0,
+        rtc_delay_50hz: int = -1,
         rtc_guidance_weight: float = 1.0,
     ) -> None:
         self.device = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
@@ -180,6 +181,8 @@ class DepthE2EMuJoCoHarness:
         if not isinstance(trk_b.policy, StandaloneDepthTrackerPolicy):
             raise ValueError(f"Expected StandaloneDepthTrackerPolicy/MultiEncoderDepthPolicy, got {type(trk_b.policy)}")
         history_len = int(trk_b.policy.history_len)
+        depth_in_channels = int(getattr(trk_b.policy, "depth_in_channels", 1))
+        depth_stack_stride = int(getattr(trk_b.policy, "depth_stack_stride", 4))
 
         gen_w = (
             GeneratorWrapper.load(str(generator_ckpt), device=str(self.device))
@@ -216,7 +219,7 @@ class DepthE2EMuJoCoHarness:
 
         @torch.no_grad()
         def _depth_trk_fn(dep: np.ndarray, cmd: np.ndarray, prop: np.ndarray) -> np.ndarray:
-            d_t = torch.as_tensor(dep, dtype=torch.float32, device=self.device).view(1, 1, 58, 87)
+            d_t = torch.as_tensor(dep, dtype=torch.float32, device=self.device).view(1, depth_in_channels, 58, 87)
             c_t = torch.as_tensor(cmd, dtype=torch.float32, device=self.device).view(1, 36)
             p_t = torch.as_tensor(prop, dtype=torch.float32, device=self.device).view(1, -1)
             return trk_b.policy.act_inference(d_t, c_t, p_t)[0].detach().cpu().numpy()
@@ -224,6 +227,7 @@ class DepthE2EMuJoCoHarness:
         self.rtc_mode = str(rtc_mode)
         self.rtc_overlap_steps = int(rtc_overlap_steps)
         self.rtc_delay_steps = int(rtc_delay_steps)
+        self.rtc_delay_50hz = int(rtc_delay_50hz)
         self.rtc_guidance_weight = float(rtc_guidance_weight)
 
         def _depth_gen_fn(buf: dict[str, np.ndarray], sd: int | None) -> np.ndarray:
@@ -243,6 +247,7 @@ class DepthE2EMuJoCoHarness:
                     exec_advance_50hz=int(prev_c.rtc_exec_advance_steps),
                     rtc_mode=self.rtc_mode,
                     rtc_delay_steps=self.rtc_delay_steps,
+                    rtc_delay_50hz=int(prev_c.effective_rtc_delay_50hz),
                     rtc_overlap_steps=self.rtc_overlap_steps,
                     rtc_guidance_weight=self.rtc_guidance_weight,
                 ).detach().cpu().numpy()
@@ -293,12 +298,15 @@ class DepthE2EMuJoCoHarness:
             rtc_mode=str(rtc_mode),
             rtc_overlap_steps=int(rtc_overlap_steps),
             rtc_delay_steps=int(rtc_delay_steps),
+            rtc_delay_50hz=int(rtc_delay_50hz),
             rtc_guidance_weight=float(rtc_guidance_weight),
             rest_obj_z=self.box_rest_z,
             action_delay_steps=int(action_delay_steps),
             simulated_gen_async_delay_steps=int(gen_async_delay_steps),
             perception_mode="e2e_depth",
             history_len=history_len,
+            depth_in_channels=depth_in_channels,
+            depth_stack_stride=depth_stack_stride,
         )
         self.runtime = PolicyRuntime(
             self.rt_cfg,
@@ -492,6 +500,7 @@ class DepthE2EMuJoCoHarness:
         has_lifted_gt = False
         snap_settle = 0
         settled_xy_err = float("nan")
+        boundary_jumps: list[float] = []
 
         for loop_idx in range(total_budget):
             sim_now = float(loop_idx) * self.control_dt
@@ -576,7 +585,9 @@ class DepthE2EMuJoCoHarness:
                 self.runtime.activate_autonomous_from_stand(rt_obs, seed=seed)
                 runtime_active = True
 
-            _, q_t_sdk, raw_a, _, _ = self.runtime.step(rt_obs)
+            _, q_t_sdk, raw_a, is_bnd, cmd_jump = self.runtime.step(rt_obs)
+            if is_bnd:
+                boundary_jumps.append(float(cmd_jump))
             safe_cmd = self.safety.filter_command(
                 now_sec=sim_now,
                 last_lowstate_sec=sim_now,
@@ -654,6 +665,9 @@ class DepthE2EMuJoCoHarness:
             "end_tilt_deg": round(end_tilt_deg, 2),
             "box_scale": float(box_scale),
             "num_clutter_boxes": len(clutter_positions),
+            "boundary_replans": len(boundary_jumps),
+            "mean_boundary_cmd_jump_rad": round(float(np.mean(boundary_jumps)), 4) if boundary_jumps else 0.0,
+            "max_boundary_cmd_jump_rad": round(float(np.max(boundary_jumps)), 4) if boundary_jumps else 0.0,
         }
 
 
@@ -686,11 +700,13 @@ def main() -> None:
     p.add_argument("--scenarios", type=str, nargs="+", default=list(DEFAULT_SCENARIOS.keys()))
     p.add_argument("--max_active_steps", type=int, default=1200)
     p.add_argument("--action_delay_steps", type=int, default=1)
+    p.add_argument("--gen_async_delay_steps", type=int, default=3)
     p.add_argument("--cam_target_age_s", type=float, default=0.05)
     p.add_argument("--no_depth_noise", action="store_true", default=False)
     p.add_argument("--rtc_mode", type=str, default="inpaint", choices=["off", "inpaint", "vjp"])
     p.add_argument("--rtc_overlap_steps", type=int, default=4)
     p.add_argument("--rtc_delay_steps", type=int, default=0)
+    p.add_argument("--rtc_delay_50hz", type=int, default=-1)
     p.add_argument("--rtc_guidance_weight", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out_json", type=str, default=None)
@@ -701,11 +717,13 @@ def main() -> None:
         args.generator_ckpt,
         args.motion_folder,
         action_delay_steps=args.action_delay_steps,
+        gen_async_delay_steps=args.gen_async_delay_steps,
         cam_target_age_s=args.cam_target_age_s,
         add_depth_noise=not args.no_depth_noise,
         rtc_mode=args.rtc_mode,
         rtc_overlap_steps=args.rtc_overlap_steps,
         rtc_delay_steps=args.rtc_delay_steps,
+        rtc_delay_50hz=args.rtc_delay_50hz,
         rtc_guidance_weight=args.rtc_guidance_weight,
     )
     results: dict[str, Any] = {}

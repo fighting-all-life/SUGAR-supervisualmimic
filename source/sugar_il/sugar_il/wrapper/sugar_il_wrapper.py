@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import sys
 import pathlib
 from dataclasses import dataclass
@@ -372,19 +373,33 @@ class GeneratorWrapper:
         exec_advance_50hz: int = 20,
         rtc_mode: str = "inpaint",
         rtc_delay_steps: int = 0,
+        rtc_delay_50hz: int = 0,
         rtc_overlap_steps: int = 4,
         rtc_guidance_weight: float = 1.0,
         rtc_max_guidance_weight: float = 5.0,
     ) -> torch.Tensor:
-        """Run V2.0 VLA-RTC guided planner inference returning 50 Hz interpolated commands `(B, L_50, 36)`."""
+        """Run V2.2 async-delay-aware VLA-RTC guided planner inference returning 50 Hz `(B, L_50, 36)`.
+
+        When `rtc_delay_50hz > 0` (e.g. `3` steps = 60 ms real-hardware async Generator latency):
+        1. Elevates 10 Hz hard-locked DDIM prefix `d_10hz = max(rtc_delay_steps, ceil(rtc_delay_50hz / DOWNSAMPLE_RATE))`
+           so both 10 Hz knots bracketing `delta_k = rtc_delay_50hz` are guided cleanly inside diffusion space.
+        2. Exact 50 Hz sub-step prefix lock on `[0 .. rtc_delay_50hz]` continuous dims `[:35]` (and committed
+           `[0 .. rtc_delay_50hz)` contact bit `[35]`), eliminating chunk-seam jump at `arrival_step = trigger + d50`.
+        """
         obs_dict = self._prepare_obs_dict(obs)
         if prev_chunk_50hz is None or rtc_mode == "off":
             with torch.no_grad():
                 action = self.policy.predict_action(obs_dict)
                 return self._parse_action(action)
+        prev_50_dev = prev_chunk_50hz.to(device=self.device, dtype=torch.float32)
         prev_norm = self._build_prev_chunk_10hz_norm(
-            prev_chunk_50hz.to(device=self.device, dtype=torch.float32),
+            prev_50_dev,
             exec_advance_50hz=exec_advance_50hz,
+        )
+        d50 = max(0, int(rtc_delay_50hz))
+        eff_delay_10hz = max(
+            max(0, int(rtc_delay_steps)),
+            int(math.ceil(float(d50) / float(DOWNSAMPLE_RATE))) if d50 > 0 else 0,
         )
         # Note: `vjp` needs autograd inside `conditional_sample_rtc` (handled via torch.enable_grad())
         with torch.no_grad():
@@ -392,11 +407,32 @@ class GeneratorWrapper:
                 obs_dict,
                 prev_action_chunk_norm=prev_norm,
                 rtc_mode=rtc_mode,
-                rtc_delay_steps=rtc_delay_steps,
+                rtc_delay_steps=eff_delay_10hz,
                 rtc_overlap_steps=rtc_overlap_steps,
                 rtc_prefix_offset=self.n_obs_steps - 1,
                 rtc_guidance_weight=rtc_guidance_weight,
                 rtc_max_guidance_weight=rtc_max_guidance_weight,
             )
-            return self._parse_action(action)
+            out_50 = self._parse_action(action)
+            if d50 > 0:
+                adv = max(0, min(int(exec_advance_50hz), prev_50_dev.shape[1] - 1))
+                tail_50 = prev_50_dev[:, adv:, :]
+                n_lock_cont = min(d50 + 1, out_50.shape[1], tail_50.shape[1])
+                if n_lock_cont > 0:
+                    out_50 = out_50.clone()
+                    out_50[:, :n_lock_cont, :35] = tail_50[:, :n_lock_cont, :35]
+                    # Lock contact bit ONLY on already-executed `[0..d50)` so arrival step `d50` stays sharp & reactive
+                    n_lock_c = min(d50, n_lock_cont)
+                    if n_lock_c > 0 and out_50.shape[-1] > 35:
+                        out_50[:, :n_lock_c, 35] = tail_50[:, :n_lock_c, 35]
+                    # 2-step gentle C1 residual stitch immediately after `d50` so slope is smooth too
+                    stitch_rem = min(2, out_50.shape[1] - n_lock_cont, tail_50.shape[1] - n_lock_cont)
+                    if stitch_rem > 0:
+                        for s_i in range(stitch_rem):
+                            w_old = float(stitch_rem - s_i) / float(stitch_rem + 1)
+                            idx_s = n_lock_cont + s_i
+                            out_50[:, idx_s, :35] = (
+                                w_old * tail_50[:, idx_s, :35] + (1.0 - w_old) * out_50[:, idx_s, :35]
+                            )
+            return out_50
     

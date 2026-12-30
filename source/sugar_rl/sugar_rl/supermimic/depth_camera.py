@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -642,10 +643,12 @@ class DynamicBoxDepthCamera(nn.Module):
 
 
 class DepthPoseRing:
-    """Compact pose ring buffer simulating real 30 Hz D435i transport lag (40-60 ms) + ZOH.
+    """Compact pose ring buffer simulating real 30 Hz D435i transport lag (40-60 ms) + ZOH,
+    with optional V2.2 short-horizon temporal frame stacking `(B, stack_frames, H, W)`.
 
-    Stores only lightweight pose tensors `(84 floats/env/slot)` instead of pixel images so
-    lagged depth synthesis costs < 6 MB for 4096 envs and skips redundant renders on ZOH steps.
+    Stores lightweight pose tensors `(84 floats/env/slot)` so lagged depth synthesis skips
+    redundant ray-casts on ZOH steps, plus a compact fp16 image ring when `stack_frames > 1`
+    so temporal stacking incurs **zero extra ray-casts** per step.
     """
 
     def __init__(
@@ -656,6 +659,8 @@ class DepthPoseRing:
         lag_min: int = 2,
         lag_max: int = 3,
         zoh_period: int = 2,
+        stack_frames: int = 1,
+        stack_stride: int = 4,
         device: torch.device | str = "cuda",
     ) -> None:
         self.batch_size = int(batch_size)
@@ -663,6 +668,9 @@ class DepthPoseRing:
         self.lag_min = max(0, int(lag_min))
         self.lag_max = max(self.lag_min, int(lag_max))
         self.zoh_period = max(1, int(zoh_period))
+        self.stack_frames = max(1, int(stack_frames))
+        self.stack_stride = max(1, int(stack_stride))
+        self.img_ring_len = (self.stack_frames - 1) * self.stack_stride + 1
         self.ring_len = self.lag_max + 1
         self.device = torch.device(device)
         H, W = camera.cfg.height, camera.cfg.width
@@ -682,6 +690,128 @@ class DepthPoseRing:
         self._cached_img = torch.zeros((self.batch_size, 1, H, W), device=self.device)
         self._batch_idx = torch.arange(self.batch_size, dtype=torch.long, device=self.device)
 
+        if self.stack_frames > 1:
+            self._img_ring: Tensor | None = torch.zeros(
+                (self.batch_size, self.img_ring_len, H, W), dtype=torch.float16, device=self.device
+            )
+            self._img_head: Tensor | None = torch.zeros((self.batch_size,), dtype=torch.long, device=self.device)
+            self._img_initialized: Tensor | None = torch.zeros((self.batch_size,), dtype=torch.bool, device=self.device)
+            # Chronological oldest -> newest channel offsets (e.g. [8, 4, 0] for C=3, stride=4)
+            self._stack_offsets: Tensor | None = torch.tensor(
+                [(self.stack_frames - 1 - k) * self.stack_stride for k in range(self.stack_frames)],
+                dtype=torch.long,
+                device=self.device,
+            )
+        else:
+            self._img_ring = None
+            self._img_head = None
+            self._img_initialized = None
+            self._stack_offsets = None
+
+    @torch.no_grad()
+    def get_stacked_depth(self) -> Tensor:
+        """Return `(B, stack_frames, H, W)` fp32 depth tensor ordered oldest -> newest."""
+        if self.stack_frames <= 1 or self._img_ring is None or self._img_head is None or self._stack_offsets is None:
+            return self._cached_img
+        slots = (self._img_head.unsqueeze(1) - self._stack_offsets.unsqueeze(0)) % self.img_ring_len  # (B, C)
+        return self._img_ring[self._batch_idx.unsqueeze(1), slots].float()
+
+    @torch.no_grad()
+    def seed_from_state_history(
+        self,
+        task: Any,
+        hist_states: Tensor,
+        ctx: DepthEpisodeContext | None = None,
+        *,
+        apply_noise: bool | None = None,
+        sync_zoh_phase: int | None = None,
+    ) -> Tensor:
+        """Initialize both pose ring and temporal image stack from true historical states `(B, L, 84)`.
+
+        Populates the temporal stack with true ZOH-quantized past frames `[t - (C-1)*S - lag, ..., t - lag]`
+        so `tau=0` in BPTT imagination immediately observes real box velocity and occlusion history.
+        """
+        B, L, _ = hist_states.shape
+        assert B == self.batch_size, f"Expected batch {self.batch_size}, got {B}"
+        all_ids = self._batch_idx
+        r_len = self.ring_len
+        seed_len = min(r_len, L)
+        s0 = hist_states[:, -seed_len]
+        fk0 = task.run_fk(s0, with_quat=False, with_anchor_quat=False)
+        self.reset_envs(
+            all_ids,
+            fk0,
+            s0[:, 71:74],
+            quat_to_rotmat(s0[:, 74:78]),
+            ctx,
+            apply_noise=apply_noise,
+            sync_zoh_phase=sync_zoh_phase,
+            render_now=False,
+        )
+        for k_s in range(1, seed_len):
+            s_k = hist_states[:, -seed_len + k_s]
+            fk_k = task.run_fk(s_k, with_quat=False, with_anchor_quat=False)
+            self._head = (self._head + 1) % r_len
+            cap_sk, cap_ek = extract_g1_capsules_from_fk(fk_k)
+            self._torso_pos[self._head, all_ids] = fk_k.anchor_pos_w
+            self._torso_rot[self._head, all_ids] = fk_k.anchor_rotmat_w
+            self._obj_pos[self._head, all_ids] = s_k[:, 71:74]
+            self._obj_rot[self._head, all_ids] = quat_to_rotmat(s_k[:, 74:78])
+            self._cap_s[self._head, all_ids] = cap_sk
+            self._cap_e[self._head, all_ids] = cap_ek
+
+        if self.stack_frames <= 1 or self._img_ring is None or self._img_head is None or self._img_initialized is None:
+            slot0 = (self._head - self._lag) % r_len
+            self._cached_img = self.camera.render_from_poses(
+                self._torso_pos[slot0, all_ids],
+                self._torso_rot[slot0, all_ids],
+                self._obj_pos[slot0, all_ids],
+                self._obj_rot[slot0, all_ids],
+                self._cap_s[slot0, all_ids],
+                self._cap_e[slot0, all_ids],
+                ctx,
+                apply_noise=apply_noise,
+            )
+            self._needs_render.fill_(False)
+            return self._cached_img
+
+        # Render only ZOH-unique historical ages across `[0 .. img_ring_len - 1]` (e.g. 5 renders for C=3, S=4, ZOH=2)
+        step_gap = max(1, min(self.zoh_period, self.stack_stride))
+        age_to_slots: dict[int, list[int]] = {}
+        for ring_slot in range(self.img_ring_len):
+            age = (self.img_ring_len - 1) - ring_slot
+            q_age = (age // step_gap) * step_gap
+            age_to_slots.setdefault(q_age, []).append(ring_slot)
+
+        latest_img: Tensor | None = None
+        for q_age, slots_for_age in sorted(age_to_slots.items(), reverse=True):
+            h_idx = (L - 1 - (q_age + self._lag)).clamp(0, L - 1)
+            s_q = hist_states[all_ids, h_idx]
+            fk_q = task.run_fk(s_q, with_quat=False, with_anchor_quat=False)
+            cap_sq, cap_eq = extract_g1_capsules_from_fk(fk_q)
+            img_q = self.camera.render_from_poses(
+                fk_q.anchor_pos_w,
+                fk_q.anchor_rotmat_w,
+                s_q[:, 71:74],
+                quat_to_rotmat(s_q[:, 74:78]),
+                cap_sq,
+                cap_eq,
+                ctx,
+                apply_noise=apply_noise,
+            )
+            img_q_fp16 = img_q[:, 0].to(torch.float16)
+            for s_idx in slots_for_age:
+                self._img_ring[:, s_idx] = img_q_fp16
+            if q_age == 0:
+                latest_img = img_q
+
+        assert latest_img is not None
+        self._cached_img = latest_img
+        self._img_head.fill_(self.img_ring_len - 1)
+        self._img_initialized.fill_(True)
+        self._needs_render.fill_(False)
+        return self.get_stacked_depth()
+
     @torch.no_grad()
     def reset_envs(
         self,
@@ -697,7 +827,7 @@ class DepthPoseRing:
     ) -> Tensor:
         """Initialize ring slots for `env_ids` (subset or full batch) and render initial frame."""
         if env_ids.numel() == 0:
-            return self._cached_img
+            return self.get_stacked_depth()
         tp = fk_res.anchor_pos_w
         tr = fk_res.anchor_rotmat_w
         cap_s, cap_e = extract_g1_capsules_from_fk(fk_res)
@@ -731,16 +861,49 @@ class DepthPoseRing:
         else:
             self._zoh_phase[env_ids] = 0
 
+        if self._img_head is not None and self._img_initialized is not None:
+            self._img_head[env_ids] = 0
+            self._img_initialized[env_ids] = False
+
         if not render_now:
             self._needs_render[env_ids] = True
-            return self._cached_img
+            return self.get_stacked_depth()
         ctx_sub = ctx.slice_batch(env_ids) if (ctx is not None and ctx.episode_noise.shape[0] == self.batch_size and env_ids.numel() < self.batch_size) else ctx
         init_img = self.camera.render_from_poses(
             tp, tr, obj_pos_w, obj_rotmat_w, cap_s, cap_e, ctx_sub, apply_noise=apply_noise
         )
         self._cached_img[env_ids] = init_img
         self._needs_render[env_ids] = False
-        return self._cached_img
+        if self._img_ring is not None and self._img_initialized is not None:
+            self._img_ring[env_ids] = init_img.to(torch.float16).expand(-1, self.img_ring_len, -1, -1)
+            self._img_initialized[env_ids] = True
+        return self.get_stacked_depth()
+
+    @torch.no_grad()
+    def _push_img_ring(self, active_mask: Tensor | None = None) -> Tensor:
+        if self.stack_frames <= 1 or self._img_ring is None or self._img_head is None or self._img_initialized is None:
+            return self._cached_img
+        # Any env that just rendered its first valid frame broadcasts it across the stack (zero stale zeros)
+        first_valid = (~self._img_initialized) & (~self._needs_render)
+        if active_mask is not None:
+            first_valid = first_valid & active_mask.bool()
+        if bool(first_valid.any().item()):
+            fv_idx = torch.nonzero(first_valid, as_tuple=False).squeeze(-1)
+            self._img_ring[fv_idx] = self._cached_img[fv_idx].to(torch.float16).expand(-1, self.img_ring_len, -1, -1)
+            self._img_head[fv_idx] = 0
+            self._img_initialized[fv_idx] = True
+
+        cont = self._img_initialized & (~first_valid)
+        if active_mask is not None:
+            cont = cont & active_mask.bool()
+        if bool(cont.all().item()):
+            self._img_head = (self._img_head + 1) % self.img_ring_len
+            self._img_ring[self._batch_idx, self._img_head] = self._cached_img[:, 0].to(torch.float16)
+        elif bool(cont.any().item()):
+            c_idx = torch.nonzero(cont, as_tuple=False).squeeze(-1)
+            self._img_head[c_idx] = (self._img_head[c_idx] + 1) % self.img_ring_len
+            self._img_ring[c_idx, self._img_head[c_idx]] = self._cached_img[c_idx, 0].to(torch.float16)
+        return self.get_stacked_depth()
 
     @torch.no_grad()
     def step_and_render(
@@ -754,7 +917,7 @@ class DepthPoseRing:
         batch_sync_zoh: bool = False,
         env_mask: Tensor | None = None,
     ) -> Tensor:
-        """Push current poses into ring and return lagged (+ZOH) `(B, 1, H, W)` depth images."""
+        """Push current poses into ring and return lagged (+ZOH, +optional stack) `(B, C, H, W)` depth images."""
         self._head = (self._head + 1) % self.ring_len
         self._step_cnt += 1
         h = self._head
@@ -772,11 +935,11 @@ class DepthPoseRing:
         if self.zoh_period > 1:
             refresh = ((self._step_cnt % self.zoh_period) == self._zoh_phase) | self._needs_render
             if batch_sync_zoh and env_mask is None and not bool(refresh[0].item()) and not bool(self._needs_render.any().item()):
-                return self._cached_img
+                return self._push_img_ring(env_mask)
         if env_mask is not None:
             refresh = env_mask.bool() if refresh is None else (refresh & env_mask.bool())
         if refresh is not None and not bool(refresh.any().item()):
-            return self._cached_img
+            return self._push_img_ring(env_mask)
 
         slot = (h - self._lag) % self.ring_len
         if refresh is None or bool(refresh.all().item()):
@@ -791,7 +954,7 @@ class DepthPoseRing:
                 apply_noise=apply_noise,
             )
             self._needs_render.fill_(False)
-            return self._cached_img
+            return self._push_img_ring(env_mask)
 
         # Partial refresh (only envs whose ZOH phase ticks this step)
         idx = torch.nonzero(refresh, as_tuple=False).squeeze(-1)
@@ -809,4 +972,4 @@ class DepthPoseRing:
         )
         self._cached_img[idx] = img_sub
         self._needs_render[idx] = False
-        return self._cached_img
+        return self._push_img_ring(env_mask)

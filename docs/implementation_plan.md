@@ -198,6 +198,27 @@ flowchart TB
    ```
    详细原理、超参说明与验收门禁见 [docs/v2_stabilization_and_rtc_plan.md](v2_stabilization_and_rtc_plan.md)；若需 18 球 `195-D` 全包络 + P0/P1 架构升级版，请切换至分支 `feat/svm-e2e-195D`。
 
+### V2.2 18 球全包络 `195-D` + P0/P1 执行命令（`feat/svm-e2e-195D` 旗舰版）
+
+1. **V2.2 专项架构、梯度、导出与旧权重兼容性测试（7/7 PASS，纯 CPU 零干扰）**：
+   ```bash
+   CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_v22_p0_p1_architecture.py
+   CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_v2_stabilization_and_rtc.py
+   CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_unified_depth_policy.py
+   ```
+2. **V2.2 `195-D` 全流程一键训练（18 球全包络 SDF + 3 帧深度 + 二段退火 + D435i 视差镜像 + `[0.4, 3.0] kg / ±4 cm CoM` + Async-3 RTC）**：
+   ```bash
+   tmux new-session -d -s svm_v22_195d \
+     "cd /home/airsea/users/zhangxingming/sugar-supervisualmimic/fusion && \
+      PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+      PYTHON_BIN=/home/airsea/users/zhangxingming/sugar-supervisualmimic/bin/zxm_svm_v22_195d \
+      OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v22_195d \
+      NUM_ENVS=3072 RTC_MODE=inpaint GEN_ASYNC_DELAY=3 \
+      bash scripts/server/train_svm_e2e_depth_v22.sh all 3 \
+      2>&1 | tee -a /home/airsea/users/zhangxingming/sugar-supervisualmimic/train_v22_195d_gpu3.log"
+   ```
+   > 48 GB 单卡独占时可用 `NUM_ENVS=4096`（约 `30–31 GB`）；与他任务共卡时推荐使用 `NUM_ENVS=3072`（实测 BPTT 稳态仅占 **`22.0 GB`**，`WM_BATCH_SIZE=2048, POLICY_BATCH_SIZE=2048` 收敛质量几乎一致且彻底杜绝 OOM）。详细设计见 [docs/v22_p0_p1_195d_upgrade_plan.md](v22_p0_p1_195d_upgrade_plan.md)。
+
 ---
 
 ## 四、 修改前后对比评测协议（含接近阶段箱体动态扰动）

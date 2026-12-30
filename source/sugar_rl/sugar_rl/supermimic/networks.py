@@ -572,13 +572,14 @@ class EncDecSuperMimicPolicy(nn.Module):
 
 
 class DepthGoalEncoder(nn.Module):
-    """Strided CNN (`58x87` depth -> `128-D`) + MLP (`[128 || cmd_36 || proprio_hist]` -> `32-D` tanh latent)."""
+    """Strided CNN (`(C, 58, 87)` depth stack -> `128-D`) + MLP (`[128 || cmd_36 || proprio_hist]` -> `32-D` tanh latent)."""
 
     def __init__(
         self,
         cmd_dim: int = TRACKER_CMD_DIM,
         proprio_dim: int = 10 * PROPRIO_STEP_DIM,
         depth_shape: tuple[int, int] = (58, 87),
+        depth_in_channels: int = 1,
         depth_feat_dim: int = 128,
         hidden_dims: Sequence[int] = (1024, 512, 256),
         latent_dim: int = 32,
@@ -587,12 +588,13 @@ class DepthGoalEncoder(nn.Module):
         self.cmd_dim = int(cmd_dim)
         self.proprio_dim = int(proprio_dim)
         self.depth_shape = (int(depth_shape[0]), int(depth_shape[1]))
+        self.depth_in_channels = max(1, int(depth_in_channels))
         self.depth_feat_dim = int(depth_feat_dim)
         self.hidden_dims = tuple(int(h) for h in hidden_dims)
         self.latent_dim = int(latent_dim)
 
         self.cnn = nn.Sequential(
-            nn.Conv2d(1, 16, kernel_size=5, stride=2, padding=2),
+            nn.Conv2d(self.depth_in_channels, 16, kernel_size=5, stride=2, padding=2),
             nn.ELU(),
             nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
             nn.ELU(),
@@ -603,7 +605,7 @@ class DepthGoalEncoder(nn.Module):
             nn.Flatten(1),
         )
         with torch.no_grad():
-            dummy = torch.zeros((1, 1, self.depth_shape[0], self.depth_shape[1]))
+            dummy = torch.zeros((1, self.depth_in_channels, self.depth_shape[0], self.depth_shape[1]))
             flat_dim = int(self.cnn(dummy).shape[-1])
         proj_lin = nn.Linear(flat_dim, self.depth_feat_dim)
         nn.init.orthogonal_(proj_lin.weight, gain=1.414)
@@ -618,9 +620,11 @@ class DepthGoalEncoder(nn.Module):
         )
 
     def embed_depth(self, depth_img: Tensor) -> Tensor:
-        """Encode `(B, 1, H, W)` normalized depth image into `(B, depth_feat_dim)`."""
+        """Encode `(B, C, H, W)` normalized depth stack into `(B, depth_feat_dim)`."""
         if depth_img.ndim == 3:
             depth_img = depth_img.unsqueeze(1)
+        if not torch.jit.is_tracing() and self.depth_in_channels > 1 and depth_img.shape[1] == 1:
+            depth_img = depth_img.expand(-1, self.depth_in_channels, -1, -1)
         with _autocast_ctx(depth_img):
             h = self.cnn(depth_img)
             emb = self.depth_proj(h)
@@ -654,6 +658,8 @@ class MultiEncoderDepthPolicy(nn.Module):
         history_len: int = 10,
         action_dim: int = 29,
         depth_shape: tuple[int, int] = (58, 87),
+        depth_in_channels: int = 1,
+        depth_stack_stride: int = 4,
         depth_feat_dim: int = 128,
         latent_dim: int = 32,
         anchor_hidden_dims: Sequence[int] = (2048, 1024, 512, 256),
@@ -667,6 +673,8 @@ class MultiEncoderDepthPolicy(nn.Module):
         init_std: float = 0.20,
         min_std: float = 0.02,
         max_std: float = 1.0,
+        use_aux_load_head: bool = False,
+        aux_load_dim: int = 4,
     ) -> None:
         super().__init__()
         self.priv_obs_dim = int(priv_obs_dim)
@@ -676,6 +684,8 @@ class MultiEncoderDepthPolicy(nn.Module):
         self.proprio_dim = self.history_len * PROPRIO_STEP_DIM
         self.action_dim = int(action_dim)
         self.depth_shape = (int(depth_shape[0]), int(depth_shape[1]))
+        self.depth_in_channels = max(1, int(depth_in_channels))
+        self.depth_stack_stride = max(1, int(depth_stack_stride))
         self.depth_feat_dim = int(depth_feat_dim)
         self.latent_dim = int(latent_dim)
         self.anchor_hidden_dims = tuple(int(h) for h in anchor_hidden_dims)
@@ -687,6 +697,8 @@ class MultiEncoderDepthPolicy(nn.Module):
         self.legs_use_residual = bool(legs_use_residual)
         self.min_std = float(min_std)
         self.max_std = float(max_std)
+        self.use_aux_load_head = bool(use_aux_load_head)
+        self.aux_load_dim = max(1, int(aux_load_dim))
 
         self.priv_rms = RunningMeanStd(self.priv_obs_dim)
         self.cmd_rms = RunningMeanStd(self.cmd_dim)
@@ -699,6 +711,7 @@ class MultiEncoderDepthPolicy(nn.Module):
             cmd_dim=self.cmd_dim,
             proprio_dim=self.proprio_dim,
             depth_shape=self.depth_shape,
+            depth_in_channels=self.depth_in_channels,
             depth_feat_dim=self.depth_feat_dim,
             hidden_dims=self.depth_hidden_dims,
             latent_dim=self.latent_dim,
@@ -708,6 +721,12 @@ class MultiEncoderDepthPolicy(nn.Module):
             self.dec_hidden_dims,
             out_dim=self.action_dim,
             out_gain=0.01,
+        )
+        # Optional V2.2 training-only load-mass & CoM prediction head (automatically dropped at deployment export)
+        self.aux_load_head: nn.Sequential | None = (
+            _build_mlp(self.latent_dim, (128, 64), out_dim=self.aux_load_dim, out_gain=0.1)
+            if self.use_aux_load_head
+            else None
         )
         last_lin = self.shared_decoder[-1]
         assert isinstance(last_lin, nn.Linear)
@@ -785,6 +804,14 @@ class MultiEncoderDepthPolicy(nn.Module):
         a_mean, raw_out = self.decode(z_d, proprio_hist, q_ref=q_ref)
         return a_mean, raw_out, z_d
 
+    def predict_aux_load(self, z: Tensor) -> Tensor:
+        """Predict normalized box load `[log(mass/0.75), com_xyz/0.04]` from latent `z` (training-only)."""
+        if self.aux_load_head is None:
+            raise RuntimeError("`predict_aux_load` called when `use_aux_load_head=False`.")
+        with _autocast_ctx(z):
+            h = self.aux_load_head[:-1](z)
+        return self.aux_load_head[-1](h.float())
+
     def forward_unified(
         self,
         obs_priv: Tensor,
@@ -795,7 +822,8 @@ class MultiEncoderDepthPolicy(nn.Module):
         *,
         q_ref: Tensor | None = None,
         compute_latent_bc: bool = True,
-    ) -> tuple[Tensor, Tensor, Tensor]:
+        return_depth_latent: bool = False,
+    ) -> tuple[Tensor, ...]:
         """Run `[:anchor_count]` via `AnchorEncoder` and `[anchor_count:]` via `DepthGoalEncoder`
         through ONE batched `SharedDecoder`, plus detached-history Latent BC on the depth slice.
         """
@@ -803,6 +831,7 @@ class MultiEncoderDepthPolicy(nn.Module):
         a_n = max(0, min(B, int(anchor_count)))
         d_n = B - a_n
         latent_bc = torch.zeros(B, dtype=torch.float32, device=obs_priv.device)
+        z_d_out: Tensor | None = None
 
         if d_n == 0:
             z = self.encode_anchor(obs_priv)
@@ -812,6 +841,7 @@ class MultiEncoderDepthPolicy(nn.Module):
             cmd_n = self.cmd_rms(cmd_36_d)
             prop_n = self.proprio_rms(proprio_hist)
             z = self.depth_encoder.head(d_emb, cmd_n, prop_n)
+            z_d_out = z
             if compute_latent_bc:
                 with torch.no_grad():
                     z_tgt = self.encode_anchor(obs_priv.detach())
@@ -824,6 +854,7 @@ class MultiEncoderDepthPolicy(nn.Module):
             cmd_n_d = self.cmd_rms(cmd_36_d)
             prop_n_d = self.proprio_rms(proprio_hist[a_n:])
             z_d = self.depth_encoder.head(d_emb, cmd_n_d, prop_n_d)
+            z_d_out = z_d
             z = torch.cat([z_a, z_d], dim=0)
             if compute_latent_bc:
                 with torch.no_grad():
@@ -833,6 +864,8 @@ class MultiEncoderDepthPolicy(nn.Module):
                 latent_bc = torch.cat([torch.zeros(a_n, dtype=torch.float32, device=obs_priv.device), bc_d], dim=0)
 
         a_mean, raw_out = self.decode(z, proprio_hist, q_ref=q_ref)
+        if return_depth_latent:
+            return a_mean, raw_out, latent_bc, z_d_out
         return a_mean, raw_out, latent_bc
 
     @torch.no_grad()
@@ -872,6 +905,8 @@ class StandaloneDepthTrackerPolicy(nn.Module):
         history_len: int = 10,
         action_dim: int = 29,
         depth_shape: tuple[int, int] = (58, 87),
+        depth_in_channels: int = 1,
+        depth_stack_stride: int = 4,
         depth_feat_dim: int = 128,
         latent_dim: int = 32,
         depth_hidden_dims: Sequence[int] = (1024, 512, 256),
@@ -890,6 +925,8 @@ class StandaloneDepthTrackerPolicy(nn.Module):
         self.obs_dim = self.cmd_dim + self.proprio_dim
         self.action_dim = int(action_dim)
         self.depth_shape = (int(depth_shape[0]), int(depth_shape[1]))
+        self.depth_in_channels = max(1, int(depth_in_channels))
+        self.depth_stack_stride = max(1, int(depth_stack_stride))
         self.depth_feat_dim = int(depth_feat_dim)
         self.latent_dim = int(latent_dim)
         self.depth_hidden_dims = tuple(int(h) for h in depth_hidden_dims)
@@ -905,6 +942,7 @@ class StandaloneDepthTrackerPolicy(nn.Module):
             cmd_dim=self.cmd_dim,
             proprio_dim=self.proprio_dim,
             depth_shape=self.depth_shape,
+            depth_in_channels=self.depth_in_channels,
             depth_feat_dim=self.depth_feat_dim,
             hidden_dims=self.depth_hidden_dims,
             latent_dim=self.latent_dim,

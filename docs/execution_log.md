@@ -3,7 +3,7 @@
 > **最后更新**：2026-12-30 19:15 (CST)
 > **服务器工作区**：`airsea@222.210.35.205` → `/home/airsea/users/zhangxingming/sugar-supervisualmimic/fusion`
 > **Git 仓库与分支**：`fighting-all-life/SUGAR-supervisualmimic`（`feat/svm-e2e-195D` V2.2 195-D 最新旗舰 / `feat/svm-e2e-depth-v2` V2.1 183-D 贴腹低肘版 / `main` & `feat/svm-e2e-depth` V1.0 / `v3-carrybox-unified` 原版基线）
-> **当前状态**：已完成 V2.0 Step A (`3001` 轮) 实测复盘、V2.1-rev3 贴腹低肘微后仰数据集（`320 + 30` 条，86,980 帧全检 0 碰腿/0 碰胸腹）与 Step C 脚本路径修复；**GPU 4 正在稳定训练 V2.1 `183-D`（`iter 1630/3001`, `t0_succ=0.98`, `depth_succ=0.43–0.78`, `wm_pos=1.4 mm`）**；V2.2 `195-D` 独立架构升级已在 `feat/svm-e2e-195D` 分支同步并启动 GPU 3 训练。
+> **当前状态**：已完成 **V2.2（P0 + P1 + 18 球全包络 `195-D` 世界模型）** 全部 17 个源码/脚本/测试文件开发、服务器端 100% 离线核验（`py_compile 16/16`、V2.0 回归 `4/4`、Unified Depth `3/3`、V2.2 专项 `7/7`）并正式拉起 **GPU 3 `svm_v22_195d`（`iter 310/3001`, `wm_pos=1.5 mm`, `wm_obj=0.5 mm`, 显存 `22.0 GB`）**；同时 **GPU 4 上 V2.1 `183-D`（`svm_v21_183d`）已推进至 `iter 1630/3001`（`t0_succ=0.98`, `depth_succ=0.43–0.78`, `wm_pos=1.4 mm`）**。双版本零冲突并行运行中。
 
 ---
 
@@ -62,17 +62,37 @@
   - 针对肘部偏外翻、箱体偏高远、大尺寸箱腿部净空紧与 Step C 路径缺陷，完成 V2.1-rev3 全身协调重构（`carry_h ∈ [0.815, 0.845] m`、`carry_standoff_x=0.308 m`、`palm_offset_y=-0.0455 m`、贴肋低肘 `sh_r ≈ ±13.5°`、躯干微后仰 `-4.6°` 使总 `comX` 回到 `+4.28 cm`、肩宽下蹲 `31 cm` + 自然肩宽步行 `26 cm` + `foot_standoff_x=0.405 m`、`carry_fps=34`、`u**2.8` 延迟内收），生成 `CarryBoxUnified_V21_AbdomenCarry`（`320 train + 30 test`）。
   - 70 条 / 86,980 帧 MuJoCo 全周期 QA：**0 碰腿、0 碰胸腹**，`1.15×` 放大箱搬运期零碰腿（`+1.8 ~ +17.2 mm`），双掌同步实贴 `100%`（`-2.64/-2.65 mm`），4010 手腕 `|wrist_pitch| ≤ 1.65°`（再降 `5.5×`）。
   - 修复 `scripts/server/train_svm_e2e_depth{,_v2}.sh` Step C 启动命令 `source/sugar_il/train.py` → `scripts/sugar_il/train.py`，并在 **GPU 4**（`svm_v21_183d`）启动 V2.1 `183-D` 全流程训练。
+- [x] **V2.2 架构大升级（P0 + P1 + 18 球全包络 `195-D` 世界模型，分支 `feat/svm-e2e-195D`）**
+  - 修改前在服务器完整保留 17 个旧版 `.bak_v21` 备份，全程零干扰 GPU 4 在线 V2.1 训练。
+  - 落地 6 大升级（15 个修改文件 + `train_svm_e2e_depth_v22.sh` + `test_v22_p0_p1_architecture.py`）：
+    1. **18 球全包络 `195-D` Box SDF**：复用已有 FK 新增骨盆前缘 1 球 (`r=0.095 m`) + 左右大腿前侧中点 2 球 (`r=0.070 m`)，闭环全前侧防碰链，默认保持 15 球向后兼容；
+    2. **P0-1 `anc_ratio` 二段后期退火**：`1.0 → 0.50 → 0.15 (2000..2700) → 0.05 (2700..3000)`；
+    3. **P0-2 3 帧短时序深度堆叠 `(3, 58, 87)`**：`DepthPoseRing` `fp16` 环形缓冲（`stride=4`, 零额外射线渲染），ONNX/JIT 对齐 `0.00e+00`；
+    4. **P0-3 D435i `y=+1.753 cm` 视差镜像纠偏**：前向 z-buffer 视差重投影 + 遮挡回填（MAE `0.00207→0.00046`，箱心误差 `2.04px→0.12px`），强化 `mirror_sym=0.12, frac=0.50, stride=4, palm_sym=5.0`；
+    5. **P1-1 宽负载 & 偏心 CoM 自适应**：`[0.4, 3.0] kg` + `±4.0 cm` PhysX CoM DR + `history_len=16 (1488-D)` + 训练期 `aux_load_head`（部署自动剥离零开销）；
+    6. **P1-2 真机 60 ms 异步延迟感知 RTC**：`predict_rtc(rtc_delay_50hz=3)` + 修复 `PolicyRuntime` `AsyncPlanner` 分支（异步接缝误差 `2.821→0.00e+00`）。
+  - 服务器端 CPU 离线全检 100% PASS：`bash -n`、`py_compile 16/16`、`test_v2_stabilization_and_rtc.py (4/4)`、`test_unified_depth_policy.py (3/3)`、`test_v22_p0_p1_architecture.py (7/7)`（含 V2.1/V2.0 实盘旧权重加载 + 500 Hz MuJoCo 步进 + 18 球 `195-D` SE(2)/梯度校验）。
+  - 选定剩余显存最充裕的 **GPU 3（`32.8 GB` 空闲）** 启动 `tmux` 会话 `svm_v22_195d`（`zxm_svm_v22_195d`, `NUM_ENVS=3072`），通过全部环境特权对齐（`max_diff=0.000020`）与冷缓存 `torch.compile`，稳态推进至 `iter 310/3001`。
 
 ---
 
-## 三、 待办清单（TODO / In-Progress）
+## 三、 双版本实时训练对照与待办清单（2026-12-30 19:05）
 
-- [ ] **V2.1 (`183-D`, GPU 4 `svm_v21_183d`) 全流程训练监控（进行中）**
-  - 当前进度（12-30 19:05）：Step A **`iter 1630 / 3001`（54.3%）**，已存 `model_500/1000/1500.pt` + `depth_tracker_latest.pt`；实测 `wm_pos=1.4 mm`、`wm_obj=1.4 mm`、`t0_succ=0.98`、`depth_succ=0.43–0.78`（占显存 `28.4 GB`，预计剩余 ~14 h 完成 Step A 并自动衔接 Step B → C → D）。
-- [ ] **V2.1 Step C & D：RTC 闭环对比评测（`off` vs `inpaint` vs `vjp`）与扰动视频对比**
-  - 使用 `eval_depth_e2e_mujoco.py --rtc_mode inpaint/vjp/off` 与 `eval_box_disturbance_video.py` 对比原版 `v6.0`、V2.0、V2.1 (`183-D`) 与 V2.2 (`195-D`)，验证动态推箱闭环放箱误差 `< 6 cm` 与 Chunk 边界零顿挫。
-- [ ] **板端 ONNX / TensorRT 8.5 打包交付**
-  - 对达标权重执行 `export_onboard_models.py` 生成最终 `export_e2e_depth/`，配合 `rtc_mode="inpaint"`（`< 0.2 ms` 零反传）准备 Jetson Orin NX 实机部署。
+| 指标 | 旧版 **V2.1** (`183-D`, `feat/svm-e2e-depth-v2`) | 新版 **V2.2** (`195-D`, `feat/svm-e2e-195D`) |
+| :--- | :--- | :--- |
+| **GPU / `tmux` 会话 / 进程名** | GPU 4 / `svm_v21_183d` / `zxm_svm_v21_183d` | GPU 3 / `svm_v22_195d` / `zxm_svm_v22_195d` |
+| **显存占用 / 该卡剩余** | `28.4 GB` / 剩 `16.8 GB` (`NUM_ENVS=4096`) | `22.0 GB` / 剩 `9.0 GB` (`NUM_ENVS=3072`) |
+| **当前进度** | **`1630 / 3001`（54.3%）**（已存 `500/1000/1500`） | **`310 / 3001`（10.3%）**（待 `iter 500` 首档存盘） |
+| **世界模型精度** | `wm_pos=1.4 mm`, `wm_obj=1.4 mm` | **`wm_pos=1.5 mm`, `wm_obj=0.5 mm`**（含宽负载+偏心 DR） |
+| **特权 / 深度成功率** | **`t0_succ=0.98`** / `depth_succ=0.43–0.78` | `t0_succ=0.33`（`iter 450` 切入 3 帧深度分支） |
+| **Step A 剩余预计耗时** | ~14 小时（随后自动跑 Step B → C → D） | ~26.5 小时（随后自动跑 Step B → C → D1 Async-3 → D2） |
+
+- [ ] **持续监控 GPU 4（V2.1 `183-D`）与 GPU 3（V2.2 `195-D`）完成 Step A → B → C → D**
+  - 重点观测 V2.2 在 `iter 450` 切入 3 帧深度分支及 `iter 2000 → 3000` 二段退火后的 `depth_succ` 提升与 `L_sym / aux_load` 收敛。
+- [ ] **四代同场 500 Hz MuJoCo 扰动 & 宽负载闭环对比评测**
+  - 对比原版 `v6.0`、V2.0、V2.1 (`183-D`) 与 V2.2 (`195-D`) 在 `S1–S8`、`D0–D4` 推箱扰动、`[0.4, 3.0] kg` 重箱/偏心负载、以及 `gen_async_delay=3` 下 `rtc_mode=off/inpaint/vjp` 的端到端成功率、双掌触箱时差与放箱精度。
+- [ ] **Jetson Orin NX 板端 ONNX / TensorRT 8.5 打包交付**
+  - 导出最终 3 帧 `depth_tracker_58x87.onnx` + `depth_gen_obs_encoder.onnx` + `generator_denoiser_step.onnx`，配合 `rtc_mode="inpaint"` + `rtc_delay_50hz=3` 部署上机实测。
 
 ---
 
@@ -88,3 +108,4 @@
 | 12-24 19:00 | 原 7 球箱体 SDF 仅覆盖上肢/胸前，存在下肢踢箱/膝顶箱盲区，且 `trainer.py:534` 硬编码 `151` | 下肢双膝/双小腿/双脚缺少解析箱体 SDF clearance 与法向梯度 | 复用已有 FK 扩展为 15 球全身 SDF（`+60D → 183-D`，`0.410 ms @ B=2048`），`trainer.py` 改引 `WM_STATE_FEAT_SDF_DIM`，30+3 项全测通过 |
 | 12-27 15:46 | V1.0 183-D 500 Hz 审计暴露腕/肘 `-17 mm` 穿模、`3.03 Hz` 共振、拖腿及 `378 ms` 右手抢碰，且 `_v5_boundary_anchors` 遗留 `0.64 m` 高度 | `palm_offset_y=-0.0270` 偏浅 `18 mm`、搬运步频与箱-臂共振、`mirror_min_asym=0.26` 漏配镜像、缺少稳箱/对称约束 | 落地 V2.0 M1–M4：70 条 / 84,240 帧 MuJoCo 全检 **0 非手掌穿模**、100% 镜像平衡（`0.00128°`）、平滑软截断抗共振与在线等变、VLA-RTC `inpaint`/`vjp`（边界跳变 `3.097 → 0.000`），4/4 单测全通过 |
 | 12-29 21:55 | V2.0 搬运肘部外翻且箱体偏高远、躯干前倾 `+3.0°`、`+15%` 大箱腿部余量偏紧；Step C 启动报 `source/sugar_il/train.py` 不存在 | 重定向零空间 `sh_r=±25°` 过外展、未设躯干微后仰与下蹲大退距；脚本 Step C 路径少一层目录 | 升级 **V2.1-rev3** 贴腹低肘微后仰数据（86,980 帧 **0 碰腿/0 碰胸腹**、`+15%` 大箱搬运零碰腿、`|wrist_pitch| ≤ 1.65°`、总 `comX=+4.28 cm`）并修复 `scripts/sugar_il/train.py` 路径；GPU 4 跑至 `iter 1630/3001` (`t0_succ=0.98`, `depth_succ=0.43–0.78`) |
+| 12-30 15:40 | `networks.py` 在 TorchScript 导出时触发 `TracerWarning`；V2.2 `195-D` 在 `z ∈ [0.50, 0.78] m` 仍缺骨盆/大腿 SDF 探针；GPU 3 首次冷编译耗时 `404.9 s` | ① `depth_img.shape[1]==1` 在 trace 期间动态分支；② 15 球未覆盖骨盆前壳与大腿前侧；③ 195-D + 3072 envs 首次 Inductor/Triton 自动调优 | ① 加 `not torch.jit.is_tracing()` 保护实现 `0.00e+00` 零警告 JIT/ONNX 导出；② 扩展为 **18 球 `195-D` 全包络 SDF**；③ `iter 1+` 进入稳态 `FPS≈7000 / 2100`，BPTT 显存稳控 `22.0 GB`（GPU 3 余 `9.0 GB`） |

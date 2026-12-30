@@ -1,12 +1,12 @@
 # SUGAR-SuperVisualMimic: End-to-End Depth-Perceptive Humanoid CarryBox
 
-本项目基于 [`misaka142/fusion` (`v3-carrybox-unified`)](https://github.com/misaka142/fusion/tree/v3-carrybox-unified)（SuperMimic × SUGAR 融合工程）升级改造，借鉴 **SuperVisualMimic** 的端到端深度视觉模仿学习范式，面向 **Unitree G1** 人形机器人全身搬箱任务（CarryBox），将原本依赖“旁路几何位姿估计器 + 状态机”的架构升级为**单阶段统一 `Refiner + Depth-Tracker` + 183 维全身 15 球解析箱体 SDF 世界模型 + 零存储 `Depth Diffusion Generator` + 深入箱体中心抓姿数据集**的完整端到端深度感知系统。
+本项目基于 [`misaka142/fusion` (`v3-carrybox-unified`)](https://github.com/misaka142/fusion/tree/v3-carrybox-unified)（SuperMimic × SUGAR 融合工程）升级改造，借鉴 **SuperVisualMimic** 的端到端深度视觉模仿学习范式，面向 **Unitree G1** 人形机器人全身搬箱任务（CarryBox），将原本依赖“旁路几何位姿估计器 + 状态机”的架构升级为**单阶段统一 `Refiner + Depth-Tracker` + 195 维全身 18 球全包络解析箱体 SDF 世界模型 + 3 帧时序深度 + 宽负载自适应 + 异步延迟感知 RTC 零存储 `Depth Diffusion Generator`** 的完整端到端深度感知系统。
 
 > **仓库分支说明**
 > - `v3-carrybox-unified`：原版 `misaka142/fusion` 基线代码（完整保留，可直接通过 GitHub Compare 查看本方案的全部代码改动）。
 > - `main` / `feat/svm-e2e-depth`：V1.0 端到端深度感知升级版（单阶段统一 `Refiner + Depth-Tracker` + 183-D 15 球全身 SDF + 零存储 `Depth Diffusion Generator`）。
-> - **`feat/svm-e2e-depth-v2`（当前分支，V2.1 `183-D` 稳态贴腹版）**：在 V1.0 基础上落地 **M1–M4**（零穿模数据集 + 抗共振 + 在线镜像等变 + VLA-RTC 连续规划），并包含 **V2.1-rev3 贴腹低肘微后仰生物力学重构**（`CarryBoxUnified_V21_AbdomenCarry` 86,980 帧 0 碰腿/0 碰胸腹、`+15%` 放大箱零碰腿）及 Step C 训练脚本路径修复。
-> - **`feat/svm-e2e-195D`（V2.2 旗舰升级版）**：在 V2.1 基础上升级 **18 球全包络 `195-D` 世界模型（+骨盆前缘 +左右大腿前侧探针）+ P0/P1 五大架构增强**（`anc_ratio` 二段后期退火、3 帧时序深度堆叠、D435i `y=+1.753 cm` 视差镜像纠偏、`[0.4, 3.0] kg` + `±4 cm` CoM 宽负载 `aux_load_head` 自适应、真机异步 60 ms 延迟感知 RTC）。
+> - `feat/svm-e2e-depth-v2`：V2.1 `183-D` 稳态贴腹版（M1–M4 抗共振/在线镜像等变/VLA-RTC + V2.1-rev3 贴腹低肘微后仰数据集 + Step C 脚本修复）。
+> - **`feat/svm-e2e-195D`（当前分支，V2.2 旗舰推荐）**：在 V2.1 基础上升级 **18 球全包络 `195-D` 世界模型（+骨盆前缘 +左右大腿前侧探针）+ P0/P1 五大架构增强**（`anc_ratio` 二段后期退火、3 帧时序深度堆叠 `(3, 58, 87)`、D435i `y=+1.753 cm` 视差镜像纠偏、`[0.4, 3.0] kg` + `±4 cm` CoM 宽负载 `aux_load_head` 自适应、真机 60 ms 异步延迟感知 RTC），**100% 向后兼容 V2.0/V2.1 权重**。
 
 ---
 
@@ -75,37 +75,53 @@
 | **M3 在线镜像等变 & 双掌同步** | `shared_decoder` 自发对称破缺致单腿拖步与右手抢碰 `378 ms` | 新增箱体系双掌同步等高奖励（`palm_sym_weight=4.0`）、4010 手腕软饱和护栏（`wrist_sat_weight=0.05`）与深度策略 **在线 XZ 镜像等变损失**（`mirror_sym_weight=0.08`，真实 V2 镜像配对误差 `0.00030`，在线损失 `0.3475 → 0.0070`） |
 | **M4 VLA 风格 RTC 连续规划 & 流水线修复** | 高层扩散 Generator 周期重规划的 Chunk 边界顿挫与多模态分叉；Step C 路径笔误 | `generator.py` 新增 SNR 加权块内 C1/C2 速度/加速度平滑损失（`0.15 / 0.05`）与 **Black et al. 2025 指数软掩码 RTC 引导去噪**（`inpaint`/`vjp` 双模式，单测边界跳变 `3.097 → 0.000`）；修复 `train_svm_e2e_depth{,_v2}.sh` Step C 启动路径为 `scripts/sugar_il/train.py` |
 
+### 4.2 V2.2 P0+P1 架构增强与 18 球全包络 `195-D` 世界模型（`feat/svm-e2e-195D` 当前分支）
+
+详见完整技术方案与 7/7 核验报告 [docs/v22_p0_p1_195d_upgrade_plan.md](docs/v22_p0_p1_195d_upgrade_plan.md)：
+
+| V2.2 模块 | 核心升级点 | 离线专项核验结果（`tests/test_v22_p0_p1_architecture.py` 7/7 PASS） |
+| :--- | :--- | :--- |
+| **18 球全包络 `195-D` SDF** | 复用已有 FK，在 15 球（`183-D`）基础上新增 **骨盆前缘 1 球 (`r=0.095 m`) + 左右大腿前侧中点 2 球 (`r=0.070 m`)**，填平 `z ∈ [0.50, 0.78] m` 贴腹低抱防碰盲区（默认仍保留 `15` 球向后兼容） | `SE2_err=2.26e-06`、贴腹姿态 `pelvis_c=0.012 m`、`pel_grad=35.70`、`hip_grad=0.41`、`JointWorldModel(195, 38)` 步进无 NaN |
+| **P0-1 `anc_ratio` 二段后期退火** | `0..450: 1.0 → 450..2000: 0.50 → 2000..2700: 0.15 → 2700..3000: 0.05`，消除特权/深度成功率鸿沟 | 精确调度验证通过，且默认 `start=0` 保持 V2.1 常量 `0.50` 兼容 |
+| **P0-2 3 帧短时序深度堆叠 `(3, 58, 87)`** | `DepthPoseRing` `fp16` 图像环形缓冲（`stride=4` 步 = `0.08 s`，零额外射线渲染），`DepthGoalEncoder` 首层卷积升至 3 通道，感知动态箱速与近距遮挡 | 3 帧区分正常、无 `aux_load` 泄漏、ONNX/TorchScript 导出误差 **`0.00e+00`** |
+| **P0-3 D435i 视差镜像纠偏** | `mirror_depth_img` 按真实 D435i 光心左偏 `y=+1.753 cm` 做前向 z-buffer 视差重投影 + 遮挡洞回填，`mirror_sym=0.12, frac=0.50, stride=4, palm_sym=5.0` | 视差 MAE **`0.00207 → 0.00046` (4.5×)**；箱体中心误差 **`2.04 px → 0.12 px` (17×)**；`L_sym 0.3173 → 0.00742` |
+| **P1-1 宽负载 & 偏心 CoM 自适应** | 质量 DR 扩至 **`[0.4, 3.0] kg`** + 新增 PhysX 偏心 CoM DR **`±4.0 cm`** + `history_len: 10→16` (`1488-D`) + 训练期辅助预测头 `aux_load_head`（导出自动剥离零开销） | 2D/3D RigidObject CoM DR 与 `extract_obj_load_gt` 精确匹配，`aux_load` 收敛 `0.4812 → 0.0079` |
+| **P1-2 真机 60 ms 异步延迟感知 RTC** | `predict_rtc(rtc_delay_50hz=3)` + 修复 `PolicyRuntime` 异步安装分支，硬冻结正在执行的 3 步前缀 + 软掩码过渡 | 异步 3 步接缝误差 **`off=2.821 → inpaint/vjp=0.00e+00`**，实测边界步差严格等于自然单步增量 |
+
 ---
 
 ## 5. 项目文档与快速入口
 
-- **V2.0 稳态搬运与 RTC 连续规划方案（含 500 Hz 审计图表与 QA 验收数据）**：[docs/v2_stabilization_and_rtc_plan.md](docs/v2_stabilization_and_rtc_plan.md)
-- **M1 零穿模重定向补丁包（`sugar-g1-carrybox` V2.0）**：[third_party/sugar_g1_carrybox_v2/README.md](third_party/sugar_g1_carrybox_v2/README.md)
-- **完整修改总方案（V1.0 + V2.0 架构与文件逐项改动清单）**：[docs/architecture_and_modification_design.md](docs/architecture_and_modification_design.md)
-- **可执行实施方案（V1.0 & V2.0 逐步命令、超参与验收标准）**：[docs/implementation_plan.md](docs/implementation_plan.md)
-- **项目执行日志（已完成清单 / 实时进度 / 待办）**：[docs/execution_log.md](docs/execution_log.md)
+- **V2.2 18 球 `195-D` + P0/P1 升级方案与 7/7 核验报告（最新）**：[docs/v22_p0_p1_195d_upgrade_plan.md](docs/v22_p0_p1_195d_upgrade_plan.md)
+- **V2.0/V2.1 稳态贴腹搬运与 RTC 连续规划方案（含 500 Hz 审计图表与 QA 数据）**：[docs/v2_stabilization_and_rtc_plan.md](docs/v2_stabilization_and_rtc_plan.md)
+- **M1 零穿模与贴腹低肘重定向补丁包（`sugar-g1-carrybox` V2.1-rev3）**：[third_party/sugar_g1_carrybox_v2/README.md](third_party/sugar_g1_carrybox_v2/README.md)
+- **完整修改总方案（V1.0 + V2.0/V2.1 + V2.2 架构与文件逐项改动清单）**：[docs/architecture_and_modification_design.md](docs/architecture_and_modification_design.md)
+- **可执行实施方案（V1.0 / V2.1 / V2.2 逐步命令、超参与验收标准）**：[docs/implementation_plan.md](docs/implementation_plan.md)
+- **项目执行日志（已完成清单 / GPU 3 & GPU 4 实时进度 / 待办）**：[docs/execution_log.md](docs/execution_log.md)
 - **原版扰动评测 JSON 指标**：[docs/baseline_v6_disturbance_results.json](docs/baseline_v6_disturbance_results.json)
 
 ### 常用命令速查
 
 ```bash
-# 1. 运行 V2.0 专项单测 + 全套回归单测
-OMP_NUM_THREADS=4 python -u tests/test_v2_stabilization_and_rtc.py
-OMP_NUM_THREADS=4 pytest tests/test_depth_camera.py tests/test_unified_depth_policy.py \
-  tests/test_depth_generator.py tests/test_phase6_e2e_depth.py tests/test_supermimic_fusion.py
+# 1. 运行 V2.2 专项核验（7/7：P0+P1+195-D+旧权重兼容）+ V2.0/Unified 回归单测
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_v22_p0_p1_architecture.py
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_v2_stabilization_and_rtc.py
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_unified_depth_policy.py
 
-# 2. 启动 V2.1 183-D 端到端深度 + 贴腹低肘 + 抗共振 + 镜像等变 + RTC 全流程训练（Step A -> B -> C -> D）
-OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v21_183d \
+# 2. 启动 V2.2 195-D 全包络 + P0/P1 全流程训练（Step A -> B -> C -> D1 Async-3 RTC -> D2 ONNX）
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v22_195d \
 MOTION_DIR=data/CarryBoxUnified_V21_AbdomenCarry \
 TEST_MOTION_DIR=data/CarryBoxUnified_V21_AbdomenCarry_test \
-NUM_ENVS=4096 RTC_MODE=inpaint \
-bash scripts/server/train_svm_e2e_depth_v2.sh all <GPU_ID>
+NUM_ENVS=3072 RTC_MODE=inpaint GEN_ASYNC_DELAY=3 \
+bash scripts/server/train_svm_e2e_depth_v22.sh all <GPU_ID>
 
-# 3. 单独运行 500 Hz MuJoCo 端到端深度 + RTC 评测（支持 --rtc_mode off | inpaint | vjp 消融对比）
+# 3. 单独运行 500 Hz MuJoCo 端到端 3 帧深度 + Async-3 RTC 评测（支持 --rtc_mode off | inpaint | vjp）
 MUJOCO_GL=egl python -u scripts/sim2real/eval_depth_e2e_mujoco.py \
-  --tracker_ckpt outputs/CarryBox_svm_e2e_depth_v21_183d/unified_depth/depth_tracker_latest.pt \
-  --generator_ckpt outputs/CarryBox_svm_e2e_depth_v21_183d/depth_generator/checkpoints/latest.ckpt \
+  --tracker_ckpt outputs/CarryBox_svm_e2e_depth_v22_195d/unified_depth/depth_tracker_latest.pt \
+  --generator_ckpt outputs/CarryBox_svm_e2e_depth_v22_195d/depth_generator/checkpoints/latest.ckpt \
   --motion_folder data/CarryBoxUnified_V21_AbdomenCarry_test \
+  --gen_async_delay_steps 3 --rtc_delay_50hz 3 \
   --rtc_mode inpaint --rtc_overlap_steps 4 --rtc_guidance_weight 1.0
 ```
 
