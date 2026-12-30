@@ -103,6 +103,11 @@ run_stage1() {
     --load_vz_weight 0.40 \
     --palm_sym_weight 5.0 \
     --wrist_sat_weight 0.05 \
+    --upper_posture_weight 1.0 \
+    --elbow_pos_weight 20.0 \
+    --leg_clearance_weight 2.5 \
+    --leg_clearance_margin 0.05 \
+    --imag_loco_noise_std 0.025 \
     --residual_rate_weight 0.12 \
     --residual_jerk_weight 0.12 \
     --upper_smooth_mult 2.5 \

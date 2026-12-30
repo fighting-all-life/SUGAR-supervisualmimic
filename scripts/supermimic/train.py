@@ -260,6 +260,11 @@ parser.add_argument("--load_vz_weight", type=float, default=0.0, help="V2.0 box 
 parser.add_argument("--palm_sym_weight", type=float, default=0.0, help="V2.0 bilateral palm-sync & equal-height symmetry weight.")
 parser.add_argument("--wrist_sat_weight", type=float, default=0.0, help="V2.0 4010 wrist pitch/yaw soft saturation guard (|a|>6).")
 parser.add_argument("--upper_smooth_mult", type=float, default=1.0, help="V2.0 upper-body+waist rate/jerk multiplier during contact.")
+parser.add_argument("--upper_posture_weight", type=float, default=0.0, help="V2.2 non-saturating Pseudo-Huber upper-body/waist/torso-tilt fidelity weight.")
+parser.add_argument("--elbow_pos_weight", type=float, default=0.0, help="V2.2 non-saturating torso-frame bilateral elbow_link position fidelity weight.")
+parser.add_argument("--leg_clearance_weight", type=float, default=0.0, help="V2.2 analytical 3x3 inter-leg capsule clearance barrier weight (thigh/shin/foot).")
+parser.add_argument("--leg_clearance_margin", type=float, default=0.05, help="V2.2 inter-leg surface clearance margin in meters (default 0.05m = 5cm).")
+parser.add_argument("--imag_loco_noise_std", type=float, default=0.0, help="V2.2 reparameterized BPTT leg-only execution noise std (0 on arms/wrists/waist).")
 parser.add_argument("--mirror_sym_weight", type=float, default=0.0, help="V2.0 online BPTT XZ-plane mirror equivariance loss weight.")
 parser.add_argument("--mirror_sym_frac", type=float, default=0.25, help="V2.0 depth batch fraction for online mirror symmetry loss.")
 parser.add_argument(
@@ -589,6 +594,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         palm_sym_weight=args_cli.palm_sym_weight,
         wrist_sat_weight=args_cli.wrist_sat_weight,
         upper_smooth_mult=args_cli.upper_smooth_mult,
+        upper_posture_weight=args_cli.upper_posture_weight,
+        elbow_pos_weight=args_cli.elbow_pos_weight,
+        leg_clearance_weight=max(0.0, float(args_cli.leg_clearance_weight)),
+        leg_clearance_margin=max(1e-3, float(args_cli.leg_clearance_margin)),
+        imag_loco_noise_std=max(0.0, float(args_cli.imag_loco_noise_std)),
         mirror_sym_weight=args_cli.mirror_sym_weight,
         mirror_sym_frac=args_cli.mirror_sym_frac,
         cam_delay2_prob=args_cli.cam_delay2_prob,

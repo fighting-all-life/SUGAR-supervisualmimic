@@ -327,6 +327,10 @@ class SugarHOITask:
         palm_sym_weight: float = 0.0,
         wrist_sat_weight: float = 0.0,
         upper_smooth_mult: float = 1.0,
+        upper_posture_weight: float = 0.0,
+        elbow_pos_weight: float = 0.0,
+        leg_clearance_weight: float = 0.0,
+        leg_clearance_margin: float = 0.05,
     ) -> None:
         self.fk = fk
         self.profile = resolve_task_profile(task_name_or_id, stage=stage)
@@ -344,6 +348,10 @@ class SugarHOITask:
         self.palm_sym_weight = float(palm_sym_weight)
         self.wrist_sat_weight = float(wrist_sat_weight)
         self.upper_smooth_mult = float(upper_smooth_mult)
+        self.upper_posture_weight = float(upper_posture_weight)
+        self.elbow_pos_weight = float(elbow_pos_weight)
+        self.leg_clearance_weight = float(leg_clearance_weight)
+        self.leg_clearance_margin = float(leg_clearance_margin)
         self.use_box_sdf = bool(use_box_sdf)
         self.history_len = max(1, int(history_len))
         self.anchor_idx = fk.anchor_tracked_idx  # 7 (`torso_link`)
@@ -376,6 +384,12 @@ class SugarHOITask:
         # Forefoot (toe) and heel offsets in `*_ankle_roll_link` frame (idx [3, 6], sole x in [-0.05..+0.12], z=-0.035)
         self._forefoot_local_offset = torch.tensor([0.092, 0.0, -0.015], dtype=torch.float32, device=dev)
         self._heel_local_offset = torch.tensor([-0.032, 0.0, -0.015], dtype=torch.float32, device=dev)
+        # V2.2 STL-calibrated G1 inter-leg collision capsule geometry (thigh=0.052m, shin=0.042m, foot=0.038m)
+        # Foot STL `left_ankle_roll_link.STL` spans x=[-0.066,+0.142], y=[-0.038,+0.038] -> exact heel/toe endpoints:
+        self._leg_heel_local_offset = torch.tensor([-0.028, 0.0, -0.015], dtype=torch.float32, device=dev)
+        self._leg_toe_local_offset = torch.tensor([0.104, 0.0, -0.015], dtype=torch.float32, device=dev)
+        _leg_r = torch.tensor([0.052, 0.042, 0.038], dtype=torch.float32, device=dev)
+        self._leg_capsule_r_sum = (_leg_r[:, None] + _leg_r[None, :]).reshape(9)
         # Left / right inner rubber-palm contact centers relative to wrist_yaw_link (tracked indices [10, 13])
         self._palm_local_offset_from_wrist = torch.tensor(
             [[0.1065, -0.019, 0.0], [0.1065, 0.019, 0.0]],
@@ -406,6 +420,30 @@ class SugarHOITask:
         ]
         self._upper_joint_mask = torch.tensor(upper_mask, dtype=torch.float32, device=dev).unsqueeze(0)
         self._wrist_4010_mask = torch.tensor(wrist_4010_mask, dtype=torch.float32, device=dev).unsqueeze(0)
+        # V2.2 lower-body-only (12 leg DoF) mask for reparameterized BPTT execution noise (strictly 0 on arms/wrists/waist)
+        loco_mask = [
+            1.0 if ("hip" in jn or "knee" in jn or "ankle" in jn) else 0.0
+            for jn in fk.env_joint_names
+        ]
+        self._loco_noise_mask = torch.tensor(loco_mask, dtype=torch.float32, device=dev).unsqueeze(0)
+        # V2.2 non-saturating upper-body + waist posture fidelity weights (legs, waist_yaw & wrists stay 0.0 for compliance!)
+        posture_w = []
+        for jn in fk.env_joint_names:
+            if jn == "waist_pitch_joint":
+                posture_w.append(2.0)
+            elif jn == "waist_roll_joint":
+                posture_w.append(1.0)
+            elif "shoulder_pitch" in jn:
+                posture_w.append(1.5)
+            elif "shoulder_roll" in jn:
+                posture_w.append(1.2)
+            elif "shoulder_yaw" in jn:
+                posture_w.append(0.8)
+            elif "elbow" in jn:
+                posture_w.append(2.0)
+            else:
+                posture_w.append(0.0)
+        self._posture_joint_weights = torch.tensor(posture_w, dtype=torch.float32, device=dev).unsqueeze(0)
         self._mirror_perm_q, self._mirror_sign_q = build_g1_mirror_maps(fk.env_joint_names, device=dev)
         self._mirror_vel_sign = torch.tensor([1.0, -1.0, 1.0], dtype=torch.float32, device=dev)
         self._mirror_ang_sign = torch.tensor([-1.0, 1.0, -1.0], dtype=torch.float32, device=dev)
@@ -434,12 +472,17 @@ class SugarHOITask:
         self._knee_local_offset = self._knee_local_offset.to(dev)
         self._forefoot_local_offset = self._forefoot_local_offset.to(dev)
         self._heel_local_offset = self._heel_local_offset.to(dev)
+        self._leg_heel_local_offset = self._leg_heel_local_offset.to(dev)
+        self._leg_toe_local_offset = self._leg_toe_local_offset.to(dev)
+        self._leg_capsule_r_sum = self._leg_capsule_r_sum.to(dev)
         self._palm_local_offset_from_wrist = self._palm_local_offset_from_wrist.to(dev)
         self._box_center_from_palm_mid = self._box_center_from_palm_mid.to(dev)
         self._extra_torque_weights = self._extra_torque_weights.to(dev)
         self._extra_rate_weights = self._extra_rate_weights.to(dev)
         self._upper_joint_mask = self._upper_joint_mask.to(dev)
         self._wrist_4010_mask = self._wrist_4010_mask.to(dev)
+        self._loco_noise_mask = self._loco_noise_mask.to(dev)
+        self._posture_joint_weights = self._posture_joint_weights.to(dev)
         self._mirror_perm_q = self._mirror_perm_q.to(dev)
         self._mirror_sign_q = self._mirror_sign_q.to(dev)
         self._mirror_vel_sign = self._mirror_vel_sign.to(dev)
@@ -1425,6 +1468,95 @@ class SugarHOITask:
     # 4. Differentiable SUGAR Rewards & Soft Terminations
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _seg_seg_closest_diff(p0: Tensor, p1: Tensor, q0: Tensor, q1: Tensor) -> Tensor:
+        """Exact branchless differentiable 3D vector `C_p - C_q` between closest points on segments (Ericson §5.1.9)."""
+        d1 = p1 - p0
+        d2 = q1 - q0
+        r = p0 - q0
+        a = (d1 * d1).sum(dim=-1)
+        e = (d2 * d2).sum(dim=-1)
+        f = (d2 * r).sum(dim=-1)
+        b = (d1 * d2).sum(dim=-1)
+        c = (d1 * r).sum(dim=-1)
+        denom = a * e - b * b
+        a_safe = a.clamp_min(1e-8)
+        e_safe = e.clamp_min(1e-8)
+        denom_safe = denom.clamp_min(1e-8)
+        s0 = torch.where(
+            denom > 1e-8,
+            ((b * f - c * e) / denom_safe).clamp(0.0, 1.0),
+            torch.zeros_like(denom),
+        )
+        t = (b * s0 + f) / e_safe
+        s = torch.where(
+            t < 0.0,
+            (-c / a_safe).clamp(0.0, 1.0),
+            torch.where(t > 1.0, ((b - c) / a_safe).clamp(0.0, 1.0), s0),
+        )
+        t = t.clamp(0.0, 1.0)
+        return (p0 + s.unsqueeze(-1) * d1) - (q0 + t.unsqueeze(-1) * d2)
+
+    def compute_leg_clearance_gaps(self, fk_res: FKResult) -> Tensor:
+        """Compute exact STL-calibrated signed 3x3 left-vs-right leg capsule gaps `(B, 9)` in meters.
+
+        Segments per leg:
+          0: thigh (`0.85 * hip_roll + 0.15 * knee` -> `knee`, r=0.052 m)
+          1: shin  (`knee` -> `ankle_roll`, r=0.042 m)
+          2: foot  (`heel` -> `toe` in `ankle_roll` frame, r=0.038 m)
+        Uses pelvis-frame signed lateral continuation when `dy < 0` (left leg crossed right of right leg)
+        so there is NO tunnel-through saddle point: uncrossing gradient always pushes left leg +Y and right leg -Y.
+        SE(3)-invariant, XZ-mirror symmetric, zero extra FK, zero external weight files.
+        """
+        tp = fk_res.tracked_pos_w
+        tm = fk_res.tracked_rotmat_w
+        B = tp.shape[0]
+        heel_off = self._leg_heel_local_offset.view(1, 3).expand(B, 3)
+        toe_off = self._leg_toe_local_offset.view(1, 3).expand(B, 3)
+        l_heel = tp[:, 3] + mat_vec(tm[:, 3], heel_off)
+        l_toe = tp[:, 3] + mat_vec(tm[:, 3], toe_off)
+        r_heel = tp[:, 6] + mat_vec(tm[:, 6], heel_off)
+        r_toe = tp[:, 6] + mat_vec(tm[:, 6], toe_off)
+        l_th0 = 0.85 * tp[:, 1] + 0.15 * tp[:, 2]
+        r_th0 = 0.85 * tp[:, 4] + 0.15 * tp[:, 5]
+
+        p0 = torch.stack([l_th0, tp[:, 2], l_heel], dim=1)  # (B, 3, 3)
+        p1 = torch.stack([tp[:, 2], tp[:, 3], l_toe], dim=1)
+        q0 = torch.stack([r_th0, tp[:, 5], r_heel], dim=1)
+        q1 = torch.stack([tp[:, 5], tp[:, 6], r_toe], dim=1)
+        diff_w = self._seg_seg_closest_diff(
+            p0[:, :, None, :].expand(B, 3, 3, 3),
+            p1[:, :, None, :].expand(B, 3, 3, 3),
+            q0[:, None, :, :].expand(B, 3, 3, 3),
+            q1[:, None, :, :].expand(B, 3, 3, 3),
+        ).reshape(B, 9, 3)
+        # Express `C_L - C_R` in pelvis frame (+Y = left) so crossing past midline (`dy < 0`) stays signed negative
+        diff_pel = mat_t_vec(tm[:, 0:1].expand(B, 9, 3, 3), diff_w)
+        dx, dy, dz = diff_pel[..., 0], diff_pel[..., 1], diff_pel[..., 2]
+        dist_3d = torch.sqrt(dx * dx + dy * dy + dz * dz + 1e-10)
+        dist_xz = torch.sqrt(dx * dx + dz * dz + 1e-10)
+        signed_dist = torch.where(dy >= 0.0, dist_3d, dist_xz + dy)
+        return signed_dist - self._leg_capsule_r_sum.unsqueeze(0)
+
+    def apply_imag_loco_noise(
+        self,
+        a_exec: Tensor,
+        ref_pelvis_z: Tensor,
+        noise_std: float,
+    ) -> Tensor:
+        """Apply posture-gated reparameterized leg-only execution noise during BPTT imagination.
+
+        Strictly zero on all 17 upper-body joints (arms, wrists, waist) to preserve stable
+        bilateral box grasp; full `noise_std` during upright locomotion (`ref_pelvis_z >= 0.66 m`)
+        and smoothly attenuated to 25% in deep crouch (`<= 0.50 m`) to protect low-squat margins.
+        """
+        std = float(noise_std)
+        if std <= 0.0:
+            return a_exec
+        upright_g = ((ref_pelvis_z - 0.50) / 0.16).clamp(0.0, 1.0)
+        noise_gate = (0.25 + 0.75 * upright_g).unsqueeze(-1)
+        return a_exec + torch.randn_like(a_exec) * (std * self._loco_noise_mask * noise_gate)
+
     def _compute_relative_ref_bodies_mat(
         self, fk_res: FKResult, ref: RefFrame
     ) -> tuple[Tensor, Tensor]:
@@ -1823,6 +1955,48 @@ class SugarHOITask:
             if self.wrist_sat_weight > 0.0:
                 pen_wsat = ((raw_action.abs() - 6.0).clamp_min(0.0).pow(2) * self._wrist_4010_mask).sum(dim=-1)
                 unscaled_reward = unscaled_reward - self.wrist_sat_weight * pen_wsat
+            # V2.2: Non-saturating upper-body + torso posture fidelity (blocks excessive backward-lean + straight-arm exploit
+            # while remaining quadratic-gentle for +-3..5 deg heavy-load / +-15% box-size compliance; legs & wrists untouched!)
+            if self.upper_posture_weight > 0.0:
+                dq_post = q_next - ref_target.joint_pos
+                delta_q = 0.45  # ~25.8 deg Pseudo-Huber knee: quadratic-gentle near ref, strong bounded pull at large exploit
+                huber_q = (delta_q ** 2) * (torch.sqrt(1.0 + (dq_post / delta_q) ** 2) - 1.0)
+                pen_post_q = (self._posture_joint_weights * huber_q).sum(dim=-1)
+
+                R_ref_pel_p = (
+                    ref_target.body_rotmat_w[:, 0]
+                    if ref_target.body_rotmat_w is not None
+                    else quat_to_rotmat(ref_target.body_quat_w[:, 0])
+                )
+                err_pel_tilt = ((fk_next.tracked_rotmat_w[:, 0, 2, :2] - R_ref_pel_p[:, 2, :2]) ** 2).sum(dim=-1)
+                err_tor_tilt = ((fk_next.anchor_rotmat_w[:, 2, :2] - ref_anc_rotmat[:, 2, :2]) ** 2).sum(dim=-1)
+                pen_post_tilt = (delta_q ** 2) * (
+                    2.0 * (torch.sqrt(1.0 + err_pel_tilt / (delta_q ** 2)) - 1.0)
+                    + 3.0 * (torch.sqrt(1.0 + err_tor_tilt / (delta_q ** 2)) - 1.0)
+                )
+                unscaled_reward = unscaled_reward - self.upper_posture_weight * (pen_post_q + pen_post_tilt)
+            if self.elbow_pos_weight > 0.0:
+                # Bilateral `elbow_link` (indices [9, 12]) position in `torso_link` local frame (SE(2)- & root-drift-invariant)
+                elb_rob_tor = mat_t_vec(
+                    fk_next.anchor_rotmat_w.unsqueeze(1),
+                    fk_next.tracked_pos_w[:, [9, 12]] - fk_next.anchor_pos_w.unsqueeze(1),
+                )
+                elb_ref_tor = mat_t_vec(
+                    ref_anc_rotmat.unsqueeze(1),
+                    ref_target.body_pos_w[:, [9, 12]] - ref_anc_pos.unsqueeze(1),
+                )
+                err_elb_sq = ((elb_rob_tor - elb_ref_tor) ** 2).sum(dim=-1)  # (B, 2)
+                delta_e = 0.08  # 8 cm Pseudo-Huber knee
+                pen_elb_pos = ((delta_e ** 2) * (torch.sqrt(1.0 + err_elb_sq / (delta_e ** 2)) - 1.0)).sum(dim=-1)
+                unscaled_reward = unscaled_reward - self.elbow_pos_weight * pen_elb_pos
+            if self.leg_clearance_weight > 0.0:
+                # V2.2 Analytical 3x3 inter-leg capsule clearance barrier (thigh/shin/heel-to-toe foot)
+                # Prevents leg scissoring & foot tripping during sharp turns (0 penalty on valid >5cm stances)
+                leg_gaps = self.compute_leg_clearance_gaps(fk_next)  # (B, 9) [m]
+                m_leg = max(1e-3, self.leg_clearance_margin)
+                u_leg = ((m_leg - leg_gaps) / m_leg).clamp(0.0, 4.0)
+                pen_leg_pair = torch.where(u_leg <= 1.0, 0.5 * (u_leg ** 2), u_leg - 0.5)
+                unscaled_reward = unscaled_reward - self.leg_clearance_weight * pen_leg_pair.sum(dim=-1)
         step_reward = unscaled_reward * self.step_dt
 
         # ---- F. Smooth Sigmoid Soft Terminations (5 terms from BaseTerminationsCfg) ----

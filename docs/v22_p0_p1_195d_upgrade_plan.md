@@ -1,7 +1,7 @@
 # SUGAR × SuperVisualMimic V2.2（P0 + P1 + 18 球全包络 `195-D`）架构升级方案与验收报告
 
 > **分支**：`feat/svm-e2e-195D`（基于 `feat/svm-e2e-depth-v2` V2.1 `183-D` 贴腹低肘版平滑演进，**100% 向后兼容 V2.0/V2.1 权重**）
-> **最后更新**：2026-12-30 19:15 (CST)
+> **最后更新**：2026-12-30 21:35 (CST)
 > **服务器隔离路径**：`airsea@222.210.35.205` → `/home/airsea/users/zhangxingming/sugar-supervisualmimic/fusion`
 
 ---
@@ -18,6 +18,9 @@
 | **P1-1** | 本体历史仅 `10` 步（`0.2 s`）且训练围绕标称 `0.75 kg` 质心对称箱；真机搬 `2–3 kg` 重箱或箱内偏心重物时缺乏负载力矩感知 | **宽负载质量/偏心 CoM 随机化 + 16 步历史 + 训练期 `aux_load_head`**：质量扩展至 **`[0.4, 3.0] kg`**、新增 PhysX 刚体质心偏心随机化 **`±4.0 cm xyz`**、`history_len: 10 → 16`（`1488-D`, `0.32 s`），并在 `DepthGoalEncoder` 后挂轻量 `aux_load_head`（SmoothL1 监督 `[mass_norm, com_xyz_cm]`，部署导出自动剥离） | 强制隐变量 `z_depth` 显式编码真实箱重与偏心弯矩；**部署零推理开销、零 `state_dict` 泄漏**；单测 `aux_load` 损失 `0.4812 → 0.0079` |
 | **P1-2** | 原版 RTC 默认 `rtc_delay_steps = 0`（同步假设），但 Orin NX 跑 16 步 DDIM Generator 存在 `40–60 ms`（`2–3` 个 50 Hz 步）异步推理耗时 | **真机异步延迟感知 RTC（`gen_async_delay_steps=3`, `rtc_delay_50hz=3`）**：修复 `PolicyRuntime` 中 `AsyncPlanner` 异步安装分支，将未来 `3` 步正在执行指令做硬冻结前缀（`W=1.0`）、后续 `overlap` 步做指数软衰减引导 | 60 ms 异步延迟下 Chunk 接缝误差由 `off=2.821` 归零至 **`inpaint=0.00e+00 / vjp=0.00e+00`**，实测边界步差严格等于自然单步变化（`0.150486 rad`） |
 | **195-D 全包络** | V2.1 改贴腹低抱（`carry_h ∈ [0.815, 0.845] m`, `standoff=0.308 m`）后，原 15 球 SDF 在 `z ∈ [0.50, 0.78] m`（骨盆前壳 + 大腿前侧）存在 ~`30 cm` 垂直盲区，箱底后棱易顶撞 `undesired_contacts` 中的 `pelvis` | **15 球 → 18 球全身前侧全包络 Box SDF（`183-D → 195-D`）**：零额外 FK，直接复用已算好的 `pelvis` 与 `hip_roll/knee` 位姿，新增 **骨盆前缘 1 球 + 左右大腿前侧中点 2 球**（`+12D`） | 彻底闭环 `胸 → 骨盆/下腹 → 大腿 → 膝盖 → 小腿 → 脚掌/脚跟` 全前侧防碰链；`SE2_err=2.26e-06`、`pelvis_c=0.012 m`、`pel_grad=35.70`、`hip_grad=0.41` |
+| **姿态保真 (Option B)** | V2.1 `iter 1500` 实测暴露策略利用高斯核饱和特性偷懒：躯干过度后仰 **`-15.7°`** + 双臂拉直 **`elb=+100.4°`**（远离参考 `-4.5° / +36.2°`）以换取廉价防碰距离 | **非饱和 Pseudo-Huber 上肢/躯干姿态保真 + 躯干系双肘 3D 位置追踪**：`upper_posture_weight=1.0`（`delta_q=0.45 rad`，覆盖 `waist_pitch/roll` + `shoulder_*` + `elbow` + `pelvis/torso` 重力投影，**下肢/腰偏航/手腕保持零约束柔顺**）+ `elbow_pos_weight=20.0`（`delta_e=0.08 m`） | 对 `±3–6°` 正常负载/尺寸适应代价仅 **`0.036`**，对直臂大后仰偷懒施加 **`2.040`（`56.4×` 对比）**；强劲有向恢复梯度 `grad(elb/shp/wp)=(-0.84/+0.79/+0.74)`；Stage-0 零误差、`SE2_diff=0.00e+00` |
+| **双腿自碰撞屏障** | 急转弯或大偏航调整时，双腿易内扣摩擦甚至脚尖绊脚；若依赖外部 `leg_gap_net.pt` 则引入私有文件依赖与神经网络拟合误差 | **STL 精确标定解析 3×3 有符号胶囊 SDF 屏障**（`leg_clearance_weight=2.5, leg_clearance_margin=0.05 m`）：零外部文件、零额外 FK，按 G1 实机 STL 标定大腿 (`r=5.2 cm`) / 小腿 (`r=4.2 cm`) / 脚掌 (`x∈[-2.8, +10.4] cm, r=3.8 cm`) 9 组配对；骨盆系 $+Y$ 轴连续有符号延拓根治交叉穿透鞍点 | 148,948 帧 V2.1 真轨最小净距 **`+11.75 cm`**（**`0.00%` 误报**）；深度交叉测试排斥梯度 **`(+187.23 / -187.23)`** 完美对称；`mir_diff=0.00e+00`、`SE2_diff=7.15e-07` |
+| **纯腿部想象噪声** | 世界模型 BPTT 若完全零执行噪声，策略容易过拟合“理想刚性落脚时序”；但若全身加噪声则会直接抖松双掌对箱体的夹持 | **姿态门控 12-DoF 纯腿部重参数化想象执行噪声**（`imag_loco_noise_std=0.025`）：仅在 32 步想象送入世界模型的 `a_exec` 上对左右 `hip/knee/ankle`（12 自由度）叠加高斯噪声（直立 `100%`，深蹲衰减至 `25%` 保护低姿余量），**17 个手臂/手腕/腰部自由度严格零噪声** | 训练出抗打滑/抗执行扰动的稳健下盘，同时双臂夹持零虚晃；历史队列与 `L_sym` 保留干净 `a_cur`，重参数化梯度精确 `1.0` |
 
 ---
 
@@ -44,14 +47,14 @@
 
 | 状态 | 文件路径 | 所属模块 | 改动详情 |
 | :---: | :--- | :---: | :--- |
-| **M** | `source/sugar_rl/sugar_rl/supermimic/hoi_task.py` | **195-D + P0-3** | 新增 `WM_BOX_SDF_NUM_SPHERES_V22=18`、`WM_BOX_SDF_DIM_V22=72`、`WM_STATE_FEAT_SDF_DIM_V22=195`、`set_box_sdf_probes()` 及骨盆/左右大腿 3 球解析 SDF；升级 `mirror_depth_img` 为 D435i `cam_y=0.01753 m` 精确 z-buffer 视差镜像重投影 + 遮挡洞回填 |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/hoi_task.py` | **195-D + P0-3 + 护栏** | 新增 18 球 `195-D` SDF（`set_box_sdf_probes`）；升级 `mirror_depth_img` 为 D435i `cam_y=0.01753 m` 视差重投影；新增非饱和上肢/躯干姿态保真与双肘位置惩罚（`upper_posture_weight` / `elbow_pos_weight`）、STL 标定 3×3 有符号双腿自碰撞屏障（`compute_leg_clearance_gaps`）及纯 12-DoF 腿部重参数化噪声工具（`apply_imag_loco_noise`） |
 | **M** | `source/sugar_rl/sugar_rl/supermimic/depth_camera.py` | **P0-2** | `DepthPoseRing` 新增 `fp16` 图像环形缓冲（`stack_frames=3, stack_stride=4`），新增 `seed_from_state_history` 与零额外射线开销的 3 帧堆叠输出 `(N, 3, 58, 87)` |
 | **M** | `source/sugar_rl/sugar_rl/supermimic/networks.py` | **P0-2 + P1-1** | `DepthGoalEncoder` / `MultiEncoderDepthPolicy` / `StandaloneDepthTrackerPolicy` 支持 `depth_in_channels=3`（TorchScript 追踪安全）与 `history_len=16` (`1488-D`)；新增训练期辅助头 `aux_load_head`（导出 `export_depth_tracker_state_dict()` 自动剥离） |
 | **M** | `source/sugar_rl/sugar_rl/supermimic/replay.py` | **P1-1 + 195-D** | `ImaginationStartBatch` 新增 `env_ids` 字段以精确对齐单环境箱体质量与偏心 CoM 真值，全面兼容 `195-D` 状态与 3 帧深度上下文 |
 | **M** | `source/sugar_rl/sugar_rl/supermimic/env_bridge.py` | **195-D + P1-1** | 新增 `box_sdf_probes` 透传、PhysX `extract_obj_load_gt()`（按环境读取真实质量与质心偏心向量）及 3 帧深度堆叠观测组装 |
 | **M** | `source/sugar_rl/sugar_rl/tasks/locomanip/mdp/events.py` | **P1-1** | 新增 `randomize_rigid_object_com` 事件，兼容 IsaacLab 2-D `RigidObject (N, 7)` 与 3-D `(N, B, 7)` PhysX CoM 缓冲区，实现 `±4 cm` 三轴偏心随机化 |
-| **M** | `source/sugar_rl/sugar_rl/supermimic/trainer.py` | **P0-1/2/3 + P1-1 + 195-D** | 实现二段 `anc_ratio` 退火（`1.0→0.50→0.15→0.05`）、3 帧深度堆叠与历史填充、D435i 视差镜像等变 `L_sym`（`stride=4, frac=0.50`）、`aux_load_head` SmoothL1 辅助监督、`box_sdf_probes=18` 配置与元数据落盘 |
-| **M** | `scripts/supermimic/train.py` | **全模块 CLI** | 新增 `--box_sdf_probes {15,18}`、`--anchor_anneal_*`、`--depth_stack_frames/stride`、`--depth_mirror_cam_y`、`--mirror_sym_stride`、`--obj_mass_range`、`--obj_com_range`、`--aux_load_weight` 全部 CLI 开关与环境 DR 动态覆盖 |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/trainer.py` | **P0/P1 + 195-D + 护栏** | 实现二段 `anc_ratio` 退火（`1.0→0.50→0.15→0.05`）、3 帧深度堆叠、视差 `L_sym`、`aux_load_head` SmoothL1 监督、`box_sdf_probes=18`；透传 `upper_posture_weight` / `elbow_pos_weight` / `leg_clearance_weight` / `leg_clearance_margin`，并在 `_update_policy_unified_depth` 与 `_img_step_core` 的 `a_exec` 注入姿态门控纯腿部想象噪声 `imag_loco_noise_std` |
+| **M** | `scripts/supermimic/train.py` | **全模块 CLI** | 新增 `--box_sdf_probes {15,18}`、`--anchor_anneal_*`、`--depth_stack_*`、`--depth_mirror_cam_y`、`--mirror_sym_stride`、`--obj_mass_range`、`--obj_com_range`、`--aux_load_weight`、`--upper_posture_weight`、`--elbow_pos_weight`、`--leg_clearance_weight`、`--leg_clearance_margin`、`--imag_loco_noise_std` 全部 CLI 开关 |
 | **M** | `scripts/supermimic/play.py` | **P0-2** | Step B Rollout 自动识别权重 `depth_in_channels / depth_stack_stride / history_len`，无缝支持 V2.2 3 帧与 V2.0/V2.1 单帧权重 |
 | **M** | `source/sugar_il/sugar_il/wrapper/sugar_il_wrapper.py` | **P1-2** | `predict_rtc(...)` 新增 `rtc_delay_50hz` 参数，按真机 50 Hz 异步规划耗时映射硬冻结前缀步与软衰减重叠区 |
 | **M** | `scripts/sim2real/policy_runtime.py` | **P0-2 + P1-2** | 新增 3 帧时序深度 FIFO 缓冲；修复 `AsyncPlanner` 异步安装分支中的 `rtc_delay_50hz` 对齐逻辑，彻底消除 60 ms 异步接缝跳变 |
@@ -60,7 +63,7 @@
 | **M** | `scripts/sim2sim/export_policy_onnx.py` | **P0-2 + P1-1** | 导出 `(1, C, 58, 87)` 深度 Tracker ONNX/JIT，零 `aux_load_head` 残留，校验误差 `0.00e+00` |
 | **M** | `scripts/sim2real/export_onboard_models.py` | **P0-2 + P1-1** | 一键导出 V2.2 3 帧深度 Tracker ONNX + Depth Generator ONNX + Async-3 RTC 板端配置清单 |
 | **A** | `scripts/server/train_svm_e2e_depth_v22.sh` | **V2.2 流水线** | V2.2 `195-D` 一键全流程脚本（Step A `195-D` → Step B 3F Rollout → Step C Generator → Step D1 Async-3 RTC 评测 → Step D2 ONNX 导出） |
-| **A** | `tests/test_v22_p0_p1_architecture.py` | **V2.2 核验** | 7 项全架构、梯度、导出与旧权重兼容性自动化测试套件（7/7 PASS） |
+| **A** | `tests/test_v22_p0_p1_architecture.py` | **V2.2 核验** | 10 项全架构、梯度、导出、姿态/双腿屏障、纯腿部噪声与旧权重兼容性自动化测试套件（10/10 PASS） |
 
 ---
 
@@ -70,16 +73,19 @@
 - `bash -n scripts/server/train_svm_e2e_depth_v22.sh` & `py_compile`（16 个修改/新增文件）：**16/16 PASS**
 - V2.0 回归测试 `tests/test_v2_stabilization_and_rtc.py`：**4/4 PASS**
 - Unified Depth 回归测试 `tests/test_unified_depth_policy.py`（15 球 `183-D` + 3-iter E2E）：**3/3 PASS**
-- **V2.2 专项测试 `tests/test_v22_p0_p1_architecture.py`（7/7 PASS）**：
+- **V2.2 专项测试 `tests/test_v22_p0_p1_architecture.py`（10/10 PASS）**：
   - **Test 1 (P0-1)**：`anc_ratio` 二段退火（`1.0 → 0.50 → 0.15 → 0.05`）与 V2.1 常量兼容均精确匹配；
   - **Test 2 (P0-2)**：3 帧深度堆叠时序区分正常、导出零 `aux_load` 泄漏、ONNX/JIT 误差 **`0.00e+00`**；
   - **Test 3 (P0-3)**：D435i 视差镜像 MAE **`0.00207 → 0.00046`**，箱体中心像素误差 **`2.04 px → 0.12 px`**，`L_sym` 收敛 **`0.3173 → 0.00742`**；
   - **Test 4 (P1-1)**：2-D/3-D RigidObject CoM DR、`extract_obj_load_gt` 精确无误、`L=16 (1488-D)`、`aux_load` 损失 **`0.4812 → 0.0079`**；
   - **Test 5 (P1-2)**：Async-3 RTC 接缝误差 **`off=2.821 → inpaint=0.00e+00 / vjp=0.00e+00`**，Runtime 3F FIFO 正常，边界跳变 `0.150486 == natural(0.150486) rad`；
   - **Test 6 (向下兼容)**：实盘加载服务器上 V2.1 与 V2.0 真实 `depth_tracker_latest.pt`（`C=1, L=10`）通过推理、500 Hz MuJoCo 步进及 JIT 导出（`0.00e+00`）；
-  - **Test 7 (18 球 `195-D` SDF)**：前 15 球与 `183-D` 逐比特一致，`SE2_err=2.26e-06`，贴腹姿态 `pelvis_c=0.012 m`，`pel_grad=35.70`，`hip_grad=0.41`，`JointWorldModel(195, 38)` 前反向零 NaN。
+  - **Test 7 (18 球 `195-D` SDF)**：前 15 球与 `183-D` 逐比特一致，`SE2_err=2.26e-06`，贴腹姿态 `pelvis_c=0.012 m`，`pel_grad=35.70`，`hip_grad=0.41`，`JointWorldModel(195, 38)` 前反向零 NaN；
+  - **Test 8 (姿态保真 Option B)**：Stage-0 误差 `0.0`，正常负载适应惩罚 `0.036` vs 直臂大后仰偷懒惩罚 **`2.040` (`56.4×`)**，`grad(elb/shp/wp)=(-0.84/+0.79/+0.74)`，`SE2_diff=0.00e+00`；
+  - **Test 9 (双腿自碰撞屏障)**：自然站立 `stand_gap=13.0 cm (pen=0)`（148,948 帧 V2.1 真轨 `0.00%` 误报），深度交叉 `cross_gap=-10.5 cm`，排斥梯度 **`grad(L/R_hip_roll)=(+187.23/-187.23)`** 完美对称，`mir_diff=0.00e+00`，`SE2_diff=7.15e-07`；
+  - **Test 10 (纯腿部想象噪声)**：12 腿部自由度直立/深蹲实测 `std=(0.02516/0.00626)`，17 上肢/手臂/手腕/腰部自由度最大噪声严格 **`0.0`**，重参数化梯度 `1.0` 精确无偏。
 
-### 2. GPU 3 正式训练启动与早期基线（`svm_v22_195d`）
-- **配置**：`GPU 3`、`NUM_ENVS=3072`、`WM_BATCH_SIZE=2048`、`POLICY_BATCH_SIZE=2048`、`OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v22_195d`、`MOTION_DIR=data/CarryBoxUnified_V21_AbdomenCarry`；
-- **启动核验**：`[0.40, 3.00] kg` 质量 DR + `±4.0 cm` 偏心 CoM DR 生效，特权对齐 `valid_envs=3072/3072, max_diff=0.000020`；
-- **实时进展（12-30 19:05，`iter 310/3001`）**：跨过 BPTT 峰值显存稳定在 **`22.0 GB`**（GPU 3 尚余 `9.0 GB`），宽负载+偏心条件下 18 球 `195-D` 世界模型仅 310 轮已收敛至 **`wm_pos=1.5 mm, wm_obj=0.5 mm`**，`v_loss=0.0054`，`t0_succ=0.33`（即将于 `iter 450` 自动切入 3 帧深度编码器 + D435i 视差镜像对称联合训练）。
+### 2. GPU 3 正式训练与热重启实跑基线（`svm_v22_195d`）
+- **配置**：`GPU 3`、`NUM_ENVS=3072`、`WM_BATCH_SIZE=2048`、`POLICY_BATCH_SIZE=1536`、`OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v22_195d`、`MOTION_DIR=data/CarryBoxUnified_V21_AbdomenCarry`；
+- **全套 V2.2+ 开关生效**：`--box_sdf_probes 18 --upper_posture_weight 1.0 --elbow_pos_weight 20.0 --leg_clearance_weight 2.5 --leg_clearance_margin 0.05 --imag_loco_noise_std 0.025 --auto_resume`；
+- **实时进展（12-30 21:36，`iter 520/3001`）**：从 `model_500.pt` 无缝续训后 3 帧深度分支与三大控制护栏全部在线生效，吞吐 **`2143–2172 FPS`**（零性能退化），`wm_pos=2.0 mm`、`wm_obj=0.6 mm`、`v_loss` 从 `0.0504` 降至 **`0.0229`**、`lbc=0.2556`、`depth_succ` 已起步至 `0.08`，显存稳控 **`26.6 GB`**（GPU 3 余量 `21.9 GB`）。

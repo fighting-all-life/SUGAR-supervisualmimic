@@ -213,21 +213,21 @@
 
 ---
 
-## 7. V2.2 P0+P1 架构增强与 18 球全包络 `195-D` 世界模型（`feat/svm-e2e-195D`）
+## 7. V2.2 P0+P1 架构增强、18 球 `195-D` 与三大 BPTT 控制护栏（`feat/svm-e2e-195D`）
 
-详细数学原理、18 球几何明细、7/7 离线核验与 GPU 3 实跑指标见专项文档 [docs/v22_p0_p1_195d_upgrade_plan.md](v22_p0_p1_195d_upgrade_plan.md)。相对 V2.1 (`183-D`)，本分支共 **修改 15 个核心文件（`M`）+ 新增 2 个文件（`A`）**，并保持 100% 向后兼容所有 V2.0/V2.1 `183-D`（`C=1, L=10`）权重：
+详细数学原理、18 球几何明细、10/10 离线核验与 GPU 3 实跑指标见专项文档 [docs/v22_p0_p1_195d_upgrade_plan.md](v22_p0_p1_195d_upgrade_plan.md)。相对 V2.1 (`183-D`)，本分支共 **修改 15 个核心文件（`M`）+ 新增 2 个文件（`A`）**，并保持 100% 向后兼容所有 V2.0/V2.1 `183-D`（`C=1, L=10`）权重：
 
 | 状态 | 文件路径 | 所属模块 | V2.2 (`195-D`) 改动摘要 |
 | :---: | :--- | :---: | :--- |
-| **M** | `source/sugar_rl/sugar_rl/supermimic/hoi_task.py` | 195-D + P0-3 | 新增 18 球全包络 SDF（`WM_STATE_FEAT_SDF_DIM_V22=195`：+骨盆前缘球 `r=0.095 m` +左右大腿前侧中点 2 球 `r=0.070 m`，默认保持 15 球兼容）；升级 `mirror_depth_img` 为 D435i `cam_y=+1.753 cm` 前向 z-buffer 视差镜像重投影（MAE 降 `4.5×`、盒心误差降 `17×`） |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/hoi_task.py` | 195-D + P0-3 + 护栏 | 新增 18 球全包络 SDF（`WM_STATE_FEAT_SDF_DIM_V22=195`：+骨盆前缘球 `r=0.095 m` +左右大腿前侧中点 2 球 `r=0.070 m`）；升级 `mirror_depth_img` 为 D435i `cam_y=+1.753 cm` 视差重投影；新增非饱和上肢/躯干姿态保真与双肘位置惩罚（`upper_posture_weight=1.0`, `elbow_pos_weight=20.0`）、STL 标定解析 3×3 有符号双腿自碰撞屏障（`compute_leg_clearance_gaps`, `leg_clearance_weight=2.5`, `margin=5 cm`）及纯 12-DoF 腿部重参数化想象噪声工具（`apply_imag_loco_noise`） |
 | **M** | `source/sugar_rl/sugar_rl/supermimic/depth_camera.py` | P0-2 | `DepthPoseRing` 新增零额外射线开销 `fp16` 图像环形缓冲（`stack_frames=3, stack_stride=4`）与 `seed_from_state_history` |
 | **M** | `source/sugar_rl/sugar_rl/supermimic/networks.py` | P0-2 + P1-1 | `DepthGoalEncoder` / `MultiEncoderDepthPolicy` / `StandaloneDepthTrackerPolicy` 支持 3 帧深度（TorchScript 追踪安全）与 `history_len=16 (1488-D)`；新增训练期辅助预测头 `aux_load_head`（导出自动剥离，部署零开销） |
 | **M** | `source/sugar_rl/sugar_rl/supermimic/replay.py` | P1-1 + 195-D | `ImaginationStartBatch` 新增 `env_ids` 对齐单环境质量与偏心 CoM 真值，全面兼容 195-D 与 3 帧深度 |
 | **M** | `source/sugar_rl/sugar_rl/supermimic/env_bridge.py` | 195-D + P1-1 | 透传 `box_sdf_probes`（`15/18`），新增 PhysX `extract_obj_load_gt()` 与 3 帧深度堆叠路由 |
 | **M** | `source/sugar_rl/sugar_rl/tasks/locomanip/mdp/events.py` | P1-1 | 新增 `randomize_rigid_object_com`（兼容 2-D/3-D PhysX CoM 缓冲区，`±4.0 cm xyz` 偏心随机化） |
-| **M** | `source/sugar_rl/sugar_rl/supermimic/trainer.py` | P0+P1+195-D | 实现二段 `anc_ratio` 退火（`1.0→0.50→0.15→0.05`）、3 帧堆叠、视差 `L_sym`（`0.12, frac=0.50, stride=4`）、`aux_load_head` SmoothL1 监督、`box_sdf_probes=18` 与元数据落盘 |
-| **M** | `scripts/supermimic/train.py` & `scripts/supermimic/play.py` | 训练 & Rollout | 暴露全部 V2.2 CLI 开关（`--box_sdf_probes {15,18}`、`--obj_mass_range`、`--obj_com_range`、`--depth_stack_*`、`--anchor_anneal_*` 等）；`play.py` 自动适配 1/3 帧与 10/16 步历史 |
+| **M** | `source/sugar_rl/sugar_rl/supermimic/trainer.py` | P0+P1+195-D+护栏 | 实现二段 `anc_ratio` 退火（`1.0→0.50→0.15→0.05`）、3 帧堆叠、视差 `L_sym`、`aux_load_head` SmoothL1 监督、`box_sdf_probes=18`；接入姿态保真、双腿自碰撞屏障并在 `_update_policy_unified_depth` / `_img_step_core` 的 `a_exec` 注入纯腿部想象噪声（`imag_loco_noise_std=0.025`） |
+| **M** | `scripts/supermimic/train.py` & `scripts/supermimic/play.py` | 训练 & Rollout | 暴露全部 V2.2 CLI 开关（含 `--upper_posture_weight`、`--elbow_pos_weight`、`--leg_clearance_weight/margin`、`--imag_loco_noise_std` 等）；`play.py` 自动适配 1/3 帧与 10/16 步历史 |
 | **M** | `source/sugar_il/sugar_il/wrapper/sugar_il_wrapper.py` & `scripts/sim2real/policy_runtime.py` | P1-2 Async RTC | `predict_rtc(rtc_delay_50hz=...)` 异步延迟硬冻结 + 修复 `AsyncPlanner` 异步安装分支 + 3 帧深度 FIFO |
 | **M** | `scripts/sim2real/eval_depth_e2e_mujoco.py` & `scripts/sim2sim/policy_runner.py` | 评测 & Sim2Sim | 支持 3 帧 FIFO 与 `--gen_async_delay_steps 3 --rtc_delay_50hz 3`，100% 兼容 V2.0/V2.1 旧权重 |
 | **M** | `scripts/sim2sim/export_policy_onnx.py` & `scripts/sim2real/export_onboard_models.py` | 导出 | 导出 `(1, 3, 58, 87)` ONNX/TorchScript（`0.00e+00` 对齐误差，零 `aux_load_head` 泄漏） |
-| **A** | `scripts/server/train_svm_e2e_depth_v22.sh` & `tests/test_v22_p0_p1_architecture.py` | 流水线 & 核验 | V2.2 `195-D` 一键全流程训练脚本与 7/7 项架构/梯度/导出/兼容性自动化测试套件 |
+| **A** | `scripts/server/train_svm_e2e_depth_v22.sh` & `tests/test_v22_p0_p1_architecture.py` | 流水线 & 核验 | V2.2 `195-D` 一键全流程训练脚本与 10/10 项全架构/姿态/双腿屏障/腿部噪声/导出/兼容性自动化测试套件 |

@@ -1,9 +1,9 @@
 # 执行日志与任务追踪（G1 端到端深度感知搬箱）
 
-> **最后更新**：2026-12-30 19:15 (CST)
+> **最后更新**：2026-12-30 21:35 (CST)
 > **服务器工作区**：`airsea@222.210.35.205` → `/home/airsea/users/zhangxingming/sugar-supervisualmimic/fusion`
 > **Git 仓库与分支**：`fighting-all-life/SUGAR-supervisualmimic`（`feat/svm-e2e-195D` V2.2 195-D 最新旗舰 / `feat/svm-e2e-depth-v2` V2.1 183-D 贴腹低肘版 / `main` & `feat/svm-e2e-depth` V1.0 / `v3-carrybox-unified` 原版基线）
-> **当前状态**：已完成 **V2.2（P0 + P1 + 18 球全包络 `195-D` 世界模型）** 全部 17 个源码/脚本/测试文件开发、服务器端 100% 离线核验（`py_compile 16/16`、V2.0 回归 `4/4`、Unified Depth `3/3`、V2.2 专项 `7/7`）并正式拉起 **GPU 3 `svm_v22_195d`（`iter 310/3001`, `wm_pos=1.5 mm`, `wm_obj=0.5 mm`, 显存 `22.0 GB`）**；同时 **GPU 4 上 V2.1 `183-D`（`svm_v21_183d`）已推进至 `iter 1630/3001`（`t0_succ=0.98`, `depth_succ=0.43–0.78`, `wm_pos=1.4 mm`）**。双版本零冲突并行运行中。
+> **当前状态**：已完成 **V2.2（P0 + P1 + 18 球 `195-D` + 姿态保真 Option B + 解析 3×3 有符号双腿自碰撞屏障 + 纯 12-DoF 腿部重参数化想象噪声）** 全部代码与服务器端 **10/10 离线核验**，并已从 `model_500.pt` 热重启 **GPU 3 `svm_v22_195d`（最新 `iter 520/3001`, `2143 FPS`, `wm_pos=2.0 mm`, `wm_obj=0.6 mm`, `v_loss=0.0229`, `depth_succ=0.08`, 显存 `26.6 GB`）**；同时 **GPU 4 上 V2.1 `183-D`（`svm_v21_183d`）零干扰推进至 `iter 1840/3001`（`t0_succ=0.97–1.00`, `depth_succ=0.65`, `wm_pos=1.4 mm`）**。
 
 ---
 
@@ -72,20 +72,25 @@
     5. **P1-1 宽负载 & 偏心 CoM 自适应**：`[0.4, 3.0] kg` + `±4.0 cm` PhysX CoM DR + `history_len=16 (1488-D)` + 训练期 `aux_load_head`（部署自动剥离零开销）；
     6. **P1-2 真机 60 ms 异步延迟感知 RTC**：`predict_rtc(rtc_delay_50hz=3)` + 修复 `PolicyRuntime` `AsyncPlanner` 分支（异步接缝误差 `2.821→0.00e+00`）。
   - 服务器端 CPU 离线全检 100% PASS：`bash -n`、`py_compile 16/16`、`test_v2_stabilization_and_rtc.py (4/4)`、`test_unified_depth_policy.py (3/3)`、`test_v22_p0_p1_architecture.py (7/7)`（含 V2.1/V2.0 实盘旧权重加载 + 500 Hz MuJoCo 步进 + 18 球 `195-D` SE(2)/梯度校验）。
-  - 选定剩余显存最充裕的 **GPU 3（`32.8 GB` 空闲）** 启动 `tmux` 会话 `svm_v22_195d`（`zxm_svm_v22_195d`, `NUM_ENVS=3072`），通过全部环境特权对齐（`max_diff=0.000020`）与冷缓存 `torch.compile`，稳态推进至 `iter 310/3001`。
+  - 选定剩余显存最充裕的 **GPU 3** 启动 `tmux` 会话 `svm_v22_195d`（`zxm_svm_v22_195d`, `NUM_ENVS=3072`），通过全部环境特权对齐（`max_diff=0.000020`）与冷缓存 `torch.compile`。
+- [x] **V2.2+ 三大 BPTT 控制护栏追加（姿态保真 Option B + 解析 3×3 有符号双腿自碰撞屏障 + 纯腿部重参数化想象噪声）**
+  - **姿态保真（Option B）**：基于 V2.1 `iter 1500` 500 Hz 实测发现的“大后仰 `-15.7°` + 拉直手臂 `elb=+100.4°`”偷懒局部解，在 `hoi_task.py` 新增非饱和 Pseudo-Huber 上肢/躯干姿态保真（`upper_posture_weight=1.0`, `delta_q=0.45`）与躯干系双肘 3D 位置追踪（`elbow_pos_weight=20.0`, `delta_e=0.08`），下肢/腰偏航/手腕保持零约束柔顺；Test 8 验证 Stage-0 误差 `0.0`，正常负载适应代价 `0.036` vs 偷懒惩罚 `2.040`（`56.4×`），恢复梯度 `(-0.84/+0.79/+0.74)`。
+  - **双腿自碰撞屏障（STL 标定解析 3×3 有符号胶囊 SDF）**：无需外部 `leg_gap_net.pt` 且零额外 FK，按 G1 实机 STL 网格标定大腿 (`r=5.2 cm`)/小腿 (`r=4.2 cm`)/脚掌 (`x∈[-2.8,+10.4] cm, r=3.8 cm`) 9 组配对（`leg_clearance_weight=2.5, margin=5 cm`）；采用骨盆局部系 $+Y$ 连续有符号延拓根治“越中线交叉穿透鞍点”；148,948 帧 V2.1 数据集全扫 `0.00%` 误报（最小净距 `+11.75 cm`）；Test 9 深度交叉排斥梯度 `(+187.23 / -187.23)` 完美对称，`mir_diff=0.00e+00`。
+  - **纯腿部重参数化想象执行噪声**：在 `hoi_task.py:apply_imag_loco_noise` 与 `trainer.py` 的 `a_exec` 接入 `imag_loco_noise_std=0.025`，仅对 12 个腿部自由度（`hip/knee/ankle`）施加姿态门控噪声（直立 `100%` / 深蹲 `25%`），17 个手臂/手腕/腰部自由度严格零噪声以稳住夹持；Test 10 验证通过。
+  - 全量测试 `py_compile 16/16` + V2.0 `4/4` + Unified `3/3` + V2.2 **`10/10` PASS**；已从 `model_500.pt` 无缝热重启 GPU 3（`POLICY_BATCH_SIZE=1536`），`iter 520/3001` 吞吐 `2143 FPS`、显存 `26.6 GB` 稳定推进中。
 
 ---
 
-## 三、 双版本实时训练对照与待办清单（2026-12-30 19:05）
+## 三、 双版本实时训练对照与待办清单（2026-12-30 21:36）
 
-| 指标 | 旧版 **V2.1** (`183-D`, `feat/svm-e2e-depth-v2`) | 新版 **V2.2** (`195-D`, `feat/svm-e2e-195D`) |
+| 指标 | 旧版 **V2.1** (`183-D`, `feat/svm-e2e-depth-v2`) | 新版 **V2.2+** (`195-D`, `feat/svm-e2e-195D`) |
 | :--- | :--- | :--- |
 | **GPU / `tmux` 会话 / 进程名** | GPU 4 / `svm_v21_183d` / `zxm_svm_v21_183d` | GPU 3 / `svm_v22_195d` / `zxm_svm_v22_195d` |
-| **显存占用 / 该卡剩余** | `28.4 GB` / 剩 `16.8 GB` (`NUM_ENVS=4096`) | `22.0 GB` / 剩 `9.0 GB` (`NUM_ENVS=3072`) |
-| **当前进度** | **`1630 / 3001`（54.3%）**（已存 `500/1000/1500`） | **`310 / 3001`（10.3%）**（待 `iter 500` 首档存盘） |
-| **世界模型精度** | `wm_pos=1.4 mm`, `wm_obj=1.4 mm` | **`wm_pos=1.5 mm`, `wm_obj=0.5 mm`**（含宽负载+偏心 DR） |
-| **特权 / 深度成功率** | **`t0_succ=0.98`** / `depth_succ=0.43–0.78` | `t0_succ=0.33`（`iter 450` 切入 3 帧深度分支） |
-| **Step A 剩余预计耗时** | ~14 小时（随后自动跑 Step B → C → D） | ~26.5 小时（随后自动跑 Step B → C → D1 Async-3 → D2） |
+| **显存占用 / 该卡剩余** | `29.2 GB` / 剩 `19.9 GB` (`NUM_ENVS=4096`) | `26.6 GB` / 剩 `21.9 GB` (`NUM_ENVS=3072, PB=1536`) |
+| **当前进度** | **`1840 / 3001`（61.3%）**（已存 `500/1000/1500`） | **`520 / 3001`（17.3%）**（已存 `500`，全护栏生效中） |
+| **世界模型精度** | `wm_pos=1.4 mm`, `wm_obj=1.8 mm` | **`wm_pos=2.0 mm`, `wm_obj=0.6 mm`**（含宽负载+偏心 DR） |
+| **特权 / 深度成功率** | **`t0_succ=0.97–1.00`** / `depth_succ=0.65` | 刚切入 3 帧深度分支 (`depth_succ=0.08`, `v_loss=0.0229`, `lbc=0.2556`) |
+| **Step A 剩余预计耗时** | ~11.5 小时（随后自动跑 Step B → C → D） | ~24 小时（随后自动跑 Step B → C → D1 Async-3 → D2） |
 
 - [ ] **持续监控 GPU 4（V2.1 `183-D`）与 GPU 3（V2.2 `195-D`）完成 Step A → B → C → D**
   - 重点观测 V2.2 在 `iter 450` 切入 3 帧深度分支及 `iter 2000 → 3000` 二段退火后的 `depth_succ` 提升与 `L_sym / aux_load` 收敛。
@@ -108,4 +113,5 @@
 | 12-24 19:00 | 原 7 球箱体 SDF 仅覆盖上肢/胸前，存在下肢踢箱/膝顶箱盲区，且 `trainer.py:534` 硬编码 `151` | 下肢双膝/双小腿/双脚缺少解析箱体 SDF clearance 与法向梯度 | 复用已有 FK 扩展为 15 球全身 SDF（`+60D → 183-D`，`0.410 ms @ B=2048`），`trainer.py` 改引 `WM_STATE_FEAT_SDF_DIM`，30+3 项全测通过 |
 | 12-27 15:46 | V1.0 183-D 500 Hz 审计暴露腕/肘 `-17 mm` 穿模、`3.03 Hz` 共振、拖腿及 `378 ms` 右手抢碰，且 `_v5_boundary_anchors` 遗留 `0.64 m` 高度 | `palm_offset_y=-0.0270` 偏浅 `18 mm`、搬运步频与箱-臂共振、`mirror_min_asym=0.26` 漏配镜像、缺少稳箱/对称约束 | 落地 V2.0 M1–M4：70 条 / 84,240 帧 MuJoCo 全检 **0 非手掌穿模**、100% 镜像平衡（`0.00128°`）、平滑软截断抗共振与在线等变、VLA-RTC `inpaint`/`vjp`（边界跳变 `3.097 → 0.000`），4/4 单测全通过 |
 | 12-29 21:55 | V2.0 搬运肘部外翻且箱体偏高远、躯干前倾 `+3.0°`、`+15%` 大箱腿部余量偏紧；Step C 启动报 `source/sugar_il/train.py` 不存在 | 重定向零空间 `sh_r=±25°` 过外展、未设躯干微后仰与下蹲大退距；脚本 Step C 路径少一层目录 | 升级 **V2.1-rev3** 贴腹低肘微后仰数据（86,980 帧 **0 碰腿/0 碰胸腹**、`+15%` 大箱搬运零碰腿、`|wrist_pitch| ≤ 1.65°`、总 `comX=+4.28 cm`）并修复 `scripts/sugar_il/train.py` 路径；GPU 4 跑至 `iter 1630/3001` (`t0_succ=0.98`, `depth_succ=0.43–0.78`) |
-| 12-30 15:40 | `networks.py` 在 TorchScript 导出时触发 `TracerWarning`；V2.2 `195-D` 在 `z ∈ [0.50, 0.78] m` 仍缺骨盆/大腿 SDF 探针；GPU 3 首次冷编译耗时 `404.9 s` | ① `depth_img.shape[1]==1` 在 trace 期间动态分支；② 15 球未覆盖骨盆前壳与大腿前侧；③ 195-D + 3072 envs 首次 Inductor/Triton 自动调优 | ① 加 `not torch.jit.is_tracing()` 保护实现 `0.00e+00` 零警告 JIT/ONNX 导出；② 扩展为 **18 球 `195-D` 全包络 SDF**；③ `iter 1+` 进入稳态 `FPS≈7000 / 2100`，BPTT 显存稳控 `22.0 GB`（GPU 3 余 `9.0 GB`） |
+| 12-30 15:40 | `networks.py` 在 TorchScript 导出时触发 `TracerWarning`；V2.2 `195-D` 在 `z ∈ [0.50, 0.78] m` 仍缺骨盆/大腿 SDF 探针；GPU 3 首次冷编译耗时 `404.9 s` | ① `depth_img.shape[1]==1` 在 trace 期间动态分支；② 15 球未覆盖骨盆前壳与大腿前侧；③ 195-D + 3072 envs 首次 Inductor/Triton 自动调优 | ① 加 `not torch.jit.is_tracing()` 保护实现 `0.00e+00` 零警告 JIT/ONNX 导出；② 扩展为 **18 球 `195-D` 全包络 SDF**；③ `iter 1+` 进入稳态 `FPS≈7000 / 2100`，BPTT 显存稳控 `22.0 GB` |
+| 12-30 21:20 | V2.1 `iter 1500` 出现大后仰 `-15.7°` + 拉直手臂 `elb=+100.4°` 偷懒解；无符号 3D 双腿距离在深度交叉时出现反向逃逸鞍点（`g_lhr=-42.79`） | ① 原高斯跟踪核在大偏离处梯度趋零；② 腿部越过骨盆中线 `dy < 0` 后，增大无符号 3D 距离反而把双腿推向更深交叉 | ① 新增非饱和 Pseudo-Huber 上肢/躯干姿态保真 + 双肘位置追踪（`56.4×` 惩罚对比）；② 双腿屏障改用骨盆系 $+Y$ 连续有符号延拓（`g_lhr=+187.23, g_rhr=-187.23` 完美对称，V2.1 真轨 `0.00%` 误报）+ 纯 12-DoF 腿部重参数化想象噪声；10/10 全测通过并从 `model_500.pt` 热重启 GPU 3（`iter 520`, `2143 FPS`, `26.6 GB`） |

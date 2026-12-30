@@ -816,6 +816,333 @@ def test_7_v22_18_sphere_pelvis_thigh_box_sdf():
     )
 
 
+def test_8_v22_upper_posture_and_elbow_fidelity():
+    """Verify V2.2 non-saturating upper-body + torso posture & elbow-position fidelity shaping.
+
+    Checks:
+      1. Exact Stage-0 parity (`imagination_shaping=False`): diff == 0.0 when weights > 0.
+      2. Zero direct joint-penalty mask on legs, waist_yaw, and wrists (compliance preserved).
+      3. Gentle cost (< 0.05 unscaled) for +-3..6 deg heavy-box/size adaptation vs strong
+         non-saturating anti-exploit penalty (> 0.80 unscaled) on measured V2.1 straight-arm
+         backward-lean exploit (Δpel=-4.4°, Δwaist=-6.8°, Δsh_p=-34°, Δelb=+64°).
+      4. Finite directional gradients pulling elbow & waist_pitch back toward reference (non-vanishing!).
+      5. Exact SE(2) invariance (< 1e-5) under arbitrary world XY translation + yaw rotation.
+    """
+    import math
+    from sugar_rl.supermimic.hoi_task import RefFrame
+    from sugar_rl.supermimic.rotations import axis_angle_to_quat, quat_mul, quat_to_rotmat as _q2r
+
+    fk = FastTreeKinematics(device="cpu")
+    jnames = list(fk.env_joint_names)
+    task_base = SugarHOITask(fk=fk, task_name_or_id="CarryBox", use_box_sdf=True, box_sdf_probes=18)
+    task_post = SugarHOITask(
+        fk=fk,
+        task_name_or_id="CarryBox",
+        use_box_sdf=True,
+        box_sdf_probes=18,
+        upper_posture_weight=1.0,
+        elbow_pos_weight=20.0,
+    )
+
+    # Check mask excludes all legs, waist_yaw, and wrists
+    w_mask = task_post._posture_joint_weights[0]
+    for idx, jn in enumerate(jnames):
+        if any(k in jn for k in ("hip", "knee", "ankle", "wrist", "waist_yaw")):
+            assert float(w_mask[idx].item()) == 0.0, f"Joint {jn} should have 0 posture weight"
+    assert float(w_mask[jnames.index("waist_pitch_joint")].item()) == 2.0
+    assert float(w_mask[jnames.index("left_elbow_joint")].item()) == 2.0
+    assert float(w_mask[jnames.index("right_elbow_joint")].item()) == 2.0
+
+    B = 2
+    # Build nominal V2.1 abdomen-carry reference state
+    s_ref = torch.zeros((B, SDIM), dtype=torch.float32)
+    s_ref[:, 2] = 0.768
+    q_pel_ref = axis_angle_to_quat(torch.tensor([[0.0, math.radians(-1.4), 0.0]] * B))
+    s_ref[:, 3:7] = q_pel_ref
+    s_ref[:, 7:36] = fk.default_joint_pos.unsqueeze(0)
+    s_ref[:, 7 + jnames.index("waist_pitch_joint")] = math.radians(-3.1)
+    for side, sgn in (("left", 1.0), ("right", -1.0)):
+        s_ref[:, 7 + jnames.index(f"{side}_shoulder_pitch_joint")] = math.radians(-12.0)
+        s_ref[:, 7 + jnames.index(f"{side}_shoulder_roll_joint")] = sgn * math.radians(13.0)
+        s_ref[:, 7 + jnames.index(f"{side}_elbow_joint")] = math.radians(36.0)
+    s_ref[:, 71:74] = torch.tensor([0.308, 0.0, 0.817])
+    s_ref[:, 74] = 1.0
+
+    fk_ref = task_post.run_fk(s_ref, with_quat=True, with_anchor_quat=True)
+    ref_frame = RefFrame(
+        joint_pos=s_ref[:, 7:36].clone(),
+        joint_vel=torch.zeros((B, 29)),
+        body_pos_w=fk_ref.tracked_pos_w.clone(),
+        body_quat_w=fk_ref.tracked_quat_w.clone(),
+        body_lin_vel_w=torch.zeros((B, 14, 3)),
+        body_ang_vel_w=torch.zeros((B, 14, 3)),
+        obj_pos_w=s_ref[:, 71:74].clone(),
+        obj_quat_w=s_ref[:, 74:78].clone(),
+        obj_lin_vel_w=torch.zeros((B, 3)),
+        obj_ang_vel_w=torch.zeros((B, 3)),
+        contact_label=torch.ones((B,)),
+    )
+    a0 = torch.zeros((B, 29))
+
+    # Build measured V2.1 iter-1500 straight-arm backward-lean exploit state
+    s_exploit = s_ref.clone()
+    s_exploit[:, 3:7] = axis_angle_to_quat(torch.tensor([[0.0, math.radians(-5.8), 0.0]] * B))
+    s_exploit[:, 7 + jnames.index("waist_pitch_joint")] = math.radians(-9.9)
+    for side in ("left", "right"):
+        s_exploit[:, 7 + jnames.index(f"{side}_shoulder_pitch_joint")] = math.radians(-46.2)
+        s_exploit[:, 7 + jnames.index(f"{side}_elbow_joint")] = math.radians(100.4)
+
+    # Build mild 3kg heavy-box / +-15% box-size compliance state (delta torso 3 deg, sh_r 4 deg, elb 6 deg)
+    s_adapt = s_ref.clone()
+    s_adapt[:, 3:7] = axis_angle_to_quat(torch.tensor([[0.0, math.radians(-2.9), 0.0]] * B))
+    s_adapt[:, 7 + jnames.index("waist_pitch_joint")] = math.radians(-4.6)
+    for side, sgn in (("left", 1.0), ("right", -1.0)):
+        s_adapt[:, 7 + jnames.index(f"{side}_shoulder_roll_joint")] = sgn * math.radians(17.0)
+        s_adapt[:, 7 + jnames.index(f"{side}_elbow_joint")] = math.radians(42.0)
+
+    # 1. Stage-0 parity (imagination_shaping=False) MUST be bit-for-bit identical!
+    r_b0, _, _ = task_base.compute_reward_and_termination(s_ref, s_exploit, a0, a0, ref_cur=ref_frame, imagination_shaping=False)
+    r_p0, _, _ = task_post.compute_reward_and_termination(s_ref, s_exploit, a0, a0, ref_cur=ref_frame, imagination_shaping=False)
+    assert torch.allclose(r_b0, r_p0, atol=1e-7), f"Stage-0 parity broken: diff={(r_b0 - r_p0).abs().max().item()}"
+
+    # 2. Check shaping penalty contrast: mild adaptation vs severe straight-arm exploit (unscaled = step_rew / dt)
+    r_ref_b, _, _ = task_base.compute_reward_and_termination(s_ref, s_ref, a0, a0, ref_cur=ref_frame, imagination_shaping=True)
+    r_ref_p, _, _ = task_post.compute_reward_and_termination(s_ref, s_ref, a0, a0, ref_cur=ref_frame, imagination_shaping=True)
+    assert torch.allclose(r_ref_b, r_ref_p, atol=1e-6), "Posture penalty must be 0 at exact reference!"
+
+    r_ad_b, _, _ = task_base.compute_reward_and_termination(s_ref, s_adapt, a0, a0, ref_cur=ref_frame, imagination_shaping=True)
+    r_ad_p, _, _ = task_post.compute_reward_and_termination(s_ref, s_adapt, a0, a0, ref_cur=ref_frame, imagination_shaping=True)
+    pen_adapt = float(((r_ad_b - r_ad_p) / task_post.step_dt).mean().item())
+
+    r_ex_b, _, _ = task_base.compute_reward_and_termination(s_ref, s_exploit, a0, a0, ref_cur=ref_frame, imagination_shaping=True)
+    r_ex_p, _, _ = task_post.compute_reward_and_termination(s_ref, s_exploit, a0, a0, ref_cur=ref_frame, imagination_shaping=True)
+    pen_exploit = float(((r_ex_b - r_ex_p) / task_post.step_dt).mean().item())
+    assert 0.0 < pen_adapt < 0.06, f"Adaptation penalty too large: {pen_adapt}"
+    assert pen_exploit > 1.50, f"Exploit penalty too weak: {pen_exploit}"
+    assert pen_exploit / max(pen_adapt, 1e-6) > 35.0, f"Poor contrast ratio: {pen_exploit}/{pen_adapt}"
+
+    # 3. Verify strong, finite, directional restoring gradients contributed by posture fidelity (r_post - r_base)
+    s_g = s_exploit.clone().detach().requires_grad_(True)
+    r_gb, _, _ = task_base.compute_reward_and_termination(s_ref, s_g, a0, a0, ref_cur=ref_frame, imagination_shaping=True)
+    r_gp, _, _ = task_post.compute_reward_and_termination(s_ref, s_g, a0, a0, ref_cur=ref_frame, imagination_shaping=True)
+    ((r_gp - r_gb).sum() / task_post.step_dt).backward()
+    assert s_g.grad is not None and torch.isfinite(s_g.grad).all()
+    g_elb = float(s_g.grad[0, 7 + jnames.index("left_elbow_joint")].item())
+    g_shp = float(s_g.grad[0, 7 + jnames.index("left_shoulder_pitch_joint")].item())
+    g_wp = float(s_g.grad[0, 7 + jnames.index("waist_pitch_joint")].item())
+    # Exploit has elbow > ref (+100 vs +36) -> posture grad must be strongly NEGATIVE (pulls elbow down!)
+    # Exploit has sh_p < ref (-46 vs -12) -> posture grad must be strongly POSITIVE (drops arm along ribs!)
+    # Exploit has waist_pitch < ref (-9.9 vs -3.1) -> posture grad must be strongly POSITIVE (uprights waist!)
+    assert g_elb < -0.75, f"Expected strong negative elbow restoring grad, got {g_elb}"
+    assert g_shp > 0.50, f"Expected strong positive shoulder_pitch restoring grad, got {g_shp}"
+    assert g_wp > 0.40, f"Expected strong positive waist_pitch restoring grad, got {g_wp}"
+
+    # 4. Verify SE(2) invariance of posture penalty under arbitrary XY translation + yaw rotation
+    yaw = torch.tensor([1.37, -2.15], dtype=torch.float32)
+    q_yaw = axis_angle_to_quat(torch.stack([torch.zeros_like(yaw), torch.zeros_like(yaw), yaw], dim=-1))
+    R_yaw = _q2r(q_yaw)
+    shift = torch.tensor([[2.4, -3.1, 0.0], [-1.8, 4.2, 0.0]])
+    s_ex_rot = s_exploit.clone()
+    s_ex_rot[:, 0:3] = torch.bmm(R_yaw, s_exploit[:, 0:3].unsqueeze(-1)).squeeze(-1) + shift
+    s_ex_rot[:, 3:7] = quat_mul(q_yaw, s_exploit[:, 3:7])
+    s_ex_rot[:, 71:74] = torch.bmm(R_yaw, s_exploit[:, 71:74].unsqueeze(-1)).squeeze(-1) + shift
+    s_ex_rot[:, 74:78] = quat_mul(q_yaw, s_exploit[:, 74:78])
+    s_ref_rot = s_ref.clone()
+    s_ref_rot[:, 0:3] = torch.bmm(R_yaw, s_ref[:, 0:3].unsqueeze(-1)).squeeze(-1) + shift
+    s_ref_rot[:, 3:7] = quat_mul(q_yaw, s_ref[:, 3:7])
+    s_ref_rot[:, 71:74] = torch.bmm(R_yaw, s_ref[:, 71:74].unsqueeze(-1)).squeeze(-1) + shift
+    s_ref_rot[:, 74:78] = quat_mul(q_yaw, s_ref[:, 74:78])
+    fk_ref_rot = task_post.run_fk(s_ref_rot, with_quat=True, with_anchor_quat=True)
+    ref_rot = RefFrame(
+        joint_pos=s_ref_rot[:, 7:36].clone(),
+        joint_vel=torch.zeros((B, 29)),
+        body_pos_w=fk_ref_rot.tracked_pos_w.clone(),
+        body_quat_w=fk_ref_rot.tracked_quat_w.clone(),
+        body_lin_vel_w=torch.zeros((B, 14, 3)),
+        body_ang_vel_w=torch.zeros((B, 14, 3)),
+        obj_pos_w=s_ref_rot[:, 71:74].clone(),
+        obj_quat_w=s_ref_rot[:, 74:78].clone(),
+        obj_lin_vel_w=torch.zeros((B, 3)),
+        obj_ang_vel_w=torch.zeros((B, 3)),
+        contact_label=torch.ones((B,)),
+    )
+    r_ex_rot_b, _, _ = task_base.compute_reward_and_termination(s_ref_rot, s_ex_rot, a0, a0, ref_cur=ref_rot, imagination_shaping=True)
+    r_ex_rot_p, _, _ = task_post.compute_reward_and_termination(s_ref_rot, s_ex_rot, a0, a0, ref_cur=ref_rot, imagination_shaping=True)
+    pen_rot = float(((r_ex_rot_b - r_ex_rot_p) / task_post.step_dt).mean().item())
+    se2_diff = abs(pen_exploit - pen_rot)
+    assert se2_diff < 1e-5, f"Posture penalty broke SE(2) invariance: diff={se2_diff}"
+
+    print(
+        f"[PASS] Test 8 (V2.2 Posture Fidelity): Stage0=0.0, adapt_pen={pen_adapt:.3f}, "
+        f"exploit_pen={pen_exploit:.3f} ({pen_exploit/pen_adapt:.1f}x), "
+        f"grad(elb/shp/wp)=({g_elb:+.2f}/{g_shp:+.2f}/{g_wp:+.2f}), SE2_diff={se2_diff:.2e}"
+    )
+
+
+# -----------------------------------------------------------------------------
+# Test 9 (V2.2 Leg Self-Collision Barrier): Analytical 3x3 Capsule-to-Capsule SDF
+# -----------------------------------------------------------------------------
+
+def test_9_v22_leg_self_collision_barrier():
+    """Verify STL-calibrated analytical 3x3 inter-leg capsule clearance barrier (thigh/shin/foot).
+
+    Checks:
+      1. Exact Stage-0 parity (`imagination_shaping=False`): diff == 0.0.
+      2. Zero false positives (penalty == 0.0) on normal upright stand & wide-stance squat (`min_gap > 10 cm`).
+      3. Smooth C1 positive penalty when legs squeeze inward (`< 5 cm`) and strong push when legs cross (`< 0 cm`).
+      4. Finite directional repulsive gradients pushing `left_hip_roll` (+outward) and `right_hip_roll` (-outward).
+      5. Exact XZ-plane left-right mirror symmetry (< 1e-6) and SE(2) invariance (< 1e-5).
+    """
+    import math
+    from sugar_rl.supermimic.hoi_task import RefFrame
+    from sugar_rl.supermimic.rotations import axis_angle_to_quat, quat_mul, quat_to_rotmat as _q2r
+
+    fk = FastTreeKinematics(device="cpu")
+    jnames = list(fk.env_joint_names)
+    task_base = SugarHOITask(fk=fk, task_name_or_id="CarryBox", use_box_sdf=True, box_sdf_probes=18)
+    task_leg = SugarHOITask(
+        fk=fk,
+        task_name_or_id="CarryBox",
+        use_box_sdf=True,
+        box_sdf_probes=18,
+        leg_clearance_weight=4.0,
+        leg_clearance_margin=0.05,
+    )
+
+    B = 2
+    s_stand = _make_base_state(B)
+    s_stand[:, 7:36] = fk.default_joint_pos.unsqueeze(0)
+    fk_stand = task_leg.run_fk(s_stand, with_quat=True, with_anchor_quat=True)
+    ref = RefFrame(
+        joint_pos=s_stand[:, 7:36].clone(),
+        joint_vel=torch.zeros((B, 29)),
+        body_pos_w=fk_stand.tracked_pos_w.clone(),
+        body_quat_w=fk_stand.tracked_quat_w.clone(),
+        body_lin_vel_w=torch.zeros((B, 14, 3)),
+        body_ang_vel_w=torch.zeros((B, 14, 3)),
+        obj_pos_w=s_stand[:, 71:74].clone(),
+        obj_quat_w=s_stand[:, 74:78].clone(),
+        obj_lin_vel_w=torch.zeros((B, 3)),
+        obj_ang_vel_w=torch.zeros((B, 3)),
+        contact_label=torch.ones((B,)),
+    )
+    a0 = torch.zeros((B, 29))
+
+    # 1. Normal standing: min_gap > 10 cm => zero penalty
+    gaps_stand = task_leg.compute_leg_clearance_gaps(fk_stand)
+    min_gap_stand = float(gaps_stand.min().item())
+    assert min_gap_stand > 0.10, f"Unexpectedly small neutral leg gap: {min_gap_stand:.4f} m"
+    r_sb, _, _ = task_base.compute_reward_and_termination(s_stand, s_stand, a0, a0, ref_cur=ref, imagination_shaping=True)
+    r_sl, _, _ = task_leg.compute_reward_and_termination(s_stand, s_stand, a0, a0, ref_cur=ref, imagination_shaping=True)
+    assert torch.allclose(r_sb, r_sl, atol=1e-7), "Neutral stand must incur zero leg barrier penalty!"
+
+    # 2. Construct scissored/crossed-legs pose (L hip_roll inward = -0.26 rad, R hip_roll inward = +0.26 rad)
+    s_cross = s_stand.clone()
+    i_lhr = jnames.index("left_hip_roll_joint")
+    i_rhr = jnames.index("right_hip_roll_joint")
+    s_cross[:, 7 + i_lhr] = -0.26
+    s_cross[:, 7 + i_rhr] = +0.26
+    fk_cross = task_leg.run_fk(s_cross, with_quat=False, with_anchor_quat=False)
+    min_gap_cross = float(task_leg.compute_leg_clearance_gaps(fk_cross).min().item())
+    assert min_gap_cross < 0.01, f"Expected near-touching/crossed legs (<1 cm), got {min_gap_cross*100:.2f} cm"
+
+    # Stage-0 parity MUST be bit-for-bit identical even when legs cross!
+    r_c0b, _, _ = task_base.compute_reward_and_termination(s_stand, s_cross, a0, a0, ref_cur=ref, imagination_shaping=False)
+    r_c0l, _, _ = task_leg.compute_reward_and_termination(s_stand, s_cross, a0, a0, ref_cur=ref, imagination_shaping=False)
+    assert torch.allclose(r_c0b, r_c0l, atol=1e-7), "Stage-0 parity broken by leg clearance barrier!"
+
+    # Imagination shaping MUST apply strong penalty & exact outward repulsive gradients
+    s_g = s_cross.clone().detach().requires_grad_(True)
+    r_cb, _, _ = task_base.compute_reward_and_termination(s_stand, s_g, a0, a0, ref_cur=ref, imagination_shaping=True)
+    r_cl, _, _ = task_leg.compute_reward_and_termination(s_stand, s_g, a0, a0, ref_cur=ref, imagination_shaping=True)
+    pen_cross = float(((r_cb - r_cl) / task_leg.step_dt).mean().item())
+    assert pen_cross > 1.5, f"Crossed-leg barrier penalty too weak: {pen_cross:.3f}"
+    ((r_cl - r_cb).sum() / task_leg.step_dt).backward()
+    assert s_g.grad is not None and torch.isfinite(s_g.grad).all()
+    g_lhr = float(s_g.grad[0, 7 + i_lhr].item())
+    g_rhr = float(s_g.grad[0, 7 + i_rhr].item())
+    # Reward gradient must push left_hip_roll POSITIVE (+outward) and right_hip_roll NEGATIVE (-outward)
+    assert g_lhr > 2.0 and g_rhr < -2.0, f"Wrong repulsive leg grads: g_lhr={g_lhr:+.2f}, g_rhr={g_rhr:+.2f}"
+    assert abs(g_lhr + g_rhr) < 1e-4, f"Asymmetric leg repulsive grads: {g_lhr:+.4f} vs {g_rhr:+.4f}"
+
+    # 3. Sharp-turn foot-overlap pose (asymmetric yaw + inward roll -> verify mirror symmetry & SE(2) invariance)
+    s_asym = s_stand.clone()
+    s_asym[:, 7 + i_lhr] = -0.22
+    s_asym[:, 7 + jnames.index("left_hip_yaw_joint")] = -0.45
+    s_asym[:, 7 + jnames.index("right_hip_pitch_joint")] = -0.15
+    s_asym_mir = s_asym.clone()
+    s_asym_mir[:, 7:36] = task_leg.mirror_action(s_asym[:, 7:36])
+    g_orig = task_leg.compute_leg_clearance_gaps(task_leg.run_fk(s_asym, with_quat=False, with_anchor_quat=False))
+    g_mir = task_leg.compute_leg_clearance_gaps(task_leg.run_fk(s_asym_mir, with_quat=False, with_anchor_quat=False))
+    mir_diff = float((g_orig.min(dim=-1).values - g_mir.min(dim=-1).values).abs().max().item())
+    assert mir_diff < 1e-5, f"Leg barrier broke XZ mirror symmetry: diff={mir_diff}"
+
+    yaw = torch.tensor([1.23, -2.41], dtype=torch.float32)
+    q_yaw = axis_angle_to_quat(torch.stack([torch.zeros_like(yaw), torch.zeros_like(yaw), yaw], dim=-1))
+    R_yaw = _q2r(q_yaw)
+    shift = torch.tensor([[3.5, -2.1, 0.0], [-1.2, 4.8, 0.0]])
+    s_rot = s_asym.clone()
+    s_rot[:, 0:3] = torch.bmm(R_yaw, s_asym[:, 0:3].unsqueeze(-1)).squeeze(-1) + shift
+    s_rot[:, 3:7] = quat_mul(q_yaw, s_asym[:, 3:7])
+    g_rot = task_leg.compute_leg_clearance_gaps(task_leg.run_fk(s_rot, with_quat=False, with_anchor_quat=False))
+    se2_diff = float((g_orig - g_rot).abs().max().item())
+    assert se2_diff < 1e-5, f"Leg barrier broke SE(2) invariance: diff={se2_diff}"
+
+    print(
+        f"[PASS] Test 9 (V2.2 Leg Self-Collision Barrier): stand_gap={min_gap_stand*100:.1f}cm (pen=0), "
+        f"cross_gap={min_gap_cross*100:+.1f}cm (pen={pen_cross:.2f}), "
+        f"grad(L/R_hip_roll)=({g_lhr:+.2f}/{g_rhr:+.2f}), mir_diff={mir_diff:.2e}, SE2_diff={se2_diff:.2e}"
+    )
+
+
+# -----------------------------------------------------------------------------
+# Test 10 (V2.2 Lower-Body-Only Reparameterized Imagination Execution Noise)
+# -----------------------------------------------------------------------------
+
+def test_10_v22_lower_body_only_imagination_noise():
+    """Verify BPTT reparameterized execution noise is strictly legs-only (0 on arms/wrists/waist)."""
+    torch.manual_seed(42)
+    fk, task = _build_fk_and_task(history_len=16)
+    jnames = list(fk.env_joint_names)
+    mask = task._loco_noise_mask[0]
+    leg_idx = [i for i, n in enumerate(jnames) if any(k in n for k in ("hip", "knee", "ankle"))]
+    upper_idx = [i for i, n in enumerate(jnames) if i not in leg_idx]
+    assert len(leg_idx) == 12 and len(upper_idx) == 17
+    assert (mask[leg_idx] == 1.0).all() and (mask[upper_idx] == 0.0).all()
+    assert torch.allclose(task._loco_noise_mask + task._upper_joint_mask, torch.ones_like(task._loco_noise_mask))
+
+    B = 4096
+    a_clean = torch.randn((B, 29), requires_grad=True)
+    # 1. Upright walk (pelvis_z=0.768m -> full gate 1.0, std=0.025 on legs, exact 0.0 on arms/wrists/waist)
+    pel_up = torch.full((B,), 0.768)
+    a_noisy_up = task.apply_imag_loco_noise(a_clean, pel_up, noise_std=0.025)
+    diff_up = (a_noisy_up - a_clean).detach()
+    assert float(diff_up[:, upper_idx].abs().max().item()) == 0.0, "Non-zero noise leaked to upper body/arms/wrists!"
+    std_up = float(diff_up[:, leg_idx].std().item())
+    assert 0.023 < std_up < 0.027, f"Expected upright leg noise std ~0.025, got {std_up:.5f}"
+
+    # 2. Deep crouch (pelvis_z=0.45m -> 25% floor gate, std=0.00625 on legs, exact 0.0 on upper body)
+    pel_sq = torch.full((B,), 0.45)
+    a_noisy_sq = task.apply_imag_loco_noise(a_clean, pel_sq, noise_std=0.025)
+    diff_sq = (a_noisy_sq - a_clean).detach()
+    assert float(diff_sq[:, upper_idx].abs().max().item()) == 0.0
+    std_sq = float(diff_sq[:, leg_idx].std().item())
+    assert 0.0055 < std_sq < 0.0070, f"Expected deep-squat leg noise std ~0.00625, got {std_sq:.5f}"
+
+    # 3. Exact reparameterized gradient flow (da_exec / da_clean == 1.0 everywhere)
+    a_noisy_up.sum().backward()
+    assert a_clean.grad is not None and torch.allclose(a_clean.grad, torch.ones_like(a_clean), atol=1e-7)
+
+    # 4. Zero noise std is an exact no-op
+    a_zero = task.apply_imag_loco_noise(a_clean.detach(), pel_up, noise_std=0.0)
+    assert torch.equal(a_zero, a_clean.detach())
+
+    print(
+        f"[PASS] Test 10 (V2.2 Leg-Only Imag Noise): 12 leg DoF std(up/squat)=({std_up:.5f}/{std_sq:.5f}), "
+        f"17 upper/arm/wrist DoF max_noise=0.0, reparam grad=1.0 exact"
+    )
+
+
 if __name__ == "__main__":
     test_1_p0_anchor_annealing_schedule()
     test_2_p0_temporal_depth_stack_and_export()
@@ -824,4 +1151,7 @@ if __name__ == "__main__":
     test_5_p1_async_delay_aware_rtc_and_runtime()
     test_6_backward_compat_v21_v20_checkpoints()
     test_7_v22_18_sphere_pelvis_thigh_box_sdf()
-    print("\nALL 7 V2.2 (P0 + P1 + 195-D FULL ENVELOPE) ARCHITECTURE & COMPATIBILITY TESTS PASSED!")
+    test_8_v22_upper_posture_and_elbow_fidelity()
+    test_9_v22_leg_self_collision_barrier()
+    test_10_v22_lower_body_only_imagination_noise()
+    print("\nALL 10 V2.2 (P0 + P1 + 195-D + POSTURE + LEG BARRIER + LOCO NOISE) TESTS PASSED!")

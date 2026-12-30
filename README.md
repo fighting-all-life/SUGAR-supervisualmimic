@@ -6,7 +6,7 @@
 > - `v3-carrybox-unified`：原版 `misaka142/fusion` 基线代码（完整保留，可直接通过 GitHub Compare 查看本方案的全部代码改动）。
 > - `main` / `feat/svm-e2e-depth`：V1.0 端到端深度感知升级版（单阶段统一 `Refiner + Depth-Tracker` + 183-D 15 球全身 SDF + 零存储 `Depth Diffusion Generator`）。
 > - `feat/svm-e2e-depth-v2`：V2.1 `183-D` 稳态贴腹版（M1–M4 抗共振/在线镜像等变/VLA-RTC + V2.1-rev3 贴腹低肘微后仰数据集 + Step C 脚本修复）。
-> - **`feat/svm-e2e-195D`（当前分支，V2.2 旗舰推荐）**：在 V2.1 基础上升级 **18 球全包络 `195-D` 世界模型（+骨盆前缘 +左右大腿前侧探针）+ P0/P1 五大架构增强**（`anc_ratio` 二段后期退火、3 帧时序深度堆叠 `(3, 58, 87)`、D435i `y=+1.753 cm` 视差镜像纠偏、`[0.4, 3.0] kg` + `±4 cm` CoM 宽负载 `aux_load_head` 自适应、真机 60 ms 异步延迟感知 RTC），**100% 向后兼容 V2.0/V2.1 权重**。
+> - **`feat/svm-e2e-195D`（当前分支，V2.2 旗舰推荐）**：在 V2.1 基础上升级 **18 球全包络 `195-D` 世界模型（+骨盆前缘 +左右大腿前侧探针）+ P0/P1 五大架构增强 + 三大 BPTT 稳健控制护栏**（`anc_ratio` 二段后期退火、3 帧时序深度堆叠 `(3, 58, 87)`、D435i `y=+1.753 cm` 视差镜像纠偏、`[0.4, 3.0] kg` + `±4 cm` CoM 宽负载 `aux_load_head` 自适应、真机 60 ms 异步延迟感知 RTC、非饱和上肢/躯干姿态保真、STL 标定解析 3×3 有符号双腿自碰撞屏障、仅 12-DoF 腿部重参数化想象执行噪声），**100% 向后兼容 V2.0/V2.1 权重**。
 
 ---
 
@@ -75,11 +75,11 @@
 | **M3 在线镜像等变 & 双掌同步** | `shared_decoder` 自发对称破缺致单腿拖步与右手抢碰 `378 ms` | 新增箱体系双掌同步等高奖励（`palm_sym_weight=4.0`）、4010 手腕软饱和护栏（`wrist_sat_weight=0.05`）与深度策略 **在线 XZ 镜像等变损失**（`mirror_sym_weight=0.08`，真实 V2 镜像配对误差 `0.00030`，在线损失 `0.3475 → 0.0070`） |
 | **M4 VLA 风格 RTC 连续规划 & 流水线修复** | 高层扩散 Generator 周期重规划的 Chunk 边界顿挫与多模态分叉；Step C 路径笔误 | `generator.py` 新增 SNR 加权块内 C1/C2 速度/加速度平滑损失（`0.15 / 0.05`）与 **Black et al. 2025 指数软掩码 RTC 引导去噪**（`inpaint`/`vjp` 双模式，单测边界跳变 `3.097 → 0.000`）；修复 `train_svm_e2e_depth{,_v2}.sh` Step C 启动路径为 `scripts/sugar_il/train.py` |
 
-### 4.2 V2.2 P0+P1 架构增强与 18 球全包络 `195-D` 世界模型（`feat/svm-e2e-195D` 当前分支）
+### 4.2 V2.2 P0+P1 架构增强、18 球全包络 `195-D` 与三大 BPTT 控制护栏（`feat/svm-e2e-195D` 当前分支）
 
-详见完整技术方案与 7/7 核验报告 [docs/v22_p0_p1_195d_upgrade_plan.md](docs/v22_p0_p1_195d_upgrade_plan.md)：
+详见完整技术方案与 10/10 核验报告 [docs/v22_p0_p1_195d_upgrade_plan.md](docs/v22_p0_p1_195d_upgrade_plan.md)：
 
-| V2.2 模块 | 核心升级点 | 离线专项核验结果（`tests/test_v22_p0_p1_architecture.py` 7/7 PASS） |
+| V2.2 模块 | 核心升级点 | 离线专项核验结果（`tests/test_v22_p0_p1_architecture.py` 10/10 PASS） |
 | :--- | :--- | :--- |
 | **18 球全包络 `195-D` SDF** | 复用已有 FK，在 15 球（`183-D`）基础上新增 **骨盆前缘 1 球 (`r=0.095 m`) + 左右大腿前侧中点 2 球 (`r=0.070 m`)**，填平 `z ∈ [0.50, 0.78] m` 贴腹低抱防碰盲区（默认仍保留 `15` 球向后兼容） | `SE2_err=2.26e-06`、贴腹姿态 `pelvis_c=0.012 m`、`pel_grad=35.70`、`hip_grad=0.41`、`JointWorldModel(195, 38)` 步进无 NaN |
 | **P0-1 `anc_ratio` 二段后期退火** | `0..450: 1.0 → 450..2000: 0.50 → 2000..2700: 0.15 → 2700..3000: 0.05`，消除特权/深度成功率鸿沟 | 精确调度验证通过，且默认 `start=0` 保持 V2.1 常量 `0.50` 兼容 |
@@ -87,12 +87,15 @@
 | **P0-3 D435i 视差镜像纠偏** | `mirror_depth_img` 按真实 D435i 光心左偏 `y=+1.753 cm` 做前向 z-buffer 视差重投影 + 遮挡洞回填，`mirror_sym=0.12, frac=0.50, stride=4, palm_sym=5.0` | 视差 MAE **`0.00207 → 0.00046` (4.5×)**；箱体中心误差 **`2.04 px → 0.12 px` (17×)**；`L_sym 0.3173 → 0.00742` |
 | **P1-1 宽负载 & 偏心 CoM 自适应** | 质量 DR 扩至 **`[0.4, 3.0] kg`** + 新增 PhysX 偏心 CoM DR **`±4.0 cm`** + `history_len: 10→16` (`1488-D`) + 训练期辅助预测头 `aux_load_head`（导出自动剥离零开销） | 2D/3D RigidObject CoM DR 与 `extract_obj_load_gt` 精确匹配，`aux_load` 收敛 `0.4812 → 0.0079` |
 | **P1-2 真机 60 ms 异步延迟感知 RTC** | `predict_rtc(rtc_delay_50hz=3)` + 修复 `PolicyRuntime` 异步安装分支，硬冻结正在执行的 3 步前缀 + 软掩码过渡 | 异步 3 步接缝误差 **`off=2.821 → inpaint/vjp=0.00e+00`**，实测边界步差严格等于自然单步增量 |
+| **姿态保真护栏（Option B）** | 非饱和 Pseudo-Huber 上肢/腰部关节与躯干倾角惩罚（`upper_posture_weight=1.0`）+ 躯干系双肘 3D 位置追踪（`elbow_pos_weight=20.0`），堵死“大后仰+直臂”偷懒局部解（腿/腕/腰偏航保持零约束柔顺） | Stage-0 误差 `0.0`；正常适应代价 `0.036` vs 直臂大后仰惩罚 **`2.040` (`56.4×`)**；恢复梯度 `(-0.84/+0.79/+0.74)`；`SE2_diff=0.00e+00` |
+| **双腿自碰撞屏障（解析 3×3 有符号 SDF）** | 零外部 `.pt` 依赖、零额外 FK，按 G1 实机 STL 标定大腿 (`5.2 cm`)/小腿 (`4.2 cm`)/脚掌 (`3.8 cm`) 3×3 胶囊间隙（`leg_clearance_weight=2.5, margin=5 cm`），骨盆系 $+Y$ 连续有符号延拓彻底消除交叉穿透鞍点 | 148,948 帧 V2.1 真轨 **`0.00%` 误报**（最小净距 `+11.75 cm`）；深度交叉排斥梯度 **`(+187.23 / -187.23)`**；`mir_diff=0.00e+00`、`SE2_diff=7.15e-07` |
+| **纯腿部重参数化想象噪声** | BPTT 展开期间仅对 **12 个腿部自由度**（`hip/knee/ankle`）的 `a_exec` 注入姿态门控高斯执行噪声（`imag_loco_noise_std=0.025`，深蹲衰减至 `25%`），**17 个手臂/手腕/腰部自由度严格零噪声**以稳住夹持 | 腿部直立/深蹲实测 `std=(0.02516/0.00626)`，17 上肢自由度最大噪声 **`0.0`**，重参数化梯度精确 `1.0` |
 
 ---
 
 ## 5. 项目文档与快速入口
 
-- **V2.2 18 球 `195-D` + P0/P1 升级方案与 7/7 核验报告（最新）**：[docs/v22_p0_p1_195d_upgrade_plan.md](docs/v22_p0_p1_195d_upgrade_plan.md)
+- **V2.2 18 球 `195-D` + P0/P1 + 三大 BPTT 控制护栏方案与 10/10 核验报告（最新）**：[docs/v22_p0_p1_195d_upgrade_plan.md](docs/v22_p0_p1_195d_upgrade_plan.md)
 - **V2.0/V2.1 稳态贴腹搬运与 RTC 连续规划方案（含 500 Hz 审计图表与 QA 数据）**：[docs/v2_stabilization_and_rtc_plan.md](docs/v2_stabilization_and_rtc_plan.md)
 - **M1 零穿模与贴腹低肘重定向补丁包（`sugar-g1-carrybox` V2.1-rev3）**：[third_party/sugar_g1_carrybox_v2/README.md](third_party/sugar_g1_carrybox_v2/README.md)
 - **完整修改总方案（V1.0 + V2.0/V2.1 + V2.2 架构与文件逐项改动清单）**：[docs/architecture_and_modification_design.md](docs/architecture_and_modification_design.md)
@@ -103,17 +106,17 @@
 ### 常用命令速查
 
 ```bash
-# 1. 运行 V2.2 专项核验（7/7：P0+P1+195-D+旧权重兼容）+ V2.0/Unified 回归单测
+# 1. 运行 V2.2 专项核验（10/10：P0+P1+195-D+姿态保真+双腿屏障+纯腿部噪声+旧权重兼容）+ V2.0/Unified 回归单测
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_v22_p0_p1_architecture.py
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_v2_stabilization_and_rtc.py
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_unified_depth_policy.py
 
-# 2. 启动 V2.2 195-D 全包络 + P0/P1 全流程训练（Step A -> B -> C -> D1 Async-3 RTC -> D2 ONNX）
+# 2. 启动 V2.2 195-D 全包络 + P0/P1 + 三大 BPTT 护栏全流程训练（Step A -> B -> C -> D1 Async-3 RTC -> D2 ONNX）
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v22_195d \
 MOTION_DIR=data/CarryBoxUnified_V21_AbdomenCarry \
 TEST_MOTION_DIR=data/CarryBoxUnified_V21_AbdomenCarry_test \
-NUM_ENVS=3072 RTC_MODE=inpaint GEN_ASYNC_DELAY=3 \
+NUM_ENVS=3072 WM_BATCH_SIZE=2048 POLICY_BATCH_SIZE=1536 RTC_MODE=inpaint GEN_ASYNC_DELAY=3 \
 bash scripts/server/train_svm_e2e_depth_v22.sh all <GPU_ID>
 
 # 3. 单独运行 500 Hz MuJoCo 端到端 3 帧深度 + Async-3 RTC 评测（支持 --rtc_mode off | inpaint | vjp）

@@ -123,6 +123,11 @@ class SuperMimicTrainCfg:
     palm_sym_weight: float = 0.0                     # Bilateral palm-sync & equal-height symmetry penalty
     wrist_sat_weight: float = 0.0                    # 4010 wrist pitch/yaw soft saturation guard (|a| > 6)
     upper_smooth_mult: float = 1.0                   # Upper-body+waist (17-DoF) rate/jerk multiplier during contact
+    upper_posture_weight: float = 0.0                # V2.2 non-saturating Pseudo-Huber waist/shoulder/elbow + torso-tilt fidelity
+    elbow_pos_weight: float = 0.0                    # V2.2 non-saturating torso-frame bilateral elbow_link 3D position fidelity
+    leg_clearance_weight: float = 0.0                # V2.2 analytical 3x3 inter-leg capsule clearance barrier (thigh/shin/foot)
+    leg_clearance_margin: float = 0.05               # V2.2 inter-leg surface clearance safety margin in meters (5 cm)
+    imag_loco_noise_std: float = 0.0                 # V2.2 reparameterized BPTT leg-only execution noise std (0 on arms/wrists/waist)
     mirror_sym_weight: float = 0.0                   # Online BPTT XZ-plane left-right mirror equivariance weight
     mirror_sym_frac: float = 0.25                    # Fraction of depth batch evaluated for online mirror symmetry
     grav_bias_lim: float = 0.03                      # Episodic IMU projected-gravity tilt bias (+-0.03 ~ +-1.7 deg)
@@ -577,6 +582,10 @@ class SuperMimicTrainer:
         self.task.palm_sym_weight = float(self.cfg.palm_sym_weight)
         self.task.wrist_sat_weight = float(self.cfg.wrist_sat_weight)
         self.task.upper_smooth_mult = float(self.cfg.upper_smooth_mult)
+        self.task.upper_posture_weight = float(self.cfg.upper_posture_weight)
+        self.task.elbow_pos_weight = float(self.cfg.elbow_pos_weight)
+        self.task.leg_clearance_weight = float(self.cfg.leg_clearance_weight)
+        self.task.leg_clearance_margin = float(self.cfg.leg_clearance_margin)
         if self.cfg.use_box_sdf:
             self.task.use_box_sdf = True
             self.task.set_box_sdf_probes(int(self.cfg.box_sdf_probes))
@@ -2062,6 +2071,8 @@ class SuperMimicTrainer:
             a_exec = (1.0 - action_delay2_mask) * a_cur + action_delay2_mask * prev2_a
         else:
             a_exec = a_cur
+        if float(self.cfg.imag_loco_noise_std) > 0.0:
+            a_exec = l_task.apply_imag_loco_noise(a_exec, ref_bpos[:, 0, 2], self.cfg.imag_loco_noise_std)
         wm_prev_a = prev_a if prev_exec_a is None else prev_exec_a
         s_next, c_logits = l_wm.step(
             l_task,
@@ -2771,6 +2782,11 @@ class SuperMimicTrainer:
                             a_exec = (1.0 - d2_mask) * a_cur + d2_mask * prev2_a
                         else:
                             a_exec = a_cur
+
+                        if float(self.cfg.imag_loco_noise_std) > 0.0:
+                            a_exec = l_task.apply_imag_loco_noise(
+                                a_exec, ref_cur.body_pos_w[:, 0, 2], self.cfg.imag_loco_noise_std
+                            )
 
                         s_next_raw, c_logits_cur = l_wm.step(
                             l_task,
