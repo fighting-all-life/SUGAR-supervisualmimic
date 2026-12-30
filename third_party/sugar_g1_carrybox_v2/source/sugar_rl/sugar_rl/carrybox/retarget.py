@@ -479,8 +479,10 @@ def _plan_bipedal_walk(
     mid_half_width: float = 0.120,
     end_half_width: float = 0.148,
     start_toe_out: float = 0.0,
+    mid_toe_out: float = 0.0,
     end_toe_out: float = 0.10,
     stand_z: float = 0.768,
+    pelvis_pitch: float = 0.032,
     sway_amp: float = 0.020,
     bob_amp: float = 0.005,
     min_steps: int = 4,
@@ -518,7 +520,7 @@ def _plan_bipedal_walk(
         s_target = min(1.0, (i + 1) / float(n_steps))
         is_final = i == n_steps - 1
         hw = end_half_width if is_final else mid_half_width
-        to = end_toe_out if is_final else 0.0
+        to = end_toe_out if is_final else mid_toe_out
         cx, cy, cyaw = path_fn(s_target)
         fpos, fyaw = _foot_pose_from_center(cx, cy, cyaw, sign, hw, to, sole_z)
         steps.append((side, fpos, fyaw, s_target))
@@ -646,7 +648,7 @@ def _plan_bipedal_walk(
             rp_y = py + math.cos(pyaw) * lat_shift
             rp_z = stand_z + bob_amp * swing_env
             rp_roll = -0.014 * (lat_shift / sway_norm)
-            rp_pitch = 0.032
+            rp_pitch = float(pelvis_pitch)
 
             frames.append(
                 {
@@ -673,7 +675,7 @@ def synthesize_full_cycle_carrybox_clip(
     approach_dist_m: float = 1.5,
     carry_dist_m: float = 1.4,
     carry_lateral_m: float = 0.0,
-    carry_height_m: float = 0.865,
+    carry_height_m: float = 0.825,
     box_yaw_rad: float = 0.0,
     seed: int = 0,
     source_joint_prior: list[float] | None = None,
@@ -700,19 +702,29 @@ def synthesize_full_cycle_carrybox_clip(
     dt = CTRL_DT
     z_floor = box_spec.half_extents[2]
     sole_z = 0.035
-    # Calibrated ergonomic walking pelvis height (keeps trailing knee away from straight-leg singularity)
+    # V2.1-rev3 Biomechanical whole-body coordination (+15% enlarged-box leg safety margin):
+    # - Unloaded walk : upright stand_z = 0.768 m, natural narrow-shoulder gait (mid_half_width = 0.125 m)
+    # - Squat pickup  : shoulder-width left-right split (squat_half_width = 0.155 m -> 31.0 cm, toe_out = 0.08 rad),
+    #                   hip-hinge back-shift (squat_hip_back_x = 0.122 m, squat_pelvis_z = 0.462 m) + foot_standoff_x = 0.405 m
+    #                   so knees/shins/toes stay 100% clear even for +15% larger boxes!
+    # - Loaded carry  : natural shoulder-width walking stance (mid_half_width = 0.130 m -> 26.0 cm, NOT wide splayed),
+    #                   carry_stand_z = 0.768 m (~33 deg knee bend, clears +15% larger box thighs),
+    #                   slight -4.6 deg backward torso counterbalance (-1.4 deg pelvis + -3.2 deg waist),
+    #                   abdomen-tucked carry_standoff_x = half_x + 0.138 (0.308 m, 2.2 cm closer than V2.0).
     stand_z = 0.768
-    squat_pelvis_z = 0.432
-    squat_hip_back_x = 0.088
+    carry_stand_z = 0.768
+    carry_pelvis_pitch = -0.025
+    carry_waist_pitch = -0.055
+    squat_pelvis_z = 0.462
+    squat_hip_back_x = 0.122
 
-    # Deep-center grasp standoff: keeps toes (+0.142 m) >= 4.5 cm clear while letting palms reach box center
-    foot_standoff_x = box_spec.half_extents[0] + 0.190  # 0.360 m for 0.34 m box
-    carry_standoff_x = box_spec.half_extents[0] + 0.160  # 0.330 m close chest carry with clean upper-arm clearance
-    squat_half_width = 0.178
-    squat_toe_out = 0.15
-    grasp_z_frac = -0.22   # Lower-middle side grasp for high stability & human cradling
-    carry_z_frac = -0.22   # Constant lower-middle box-local Z across lift/carry/place
-    grasp_x_off = +0.020   # Centered palm directly over box X mid-plane
+    foot_standoff_x = box_spec.half_extents[0] + 0.235   # 0.405 m: generous knee/shin/toe clearance even at +15% box!
+    carry_standoff_x = box_spec.half_extents[0] + 0.138  # 0.308 m: tucked close to abdomen while clearing +15% box thighs
+    squat_half_width = 0.155   # 31.0 cm: natural shoulder-width left-right squat support
+    squat_toe_out = 0.08       # ~4.6 deg gentle natural toe-out
+    grasp_z_frac = -0.20       # Lower-middle side grasp for stable cradling
+    carry_z_frac = -0.24       # Lower-middle box-local Z: natural downward forearm angle & low tucked elbows
+    grasp_x_off = +0.015       # Centered palm over box X mid-plane
 
     fwd_x = math.cos(box_yaw_rad)
     fwd_y = math.sin(box_yaw_rad)
@@ -750,7 +762,14 @@ def synthesize_full_cycle_carrybox_clip(
     feasible_count = 0
 
     def _squat_pose(
-        base_x: float, base_y: float, yaw: float, squat_u: float
+        base_x: float,
+        base_y: float,
+        yaw: float,
+        squat_u: float,
+        *,
+        top_stand_z: float = stand_z,
+        top_pelvis_pitch: float = 0.032,
+        top_waist_pitch: float = 0.02,
     ) -> tuple[tuple[float, float, float], tuple[float, float, float, float], float]:
         """Compute ergonomically balanced pelvis pose & waist pitch for crouch depth ``squat_u``."""
         s = max(0.0, min(1.0, squat_u))
@@ -758,10 +777,10 @@ def synthesize_full_cycle_carrybox_clip(
         rp = (
             base_x - squat_hip_back_x * s * fx,
             base_y - squat_hip_back_x * s * fy,
-            _lerp(stand_z, squat_pelvis_z, s),
+            _lerp(top_stand_z, squat_pelvis_z, s),
         )
-        pelvis_pitch = _lerp(0.032, 0.62, s)
-        waist_pitch = _lerp(0.02, 0.50, s)
+        pelvis_pitch = _lerp(top_pelvis_pitch, 0.66, s)
+        waist_pitch = _lerp(top_waist_pitch, 0.50, s)
         return rp, _qfrom_rpy(0.0, pelvis_pitch, yaw), waist_pitch
 
     def _record_frame(
@@ -990,9 +1009,14 @@ def synthesize_full_cycle_carrybox_clip(
     n_lift = 70
     for k in range(n_lift):
         u = _smoothstep((k + 1) / float(n_lift))
-        rp, rq, wp = _squat_pose(grasp_rx, grasp_ry, box_yaw_rad, 1.0 - u)
-        # Keep box completely level while smoothly tucking 3 cm closer to torso once upright
-        cur_standoff = _lerp(foot_standoff_x, carry_standoff_x, u ** 2.2)
+        rp, rq, wp = _squat_pose(
+            grasp_rx, grasp_ry, box_yaw_rad, 1.0 - u,
+            top_stand_z=carry_stand_z,
+            top_pelvis_pitch=carry_pelvis_pitch,
+            top_waist_pitch=carry_waist_pitch,
+        )
+        # Keep box completely level; delay inward tuck (u**2.8) until box clears squatting knees/thighs
+        cur_standoff = _lerp(foot_standoff_x, carry_standoff_x, u ** 2.8)
         ox = grasp_rx + cur_standoff * fwd_x
         oy = grasp_ry + cur_standoff * fwd_y
         oz = _lerp(z_floor, carry_height_m, u)
@@ -1010,7 +1034,7 @@ def synthesize_full_cycle_carrybox_clip(
     # ------------------------------------------------------------------
     # Stage 3: Level Loaded Carry (zero-slip alternating footsteps, smooth steered/turning Hermite path)
     # ------------------------------------------------------------------
-    carry_fps = max(28, int(round(32 * cadence)))
+    carry_fps = max(30, int(round(34 * cadence)))
     if abs(target_yaw_delta_rad) < 1e-4 and abs(carry_lateral_m) <= 0.50:
         carry_len = math.hypot(end_rx - grasp_rx, end_ry - grasp_ry)
         mid_yaw_delta = max(-0.26, min(0.26, 0.55 * math.atan2(carry_lateral_m, max(0.35, carry_dist_m))))
@@ -1032,16 +1056,18 @@ def synthesize_full_cycle_carrybox_clip(
     carry_frames = _plan_bipedal_walk(
         _carry_path,
         total_len=carry_len,
-        step_len=0.19,
+        step_len=0.185,
         step_height=0.065,
         frames_per_step=carry_fps,
         start_half_width=squat_half_width,
-        mid_half_width=0.132,
+        mid_half_width=0.130,
         end_half_width=squat_half_width,
         start_toe_out=squat_toe_out,
+        mid_toe_out=0.02,
         end_toe_out=squat_toe_out,
-        stand_z=stand_z,
-        sway_amp=0.014,
+        stand_z=carry_stand_z,
+        pelvis_pitch=carry_pelvis_pitch,
+        sway_amp=0.013,
         bob_amp=0.002,
         min_steps=carry_min_steps,
     )
@@ -1059,7 +1085,7 @@ def synthesize_full_cycle_carrybox_clip(
             fr["rp"], fr["rq"],
             fr["lf_pos"], fr["lf_quat"], fr["rf_pos"], fr["rf_quat"],
             op, oq, True, "carry", "observed",
-            l_palm_target=lt, r_palm_target=rt, palm_ori_quat=oq, waist_pitch_prior=0.02,
+            l_palm_target=lt, r_palm_target=rt, palm_ori_quat=oq, waist_pitch_prior=carry_waist_pitch,
         )
 
     # Planted squat feet at placement location (exact match with final carry closing step!)
@@ -1078,8 +1104,13 @@ def synthesize_full_cycle_carrybox_clip(
     n_place = 70
     for k in range(n_place):
         u_soft = _smoothstep((k + 1) / float(n_place))
-        rp, rq, wp = _squat_pose(end_rx, end_ry, end_yaw, u_soft)
-        cur_standoff = _lerp(carry_standoff_x, foot_standoff_x, 1.0 - (1.0 - u_soft) ** 2.2)
+        rp, rq, wp = _squat_pose(
+            end_rx, end_ry, end_yaw, u_soft,
+            top_stand_z=carry_stand_z,
+            top_pelvis_pitch=carry_pelvis_pitch,
+            top_waist_pitch=carry_waist_pitch,
+        )
+        cur_standoff = _lerp(carry_standoff_x, foot_standoff_x, 1.0 - (1.0 - u_soft) ** 2.8)
         ox = end_rx + cur_standoff * end_fwd_x
         oy = end_ry + cur_standoff * end_fwd_y
         oz = _lerp(carry_height_m, z_floor, u_soft)

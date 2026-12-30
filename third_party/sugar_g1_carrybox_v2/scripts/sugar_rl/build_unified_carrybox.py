@@ -71,7 +71,7 @@ _V5_FEATURE_SPEC: tuple[tuple[str, float, float, float], ...] = (
     ("carry_d", 0.25, 3.00, 1.0),
     ("carry_lat", -1.45, 1.45, 1.2),
     ("target_yaw_delta", -1.45, 1.45, 1.3),
-    ("carry_h", 0.83, 0.90, 0.865),
+    ("carry_h", 0.815, 0.845, 0.5),
     ("cadence", 0.84, 1.22, 0.5),
 )
 
@@ -104,7 +104,7 @@ def _sample_v5_clip_params(idx: int, rng: random.Random) -> dict[str, Any]:
         "sharp_pivot_carry",
     )
     regime = regimes[idx % len(regimes)]
-    carry_h = round(rng.uniform(0.83, 0.90), 3)
+    carry_h = round(rng.uniform(0.815, 0.845), 3)
     cadence = round(rng.uniform(0.84, 1.22), 3)
     box_yaw = round(rng.uniform(-math.pi, math.pi), 3)
 
@@ -274,7 +274,7 @@ def _v5_boundary_anchors(rng: random.Random) -> list[dict[str, Any]]:
             carry_lat=cl,
             target_yaw_delta=ty,
             box_yaw=round(rng.uniform(-math.pi, math.pi), 3),
-            carry_h=round(0.83 + max(0.0, min(1.0, (ch - 0.64) / 0.22)) * 0.07, 3),
+            carry_h=round(0.815 + max(0.0, min(1.0, (ch - 0.64) / 0.22)) * 0.030, 3),
             cadence=cad,
         )
         for rg, ad, al, iy, cd, cl, ty, ch, cad in specs

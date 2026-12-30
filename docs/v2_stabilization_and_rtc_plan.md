@@ -96,3 +96,27 @@
 - **Test 2（M3 真实 V2.0 镜像配对与等变收敛）**：真实 `CarryBoxUnified_V2_HumanSmooth_test` 原轨/镜像轨误差 `q = 0.00030 rad`、`cmd_36 = 0.00030`；`MultiEncoderDepthPolicy` 在线等变损失 15 步由 `0.3475 → 0.00700`。
 - **Test 3（M4 RTC 引导去噪与 C1/C2 损失）**：同噪声种子下 Chunk 边界跳变由 `off = 3.097` 骤降至 **`inpaint = 0.000 / vjp = 0.000`**；`GeneratorWrapper.predict_rtc` 输出 `(1, 36, 36)` 无 NaN。
 - **Test 4（PolicyRuntime RTC 钩子 & TrainCfg）**：初始启动不误触发 RTC，第 20 步周期重规划精确注入上一 chunk 尾部（`[(False, 0), (True, 20)]`）。
+
+---
+
+## 四、V2.0 实测复盘与 V2.1-rev3 贴腹低肘微后仰修正（`feat/svm-e2e-depth-v2` 最新）
+
+### 1. V2.0 第 2000 轮 500 Hz MuJoCo 实测复盘
+- **物理稳态实现质变**：测试集 **`6/6` 全通关**（零摔倒、零掉箱、全部稳定贴地 `0.140 m`）；搬运期左右手接触力收敛至 **`17.5–18.7 N ± 1.8 N`**，左右力不对称度压到 **`1.2%–1.4%`**（彻底消除 V1.0 的剧烈振荡）；搬运期躯干角速度 RMS 仅 `0.39–0.45 rad/s`。
+- **新暴露的姿态与工程待改点**：
+  1. 搬运姿态肘部偏外翻（`sh_r ≈ ±25°`）且箱体偏高偏远（`carry_h ∈ [0.83, 0.90] m`, `carry_standoff_x = 0.330 m`），同时躯干前倾 `+3.0°` 增大负载前倾力矩；
+  2. `train_svm_e2e_depth_v2.sh` / `train_svm_e2e_depth.sh` Step C 启动命令误写 `source/sugar_il/train.py`（正确路径为 `scripts/sugar_il/train.py`），导致 V2.0 跑完 Step A (`model_3000.pt`) 与 Step B 后在 Step C 前退出；
+  3. 日志显示 `t0_succ ≈ 0.98` vs `depth_succ ≈ 0.63` 存在感知鸿沟，且初碰箱存在左手早 `140–240 ms` 偏置（这两项与宽负载自适应、18 球 `195-D` 骨盆/大腿防碰链一并纳入 **`feat/svm-e2e-195D` V2.2 架构升级**）。
+
+### 2. V2.1-rev3 生物力学贴腹抱箱修正与 86,980 帧 MuJoCo 质检
+- **核心改动文件**：`third_party/sugar_g1_carrybox_v2/{whole_body.py, retarget.py, build_unified_carrybox.py}`、`scripts/sugar_rl/import_carrybox_unified.py`、`scripts/server/train_svm_e2e_depth{,_v2}.sh`。
+- **关键参数对比**：
+  - 贴腹低肘：`carry_h: [0.83, 0.90] → [0.815, 0.845] m`，`carry_standoff_x: 0.330 → 0.308 m`，`sh_r` 实解约 `±13.5°` 贴肋低肘、`palm_offset_y: -0.0445 → -0.0455 m`；
+  - 躯干微后仰抵消负载力矩：`carry_pelvis_pitch = -0.025 rad` + `carry_waist_pitch = -0.055 rad`（合计 **`-4.6°`**），整机含箱质心 `comX` 由 `+5.29 cm` 回收到 **`+4.28 cm`**（精准落于足底支撑中心）；
+  - 下蹲与行进协调及 `+15%` 放大箱防碰：肩宽左右分脚下蹲（`squat_half_width = 0.155 m` 即 `31 cm`，`foot_standoff_x = 0.405 m`，`squat_hip_back_x = 0.122 m`）→ 自然肩宽步行搬运（`mid_half_width = 0.130 m` 即 `26 cm`，`carry_fps = 34` 约 `1.47 Hz`、`u**2.8` 延迟内收）；
+  - 修复 Step C 启动路径为 `scripts/sugar_il/train.py`。
+- **70 条 / 86,980 帧 MuJoCo 全周期 QA（`CarryBoxUnified_V21_AbdomenCarry` 320 训 + 30 测）**：
+  - **0 未配对镜像**（全局左右均值不对称 `0.0027°`）；
+  - **下肢碰箱 `0 / 86,980` 帧**、**胸腹碰箱 `0 / 86,980` 帧**；标准 `1.00×` 下肢净空 `+16.5 ~ +49.8 mm`，**`1.15×`（`+15%`）放大箱搬运期零碰腿（`+1.8 ~ +17.2 mm`）**；
+  - **双掌同步实贴 `100.0%`**（`L -2.64 / R -2.65 mm`）、4010 手腕最大 `|wrist_pitch| = 1.65°`（较 V2.0 再降 `5.5×`）、抬脚 `6.80 / 6.51 cm`、搬运箱体 Z 起伏 `≤ 0.52 mm`。
+- **GPU 4 V2.1 (`183-D`) 实时训练验证（`iter 1630 / 3001`）**：`wm_pos=1.4 mm`, `wm_obj=1.4 mm`, `t0_succ=0.98`, `depth_succ=0.43–0.78`。

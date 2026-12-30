@@ -146,7 +146,7 @@ def g1_forward_kinematics(
     root_quat_w: tuple[float, float, float, float] | list[float],
     joint_pos: list[float] | tuple[float, ...],
     palm_offset_x: float = 0.1035,
-    palm_offset_y: float = -0.0445,
+    palm_offset_y: float = -0.0455,
     palm_offset_z: float = 0.004,
     foot_sole_offset_z: float = -0.035,
 ) -> G1FKResult:
@@ -248,7 +248,7 @@ def _arm_palm_fk_from_torso(
     arm7: list[float],
     side: str,
     palm_offset_x: float = 0.1035,
-    palm_offset_y: float = -0.0445,
+    palm_offset_y: float = -0.0455,
     palm_offset_z: float = 0.004,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
     """Fast 7-DoF single-arm FK from ``torso_link`` to rubber palm pose (4x faster than full FK)."""
@@ -514,27 +514,30 @@ def solve_whole_body_ik(
     w_pos = 3.5
     w_prior_vec = [w_prior_q] * 29
     if targets.box_quat_w is not None and ori_b > 1e-4:
+        # V2.1 Biomechanical abdomen-tucked carrying posture:
+        # Upper arms hang close alongside ribs (solved sh_r ~13 deg, NO chicken-wing flare),
+        # forearms angle naturally forward & slightly downward into lower-mid box sides.
         arm_targets = {
-            15: (0.20, 0.002),   # left_shoulder_pitch: upper arm beside torso
-            16: (0.44, 0.070),   # left_shoulder_roll : +25 deg natural outward elbow flare (clears forearm/elbow!)
-            17: (-0.26, 0.035),  # left_shoulder_yaw  : gentle inward forearm cradle (ZERO twist!)
-            18: (0.05, 0.003),   # left_elbow         : ~87 deg natural bend
-            19: (0.00, 0.020),   # left_wrist_roll    : strictly 0 deg anti-twist (thumb UP, palm flat)
-            20: (0.00, 0.015),   # left_wrist_pitch   : stay within linear 4010 motor range
-            21: (0.00, 0.008),   # left_wrist_yaw     : neutral straight wrist
-            22: (0.20, 0.002),   # right_shoulder_pitch
-            23: (-0.44, 0.070),  # right_shoulder_roll
-            24: (0.26, 0.035),   # right_shoulder_yaw
-            25: (0.05, 0.003),   # right_elbow
-            26: (0.00, 0.020),   # right_wrist_roll
-            27: (0.00, 0.015),   # right_wrist_pitch
-            28: (0.00, 0.008),   # right_wrist_yaw
+            15: (0.14, 0.012),   # left_shoulder_pitch: upper arm hangs vertically along ribs
+            16: (0.33, 0.075),   # left_shoulder_roll : solved ~+13.5 deg low tucked elbow (0 carry penetration)
+            17: (-0.18, 0.032),  # left_shoulder_yaw  : gentle inward forearm alignment (ZERO twist)
+            18: (0.34, 0.012),   # left_elbow         : ~110 deg natural bend (forearm forward & gently down)
+            19: (0.00, 0.025),   # left_wrist_roll    : strictly 0 deg anti-twist (thumb UP, palm flat)
+            20: (0.00, 0.020),   # left_wrist_pitch   : stay near 0 deg inside 4010 linear range
+            21: (0.00, 0.010),   # left_wrist_yaw     : neutral straight wrist
+            22: (0.14, 0.012),   # right_shoulder_pitch
+            23: (-0.33, 0.075),  # right_shoulder_roll
+            24: (0.18, 0.032),   # right_shoulder_yaw
+            25: (0.34, 0.012),   # right_elbow
+            26: (0.00, 0.025),   # right_wrist_roll
+            27: (0.00, 0.020),   # right_wrist_pitch
+            28: (0.00, 0.010),   # right_wrist_yaw
         }
         for jidx, (tgt_q, w_q) in arm_targets.items():
             prior[jidx] = (1.0 - ori_b) * prior[jidx] + ori_b * tgt_q
             w_prior_vec[jidx] = max(w_prior_q, w_q * ori_b)
     ori_w_n = 0.50 * ori_b
-    ori_w_f = 0.09 * ori_b
+    ori_w_f = 0.040 * ori_b
     use_ori = targets.box_quat_w is not None and ori_b > 1e-4
     box_n_l = quat_apply_py(targets.box_quat_w, (0.0, -1.0, 0.0)) if use_ori else None
     box_n_r = quat_apply_py(targets.box_quat_w, (0.0, 1.0, 0.0)) if use_ori else None

@@ -180,7 +180,7 @@ def _arm_palm_fk_from_torso(
     arm7: list[float],
     side: str,
     palm_offset_x: float = 0.1035,
-    palm_offset_y: float = -0.0445,  # Exact STL rubber-hand inner contact plane (zero wrist/elbow penetration!)
+    palm_offset_y: float = -0.0455,  # Exact STL rubber-hand inner contact plane (zero wrist/elbow penetration!)
     palm_offset_z: float = 0.0040,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
     if side == "left":
@@ -646,8 +646,8 @@ def _process_single_clip_worker(task: tuple[str, list[int], float, float, float]
             )
 
             p_tor_cur, q_tor_cur = _torso_fk(rp_t, rq_t, q_cur[12], q_cur[13], q_cur[14])
-            p_l_free, _ = _arm_palm_fk_from_torso(p_tor_cur, q_tor_cur, q_cur[15:22], "left", palm_offset_y=-0.0445)
-            p_r_free, _ = _arm_palm_fk_from_torso(p_tor_cur, q_tor_cur, q_cur[22:29], "right", palm_offset_y=-0.0445)
+            p_l_free, _ = _arm_palm_fk_from_torso(p_tor_cur, q_tor_cur, q_cur[15:22], "left", palm_offset_y=-0.0455)
+            p_r_free, _ = _arm_palm_fk_from_torso(p_tor_cur, q_tor_cur, q_cur[22:29], "right", palm_offset_y=-0.0455)
 
             R_b = orot_raw[t]
             bx_x = (float(R_b[0, 0]), float(R_b[1, 0]), float(R_b[2, 0]))
@@ -741,7 +741,7 @@ def convert_and_refine_dataset(
     dst_dir: Path,
     squeeze_m: float = 0.001,
     palm_toe_in_deg: float = 0.0,
-    src_palm_offset_y: float = -0.0445,
+    src_palm_offset_y: float = -0.0455,
     num_workers: int | None = None,
 ) -> dict[str, Any]:
     if not src_dir.is_dir():
@@ -882,7 +882,7 @@ def main() -> None:
     ap.add_argument("--dst_dir", type=str, default=str(_FUSION_ROOT / "data" / "CarryBoxUnified"))
     ap.add_argument("--squeeze_m", type=float, default=0.001)
     ap.add_argument("--palm_toe_in_deg", type=float, default=0.0)
-    ap.add_argument("--src_palm_offset_y", type=float, default=-0.0445)
+    ap.add_argument("--src_palm_offset_y", type=float, default=-0.0455)
     ap.add_argument("--workers", type=int, default=None)
     args = ap.parse_args()
 

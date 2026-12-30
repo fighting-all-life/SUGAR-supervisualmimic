@@ -5,7 +5,8 @@
 > **仓库分支说明**
 > - `v3-carrybox-unified`：原版 `misaka142/fusion` 基线代码（完整保留，可直接通过 GitHub Compare 查看本方案的全部代码改动）。
 > - `main` / `feat/svm-e2e-depth`：V1.0 端到端深度感知升级版（单阶段统一 `Refiner + Depth-Tracker` + 183-D 15 球全身 SDF + 零存储 `Depth Diffusion Generator`）。
-> - **`feat/svm-e2e-depth-v2`（当前分支，V2.0 推荐）**：在 V1.0 基础上针对 500 Hz MuJoCo 定量审计暴露的 6 大缺陷，完成 **M1 零腕肘穿模/高抬脚/100% 镜像平衡数据集 + M2 步态-手臂-箱体 3.03 Hz 共振四层抑制 + M3 在线镜像等变与双掌同步抓握 + M4 VLA 风格 RTC（Real-Time Chunking）引导扩散连续规划** 全面升级。
+> - **`feat/svm-e2e-depth-v2`（当前分支，V2.1 `183-D` 稳态贴腹版）**：在 V1.0 基础上落地 **M1–M4**（零穿模数据集 + 抗共振 + 在线镜像等变 + VLA-RTC 连续规划），并包含 **V2.1-rev3 贴腹低肘微后仰生物力学重构**（`CarryBoxUnified_V21_AbdomenCarry` 86,980 帧 0 碰腿/0 碰胸腹、`+15%` 放大箱零碰腿）及 Step C 训练脚本路径修复。
+> - **`feat/svm-e2e-195D`（V2.2 旗舰升级版）**：在 V2.1 基础上升级 **18 球全包络 `195-D` 世界模型（+骨盆前缘 +左右大腿前侧探针）+ P0/P1 五大架构增强**（`anc_ratio` 二段后期退火、3 帧时序深度堆叠、D435i `y=+1.753 cm` 视差镜像纠偏、`[0.4, 3.0] kg` + `±4 cm` CoM 宽负载 `aux_load_head` 自适应、真机异步 60 ms 延迟感知 RTC）。
 
 ---
 
@@ -63,16 +64,16 @@
 
 ---
 
-## 4. V2.0 稳态搬运与 RTC 连续规划升级（`feat/svm-e2e-depth-v2`）
+## 4. V2.0 / V2.1 稳态贴腹搬运与 RTC 连续规划升级（`feat/svm-e2e-depth-v2`, `183-D`）
 
-在 V1.0 183-D 深度策略完成 500 Hz MuJoCo 严格定量审计（详见 [docs/v2_stabilization_and_rtc_plan.md](docs/v2_stabilization_and_rtc_plan.md)）后，V2.0 针对实测暴露的 **腕/肘穿模拉锯（`-17 mm`）、`3.03 Hz` 步态-手臂-箱体共振、单腿拖地与双掌 `378 ms` 触箱不对称、以及上层 Generator Chunk 边界多模态跳变**，新增 4 大核心升级模块：
+在 V1.0 183-D 深度策略完成 500 Hz MuJoCo 严格定量审计（详见 [docs/v2_stabilization_and_rtc_plan.md](docs/v2_stabilization_and_rtc_plan.md)）后，本分支完成 **V2.0（M1–M4）** 与 **V2.1-rev3 贴腹低肘微后仰生物力学重构** 两轮闭环迭代：
 
-| V2.0 模块 | 解决的根因问题 | 核心实现与实测验证 |
+| 模块 | 解决的根因问题 | 核心实现与实测验证 |
 | :--- | :--- | :--- |
-| **M1 零穿模与 100% 镜像数据** | V1 手掌深穿 `-42 mm` / 腕肘穿模 `-17 mm`、抬脚仅 `4.2 cm`、镜像漏配 10 条 | 标定真实 `rubber_hand.STL` 内缘 `palm_offset_y=-0.0445 m`；接近/搬运抬脚提至 `6.8 / 6.5 cm`；搬运步频解谐至 `1.56 Hz` + 世界系稳箱（`Z` 抖动 `0.56 mm`）；**70 条 / 84,240 帧 MuJoCo 全检非手掌穿模 = 0 帧**，320 训练 + 30 测试 **100% 镜像平衡**（全集均值不对称 `0.00128°`），M1 源码见 [third_party/sugar_g1_carrybox_v2/](third_party/sugar_g1_carrybox_v2/README.md) |
-| **M2 步态-箱体共振四层抑制** | 搬运期躯干/肘/腕主频锁定 `3.03 Hz` 共振晃动 | `hoi_task.py` / `trainer.py` 新增平滑软截断世界系箱体加速度（`0.06`）、跨步急动度（`0.05`）、垂直振速（`0.40`）、局部 roll/pitch 晃动（`0.15`）、躯干晃动阻尼（`0.25`）及接触期 **17-DoF 上肢 `2.5×` 差异平滑**；温和化训练 `push_object` 至 `±0.25 m/s` |
+| **M1 零穿模与 V2.1 贴腹低肘微后仰数据** | V1 腕肘穿模 `-17 mm`、抬脚仅 `4.2 cm`；V2.0 肘部外翻、箱体偏高远、躯干前倾 `+3.0°` | 精调 `palm_offset_y=-0.0455 m`、贴腹低肘 `carry_h ∈ [0.815, 0.845] m` / `carry_standoff_x=0.308 m` / `sh_r ≈ ±13.5°`、躯干微后仰 `-4.6°`（总质心 `comX=+4.28 cm`）、肩宽下蹲 `31 cm` + 自然肩宽步行 `26 cm` + `carry_fps=34`（`1.47 Hz`）；**70 条 / 86,980 帧 MuJoCo 全检 0 碰腿 / 0 碰胸腹、`+15%` 放大箱搬运零碰腿、`100%` 双掌同步实贴、`|wrist_pitch| ≤ 1.65°`**，M1 源码见 [third_party/sugar_g1_carrybox_v2/](third_party/sugar_g1_carrybox_v2/README.md) |
+| **M2 步态-箱体共振四层抑制** | 搬运期躯干/肘/腕主频锁定 `3.03 Hz` 共振晃动 | `hoi_task.py` / `trainer.py` 新增平滑软截断世界系箱体加速度（`0.06`）、跨步急动度（`0.05`）、垂直振速（`0.40`）、局部 roll/pitch 晃动（`0.15`）、躯干晃动阻尼（`0.25`）及接触期 **17-DoF 上肢 `2.5×` 差异平滑**；V2.0 `iter 2000` 实测 `6/6` 全通关，夹持力 `17.5–18.7 N ± 1.8 N`（左右不对称 `1.2%–1.4%`） |
 | **M3 在线镜像等变 & 双掌同步** | `shared_decoder` 自发对称破缺致单腿拖步与右手抢碰 `378 ms` | 新增箱体系双掌同步等高奖励（`palm_sym_weight=4.0`）、4010 手腕软饱和护栏（`wrist_sat_weight=0.05`）与深度策略 **在线 XZ 镜像等变损失**（`mirror_sym_weight=0.08`，真实 V2 镜像配对误差 `0.00030`，在线损失 `0.3475 → 0.0070`） |
-| **M4 VLA 风格 RTC 连续规划** | 高层扩散 Generator 周期重规划的 Chunk 边界顿挫与多模态分叉 | `generator.py` 新增 SNR 加权块内 C1/C2 速度/加速度平滑损失（`0.15 / 0.05`）与 **Black et al. 2025 指数软掩码 RTC 引导去噪**（支持 `<0.2 ms` Orin 就绪的 `inpaint` 与完整 $\Pi$GDM `vjp` 双模式，单测边界跳变 `3.097 → 0.000`），全链路打通 `GeneratorWrapper`、`PolicyRuntime`、`policy_runner.py` 与 `eval_depth_e2e_mujoco.py` |
+| **M4 VLA 风格 RTC 连续规划 & 流水线修复** | 高层扩散 Generator 周期重规划的 Chunk 边界顿挫与多模态分叉；Step C 路径笔误 | `generator.py` 新增 SNR 加权块内 C1/C2 速度/加速度平滑损失（`0.15 / 0.05`）与 **Black et al. 2025 指数软掩码 RTC 引导去噪**（`inpaint`/`vjp` 双模式，单测边界跳变 `3.097 → 0.000`）；修复 `train_svm_e2e_depth{,_v2}.sh` Step C 启动路径为 `scripts/sugar_il/train.py` |
 
 ---
 
@@ -93,17 +94,18 @@ OMP_NUM_THREADS=4 python -u tests/test_v2_stabilization_and_rtc.py
 OMP_NUM_THREADS=4 pytest tests/test_depth_camera.py tests/test_unified_depth_policy.py \
   tests/test_depth_generator.py tests/test_phase6_e2e_depth.py tests/test_supermimic_fusion.py
 
-# 2. 启动 V2.0 端到端深度 + 抗共振 + 镜像等变 + RTC 全流程训练（Step A -> B -> C -> D）
-OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v2_183d \
-MOTION_DIR=data/CarryBoxUnified_V2_HumanSmooth \
+# 2. 启动 V2.1 183-D 端到端深度 + 贴腹低肘 + 抗共振 + 镜像等变 + RTC 全流程训练（Step A -> B -> C -> D）
+OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v21_183d \
+MOTION_DIR=data/CarryBoxUnified_V21_AbdomenCarry \
+TEST_MOTION_DIR=data/CarryBoxUnified_V21_AbdomenCarry_test \
 NUM_ENVS=4096 RTC_MODE=inpaint \
 bash scripts/server/train_svm_e2e_depth_v2.sh all <GPU_ID>
 
 # 3. 单独运行 500 Hz MuJoCo 端到端深度 + RTC 评测（支持 --rtc_mode off | inpaint | vjp 消融对比）
 MUJOCO_GL=egl python -u scripts/sim2real/eval_depth_e2e_mujoco.py \
-  --tracker_ckpt outputs/CarryBox_svm_e2e_depth_v2_183d/unified_depth/depth_tracker_latest.pt \
-  --generator_ckpt outputs/CarryBox_svm_e2e_depth_v2_183d/depth_generator/checkpoints/latest.ckpt \
-  --motion_folder data/CarryBoxUnified_V2_HumanSmooth_test \
+  --tracker_ckpt outputs/CarryBox_svm_e2e_depth_v21_183d/unified_depth/depth_tracker_latest.pt \
+  --generator_ckpt outputs/CarryBox_svm_e2e_depth_v21_183d/depth_generator/checkpoints/latest.ckpt \
+  --motion_folder data/CarryBoxUnified_V21_AbdomenCarry_test \
   --rtc_mode inpaint --rtc_overlap_steps 4 --rtc_guidance_weight 1.0
 ```
 

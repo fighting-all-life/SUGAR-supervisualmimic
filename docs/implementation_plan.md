@@ -177,24 +177,26 @@ flowchart TB
 
 ---
 
-### V2.0 稳态搬运与 RTC 连续规划执行命令（`feat/svm-e2e-depth-v2` 推荐）
+### V2.0 / V2.1 稳态贴腹搬运与 RTC 连续规划执行命令（`feat/svm-e2e-depth-v2` 183-D 最新）
 
-1. **V2.0 专项单元测试（M2 奖励/梯度 + M3 真实镜像配对/在线等变 + M4 RTC `inpaint/vjp`/C1/C2 损失）**：
+1. **V2.0/V2.1 专项单元测试（M2 奖励/梯度 + M3 真实镜像配对/在线等变 + M4 RTC `inpaint/vjp`/C1/C2 损失）**：
    ```bash
    CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 python -u tests/test_v2_stabilization_and_rtc.py
    ```
-2. **V2.0 全流程一键训练（M1 `CarryBoxUnified_V2_HumanSmooth` + M2/M3 183-D Unified Depth + M4 C1/C2 Depth Generator + RTC 500 Hz 评测）**：
+2. **V2.1 183-D 全流程一键训练（`CarryBoxUnified_V21_AbdomenCarry` 贴腹低肘微后仰数据集 + M2/M3 183-D Unified Depth + M4 C1/C2 Depth Generator + RTC 500 Hz 评测）**：
    ```bash
-   tmux new-session -d -s svm_v2_183d \
+   tmux new-session -d -s svm_v21_183d \
      "cd /home/airsea/users/zhangxingming/sugar-supervisualmimic/fusion && \
-      PYTHON_BIN=/home/airsea/users/zhangxingming/sugar-supervisualmimic/bin/zxm_svm_v2_183d \
-      OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v2_183d \
-      MOTION_DIR=data/CarryBoxUnified_V2_HumanSmooth \
+      PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+      PYTHON_BIN=/home/airsea/users/zhangxingming/sugar-supervisualmimic/bin/zxm_svm_v21_183d \
+      OUT_ROOT=outputs/CarryBox_svm_e2e_depth_v21_183d \
+      MOTION_DIR=data/CarryBoxUnified_V21_AbdomenCarry \
+      TEST_MOTION_DIR=data/CarryBoxUnified_V21_AbdomenCarry_test \
       NUM_ENVS=4096 RTC_MODE=inpaint \
-      bash scripts/server/train_svm_e2e_depth_v2.sh all 7 \
-      2>&1 | tee -a /home/airsea/users/zhangxingming/sugar-supervisualmimic/train_v2_183d_gpu7.log"
+      bash scripts/server/train_svm_e2e_depth_v2.sh all 4 \
+      2>&1 | tee -a /home/airsea/users/zhangxingming/sugar-supervisualmimic/train_v21_183d_gpu4.log"
    ```
-   详细原理、超参说明与验收门禁见 [docs/v2_stabilization_and_rtc_plan.md](v2_stabilization_and_rtc_plan.md)。
+   详细原理、超参说明与验收门禁见 [docs/v2_stabilization_and_rtc_plan.md](v2_stabilization_and_rtc_plan.md)；若需 18 球 `195-D` 全包络 + P0/P1 架构升级版，请切换至分支 `feat/svm-e2e-195D`。
 
 ---
 

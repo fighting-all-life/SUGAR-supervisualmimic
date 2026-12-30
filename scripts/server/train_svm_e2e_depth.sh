@@ -123,7 +123,7 @@ run_generator() {
   echo "  dataset=${zarr_dir} -> ${GEN_DIR}"
   echo "================================================================"
   mkdir -p "${GEN_DIR}"
-  "${PYTHON_BIN}" -u source/sugar_il/train.py \
+  "${PYTHON_BIN}" -u scripts/sugar_il/train.py \
     --config-name=train_generator_workspace \
     task=CarryBox \
     use_depth=True \

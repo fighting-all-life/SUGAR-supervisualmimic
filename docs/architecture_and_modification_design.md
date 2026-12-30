@@ -197,5 +197,16 @@
 | **M** | `source/sugar_il/sugar_il/wrapper/sugar_il_wrapper.py` | M4 RTC | 新增 `predict_rtc(...)` 实现 50 Hz 残余尾部对齐 → 10 Hz 归一化 RTC 去噪 → 50 Hz 插值输出 |
 | **M** | `scripts/sim2sim/policy_runner.py`、`scripts/sim2real/policy_runtime.py`、`scripts/sim2real/eval_depth_e2e_mujoco.py` | M4 部署/评测 | 全链路透传上一 Chunk 尾部及 `--rtc_mode off\|inpaint\|vjp` 评测开关 |
 | **M** | `scripts/sugar_rl/process_tracker_rollout.py` | Step B 修复 | 新增直接扫描 `args.data_dir` 的兜底，修复 Step B → Step C Zarr 打包路径 |
-| **A** | `scripts/server/train_svm_e2e_depth_v2.sh` & `tests/test_v2_stabilization_and_rtc.py` | 流水线 & 单测 | V2.0 一键全流程训练脚本与 4 项 V2.0 专项单测/梯度核验（4/4 PASS） |
-| **A** | `docs/v2_stabilization_and_rtc_plan.md` & `docs/assets/stage2_183d_telemetry_audit.png` | 文档 | V2.0 完整设计方案与 V1.0 Stage-2 500 Hz 6 联定量审计图 |
+| **A** | `scripts/server/train_svm_e2e_depth_v2.sh` & `tests/test_v2_stabilization_and_rtc.py` | 流水线 & 单测 | V2.0/V2.1 一键全流程训练脚本（已修复 Step C 路径为 `scripts/sugar_il/train.py`）与 4 项 V2.0 专项单测/梯度核验（4/4 PASS） |
+| **A** | `docs/v2_stabilization_and_rtc_plan.md` & `docs/assets/stage2_183d_telemetry_audit.png` | 文档 | V2.0/V2.1 完整设计方案、V2.1 贴腹低肘微后仰复盘与 V1.0 Stage-2 500 Hz 6 联定量审计图 |
+
+### 6.1 V2.1-rev3 贴腹低肘微后仰增量修正（`feat/svm-e2e-depth-v2` 最新 6 文件更新）
+针对 V2.0 第 2000 轮实测中“肘部外翻、箱体偏高偏远、躯干前倾 `+3.0°`、大尺寸箱子下肢余量紧、以及 Step C 脚本路径漏目录”的问题，V2.1 在 `feat/svm-e2e-depth-v2` 完成 6 个文件增量修正（保持 `183-D` 15 球架构不变）：
+- **`third_party/sugar_g1_carrybox_v2/{whole_body.py, retarget.py, build_unified_carrybox.py}` & `scripts/sugar_rl/import_carrybox_unified.py`**：
+  - 贴腹低肘与精确掌面：`carry_h ∈ [0.815, 0.845] m`、`carry_standoff_x = 0.308 m`、`palm_offset_y = -0.0455 m`、大臂贴肋垂直下垂低肘（`sh_r ≈ ±13.5°`）；
+  - `-4.6°` 躯干微后仰抵消前倾力矩（骨盆 `-0.025 rad` + 腰部 `-0.055 rad`，总质心 `comX` 由 `+5.29 cm` 收至 `+4.28 cm`）；
+  - `+15%` 放大箱防碰与自然步态协调：肩宽下蹲（`31 cm`, `foot_standoff_x = 0.405 m`, `squat_hip_back_x = 0.122 m`）→ 自然肩宽步行（`26 cm`, `carry_fps = 34` 约 `1.47 Hz`, `u**2.8` 延迟内收）；
+  - 70 条 / 86,980 帧 MuJoCo 全检 **0 碰腿、0 碰胸腹**，双掌同步 `100%`，`|wrist_pitch| ≤ 1.65°`，`1.15×` 放大箱搬运期零碰腿。
+- **`scripts/server/train_svm_e2e_depth_v2.sh` & `scripts/server/train_svm_e2e_depth.sh`**：修正 Step C 启动命令 `source/sugar_il/train.py` → `scripts/sugar_il/train.py`。
+
+> 注：进一步针对感知鸿沟（`anc_ratio` 退火）、3 帧时序深度堆叠、D435i 视差镜像、宽负载 `[0.4, 3.0] kg` + `±4 cm` 偏心 CoM 自适应、真机异步 60 ms RTC、以及 **18 球全包络 `195-D` 世界模型（+骨盆前缘球 +左右大腿前侧球）** 的 V2.2 架构大升级，已独立维护在分支 **`feat/svm-e2e-195D`**。
