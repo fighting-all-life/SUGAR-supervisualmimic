@@ -43,6 +43,9 @@ class GeneratorWrapper:
                 use_target: bool,
                 use_proprio: bool = False,
                 use_depth: bool = False,
+                obs_goal_clip_m: float = 0.0,
+                cmd_env_min: Optional[torch.Tensor] = None,
+                cmd_env_max: Optional[torch.Tensor] = None,
                 device: str = "cuda"):
 
         self.policy = policy
@@ -56,6 +59,17 @@ class GeneratorWrapper:
         self.use_target = use_target
         self.use_proprio = bool(use_proprio)
         self.use_depth = bool(use_depth)
+        self.obs_goal_clip_m = max(0.0, float(obs_goal_clip_m))
+        self.cmd_env_min = (
+            cmd_env_min.to(device=device, dtype=torch.float32).reshape(1, 1, -1)
+            if cmd_env_min is not None
+            else None
+        )
+        self.cmd_env_max = (
+            cmd_env_max.to(device=device, dtype=torch.float32).reshape(1, 1, -1)
+            if cmd_env_max is not None
+            else None
+        )
 
     
     @classmethod
@@ -168,11 +182,33 @@ class GeneratorWrapper:
             f"use_proprio: {use_proprio} | use_depth: {use_depth} | ema: {use_ema_ckpt}"
         )
         
+        # Optional V3.0 HLO-AMP deployment alignment (goal clipping & empirical LL dataset envelope)
+        v3_iface = payload.get("pickles", {}).get("rl_posttrain", {}).get("v3_interface", {}) or {}
+        obs_goal_clip_m = float(v3_iface.get("obs_goal_clip_m", 0.0) or 0.0)
+        cmd_env_min = (
+            torch.as_tensor(v3_iface["cmd_env_min"], dtype=torch.float32)
+            if v3_iface.get("cmd_env_min") is not None
+            else None
+        )
+        cmd_env_max = (
+            torch.as_tensor(v3_iface["cmd_env_max"], dtype=torch.float32)
+            if v3_iface.get("cmd_env_max") is not None
+            else None
+        )
+        if obs_goal_clip_m > 0.0 or cmd_env_min is not None:
+            print(
+                f"  [V3.0 HLO-AMP Interface] obs_goal_clip_m={obs_goal_clip_m:.2f}m | "
+                f"cmd_envelope_clip={cmd_env_min is not None}"
+            )
+
         return cls(policy, cfg, 
                    use_last_action=use_last_action,
                    use_target=use_target,
                    use_proprio=use_proprio,
                    use_depth=use_depth,
+                   obs_goal_clip_m=obs_goal_clip_m,
+                   cmd_env_min=cmd_env_min,
+                   cmd_env_max=cmd_env_max,
                    device = device)
     
     @staticmethod
@@ -279,7 +315,10 @@ class GeneratorWrapper:
         if self.use_target:
             assert obs.target_obj_pos_b is not None and obs.target_obj_ori_b is not None
             target_obj_ori_6d = self.quat_to_6d_rotation_col(obs.target_obj_ori_b)
-            obs_dict['target_obj_pos_b'] = _ds(obs.target_obj_pos_b)
+            t_pos = _ds(obs.target_obj_pos_b)
+            if self.obs_goal_clip_m > 0.0:
+                t_pos = t_pos.clamp(-self.obs_goal_clip_m, self.obs_goal_clip_m)
+            obs_dict['target_obj_pos_b'] = t_pos
             obs_dict['target_obj_ori_b'] = _ds(target_obj_ori_6d)
 
         if self.use_last_action:
@@ -321,6 +360,8 @@ class GeneratorWrapper:
         # horizon = n_obs_steps + n_action_steps - 1
         # we want indices [n_obs_steps-1, horizon) which is the last n_action_steps
         action = action[:, self.n_obs_steps - 1:, :]  # (B, n_action_steps, action_dim)
+        if self.cmd_env_min is not None and self.cmd_env_max is not None:
+            action = torch.clamp(action, self.cmd_env_min.to(action.device), self.cmd_env_max.to(action.device))
         na = action.shape[1]
         
         # idx = 0

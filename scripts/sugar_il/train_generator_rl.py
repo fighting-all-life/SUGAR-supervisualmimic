@@ -55,6 +55,19 @@ parser.add_argument("--action_delay_prob", type=float, default=0.35)
 parser.add_argument("--depth_bg_boxes", type=int, default=2)
 parser.add_argument("--depth_box_size_rand", type=float, default=0.10)
 parser.add_argument("--w_leg_corridor_pen", type=float, default=0.25, help="V2.3 high-level safe-turn leg corridor penalty weight.")
+# V3.0 HLO-AMP x PASSAGE closed-loop extensions (opt-in -> 100% V2.x compatible)
+parser.add_argument("--reward_mode", type=str, default="legacy", choices=["legacy", "hlo_amp_v3"])
+parser.add_argument("--use_cmd_envelope_clip", action="store_true", default=False)
+parser.add_argument("--cmd_envelope_slack", type=float, default=0.03)
+parser.add_argument("--w_action_clip_pen", type=float, default=2.0)
+parser.add_argument("--w_hl_ll_mismatch", type=float, default=0.25)
+parser.add_argument("--obs_goal_clip_m", type=float, default=0.0)
+parser.add_argument("--hl_rsi_prob", type=float, default=0.0)
+parser.add_argument("--carry_push_prob", type=float, default=0.0)
+parser.add_argument("--carry_push_vel", type=float, default=0.30)
+parser.add_argument("--robot_push_prob", type=float, default=0.0)
+parser.add_argument("--robot_push_vel", type=float, default=0.35)
+parser.add_argument("--pickup_timeout_steps", type=int, default=32)
 
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -77,7 +90,11 @@ import sugar_rl.tasks.locomanip.mdp as locomanip_mdp
 from sugar_rl.assets.objects.objects import apply_dataset_box_spec
 from sugar_rl.supermimic.env_bridge import scale_physx_cfg_for_num_envs
 from sugar_rl.supermimic.trainer import load_supermimic_policy
-from sugar_il.rl.frozen_tracker_env import FrozenTrackerCarryBoxRLEnv, FrozenTrackerRLEnvCfg, PRIV_OBS_DIM
+from sugar_il.rl.frozen_tracker_env import (
+    FrozenTrackerCarryBoxRLEnv,
+    FrozenTrackerRLEnvCfg,
+    extract_cmd_envelope_from_generator,
+)
 from sugar_il.rl.reinflow_ppo import ReinFlowActorCritic, ReinFlowPPOCfg, ReinFlowPPOTrainer
 from sugar_il.wrapper.sugar_il_wrapper import GeneratorWrapper
 
@@ -172,6 +189,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
             f"got '{gen_pol.gen_mode}' in {args_cli.generator_ckpt}."
         )
 
+    cmd_env_min, cmd_env_max = (None, None)
+    if bool(args_cli.use_cmd_envelope_clip):
+        cmd_env_min, cmd_env_max = extract_cmd_envelope_from_generator(
+            gen_pol, slack=float(args_cli.cmd_envelope_slack), device=device
+        )
+        print(
+            f"[V3.0 HLO-AMP] Extracted 36-D empirical LL dataset envelope (slack={args_cli.cmd_envelope_slack:.2f}): "
+            f"q_span=[{(cmd_env_max[:29]-cmd_env_min[:29]).min():.2f}, {(cmd_env_max[:29]-cmd_env_min[:29]).max():.2f}] rad"
+        )
+
     isaac_env = gym.make(args_cli.task, cfg=env_cfg)
     rl_env_cfg = FrozenTrackerRLEnvCfg(
         box_disturb_prob=float(args_cli.box_disturb_prob),
@@ -185,8 +212,22 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         use_target=bool(gen_wrap.use_target),
         use_proprio=bool(gen_wrap.use_proprio),
         use_last_action=bool(gen_wrap.use_last_action),
+        reward_mode=str(args_cli.reward_mode),
+        use_cmd_envelope_clip=bool(args_cli.use_cmd_envelope_clip),
+        cmd_envelope_slack=float(args_cli.cmd_envelope_slack),
+        w_action_clip_pen=float(args_cli.w_action_clip_pen),
+        w_hl_ll_mismatch=float(args_cli.w_hl_ll_mismatch),
+        obs_goal_clip_m=max(0.0, float(args_cli.obs_goal_clip_m)),
+        hl_rsi_prob=max(0.0, min(1.0, float(args_cli.hl_rsi_prob))),
+        carry_push_prob=max(0.0, min(1.0, float(args_cli.carry_push_prob))),
+        carry_push_vel_xy=max(0.0, float(args_cli.carry_push_vel)),
+        robot_push_prob=max(0.0, min(1.0, float(args_cli.robot_push_prob))),
+        robot_push_vel_xy=max(0.0, float(args_cli.robot_push_vel)),
+        pickup_timeout_steps=max(0, int(args_cli.pickup_timeout_steps)),
     )
-    rl_env = FrozenTrackerCarryBoxRLEnv(isaac_env, frozen_tracker, rl_env_cfg)
+    rl_env = FrozenTrackerCarryBoxRLEnv(
+        isaac_env, frozen_tracker, rl_env_cfg, cmd_env_min=cmd_env_min, cmd_env_max=cmd_env_max
+    )
 
     ppo_cfg = ReinFlowPPOCfg(
         num_flow_steps=int(args_cli.num_flow_steps),
@@ -200,7 +241,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
     )
     ac = ReinFlowActorCritic(
         gen_pol,
-        priv_dim=PRIV_OBS_DIM,
+        priv_dim=rl_env.priv_obs_dim,
         num_flow_steps=ppo_cfg.num_flow_steps,
         sigma_min=ppo_cfg.sigma_min,
         sigma_max=ppo_cfg.sigma_max,
@@ -209,6 +250,15 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
     ).to(device)
     trainer = ReinFlowPPOTrainer(ac, ppo_cfg, base_payload_cfg=gen_wrap.cfg)
 
+    v3_interface_meta: dict | None = None
+    if rl_env_cfg.obs_goal_clip_m > 0.0 or (cmd_env_min is not None and cmd_env_max is not None):
+        v3_interface_meta = {
+            "reward_mode": rl_env_cfg.reward_mode,
+            "obs_goal_clip_m": float(rl_env_cfg.obs_goal_clip_m),
+            "cmd_env_min": cmd_env_min.detach().cpu().tolist() if cmd_env_min is not None else None,
+            "cmd_env_max": cmd_env_max.detach().cpu().tolist() if cmd_env_max is not None else None,
+        }
+
     obs, priv = rl_env.reset()
     T = int(args_cli.rollout_steps)
     N = rl_env.num_envs
@@ -216,15 +266,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
     H, D = gen_pol.action_horizon, gen_pol.action_dim
 
     print(
-        f"[PASSAGE ReinFlow PPO] Started | envs={N} | rollout_T={T} ({T * 0.4:.1f}s) | "
-        f"flow_steps={K} | disturb_prob={rl_env_cfg.box_disturb_prob:.2f} | "
-        f"prior_kl={ppo_cfg.prior_kl_coef:.3f} | out={out_dir}"
+        f"[PASSAGE ReinFlow PPO] Started | mode={rl_env_cfg.reward_mode} | envs={N} | priv_dim={rl_env.priv_obs_dim} | "
+        f"rollout_T={T} ({T * 0.4:.1f}s) | flow_steps={K} | disturb={rl_env_cfg.box_disturb_prob:.2f} | "
+        f"carry_push={rl_env_cfg.carry_push_prob:.2f} | rob_push={rl_env_cfg.robot_push_prob:.2f} | "
+        f"hl_rsi={rl_env_cfg.hl_rsi_prob:.2f} | env_clip={rl_env_cfg.use_cmd_envelope_clip} | "
+        f"goal_clip={rl_env_cfg.obs_goal_clip_m:.1f}m | prior_kl={ppo_cfg.prior_kl_coef:.3f} | out={out_dir}"
     )
 
     for it in range(int(args_cli.total_iters)):
         t0 = time.perf_counter()
         obs_buf = {k: torch.empty((T, *v.shape), dtype=v.dtype, device=device) for k, v in obs.items()}
-        priv_buf = torch.empty((T, N, PRIV_OBS_DIM), dtype=torch.float32, device=device)
+        priv_buf = torch.empty((T, N, rl_env.priv_obs_dim), dtype=torch.float32, device=device)
         chain_buf = torch.empty((T, N, K + 1, H, D), dtype=torch.float32, device=device)
         logp_buf = torch.empty((T, N), dtype=torch.float32, device=device)
         val_buf = torch.empty((T, N), dtype=torch.float32, device=device)
@@ -234,8 +286,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         sigma_acc = 0.0
         lift_acc = 0.0
         succ_acc = 0.0
+        recov_acc = 0.0
+        drop_acc = 0.0
         fall_acc = 0.0
         gdist_acc = 0.0
+        ood_acc = 0.0
+        leg_acc = 0.0
 
         for t in range(T):
             for k_obs, v_obs in obs.items():
@@ -252,8 +308,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
             sigma_acc += float(sig.mean().item())
             lift_acc += info["lift_rate"]
             succ_acc += info["success_rate"]
+            recov_acc += info.get("recovery_rate", 0.0)
+            drop_acc += info.get("drop_rate", 0.0)
             fall_acc += info["fall_rate"]
             gdist_acc += info["goal_dist_mean"]
+            ood_acc += info.get("ood_cmd_frac", 0.0)
+            leg_acc += info.get("leg_corridor_pen", 0.0)
             obs, priv = next_obs, next_priv
 
         with torch.no_grad():
@@ -267,17 +327,25 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         mean_r = float(rew_buf.mean().item())
         print(
             f"[PASSAGE RL] iter {it + 1}/{args_cli.total_iters} | rew={mean_r:+.3f} | "
-            f"lift={lift_acc / T:.2f} | succ={succ_acc / T:.3f} | fall={fall_acc / T:.3f} | "
-            f"gdist={gdist_acc / T:.2f}m | sig={sigma_acc / T:.3f} | "
+            f"lift={lift_acc / T:.2f} | succ={succ_acc / T:.3f} | recov={recov_acc / T:.3f} | "
+            f"drop={drop_acc / T:.3f} | fall={fall_acc / T:.3f} | gdist={gdist_acc / T:.2f}m | "
+            f"ood={ood_acc / T:.3f} | leg={leg_acc / T:.3f} | sig={sigma_acc / T:.3f} | "
             f"kl={ppo_stats['approx_kl']:.4f} | prior={ppo_stats['prior_mse']:.4f} | "
             f"vloss={ppo_stats['value_loss']:.3f} | t(roll/upd)={t_roll:.1f}/{t_upd:.1f}s",
             flush=True,
         )
 
         if ((it + 1) % int(args_cli.save_interval) == 0) or (it + 1 == int(args_cli.total_iters)):
-            m_save = {"rew": mean_r, "lift": lift_acc / T, "succ": succ_acc / T, **ppo_stats}
-            p_ep = trainer.save_generator_checkpoint(ckpt_dir / f"rl_iter={it + 1:04d}.ckpt", extra_metrics=m_save)
-            p_lat = trainer.save_generator_checkpoint(ckpt_dir / "latest.ckpt", extra_metrics=m_save)
+            m_save = {
+                "rew": mean_r, "lift": lift_acc / T, "succ": succ_acc / T,
+                "recov": recov_acc / T, "drop": drop_acc / T, "ood": ood_acc / T, **ppo_stats
+            }
+            p_ep = trainer.save_generator_checkpoint(
+                ckpt_dir / f"rl_iter={it + 1:04d}.ckpt", extra_metrics=m_save, v3_interface=v3_interface_meta
+            )
+            p_lat = trainer.save_generator_checkpoint(
+                ckpt_dir / "latest.ckpt", extra_metrics=m_save, v3_interface=v3_interface_meta
+            )
             print(f"[PASSAGE RL] Saved deploy-ready Flow Generator -> {p_ep} & {p_lat}", flush=True)
 
     isaac_env.close()

@@ -494,6 +494,7 @@ class ReinFlowPPOTrainer:
         out_ckpt_path: str | Path,
         *,
         extra_metrics: dict[str, Any] | None = None,
+        v3_interface: dict[str, Any] | None = None,
         save_rl_state: bool = True,
     ) -> Path:
         """Save a 100% `GeneratorWrapper.load`-compatible `.ckpt` (clean `Generator` weights, zero deploy overhead)."""
@@ -508,6 +509,14 @@ class ReinFlowPPOTrainer:
             if hasattr(cfg_save, "training"):
                 cfg_save.training.use_ema = True
 
+        rl_meta: dict[str, Any] = {
+            "paradigm": "PASSAGE_HLO_AMP_V3" if v3_interface else "PASSAGE_ReinFlow_PPO",
+            "global_iter": int(self.global_iter),
+            "metrics": dict(extra_metrics or {}),
+        }
+        if v3_interface:
+            rl_meta["v3_interface"] = dict(v3_interface)
+
         payload: dict[str, Any] = {
             "cfg": cfg_save,
             "state_dicts": {
@@ -515,11 +524,7 @@ class ReinFlowPPOTrainer:
                 "ema_model": {k: v.detach().cpu() for k, v in self.ema_generator.state_dict().items()},
             },
             "pickles": {
-                "rl_posttrain": {
-                    "paradigm": "PASSAGE_ReinFlow_PPO",
-                    "global_iter": int(self.global_iter),
-                    "metrics": dict(extra_metrics or {}),
-                }
+                "rl_posttrain": rl_meta,
             },
         }
         if save_rl_state:

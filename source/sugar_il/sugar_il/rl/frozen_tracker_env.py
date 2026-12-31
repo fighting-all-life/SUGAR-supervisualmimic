@@ -45,7 +45,199 @@ from sugar_rl.supermimic.urdf_kinematics import FastTreeKinematics
 
 
 PRIV_OBS_DIM = 144
+PRIV_OBS_DIM_V3 = 149  # +5-D training-only task phase one-hot for Critic (Actor stays strictly phase-blind!)
 DOWNSAMPLE_RATE = 5
+
+
+def extract_cmd_envelope_from_generator(
+    generator,
+    slack: float = 0.03,
+    device: torch.device | str | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Extract per-dimension empirical 36-D `[c_min, c_max]` dataset envelope from `Generator.normalizer['action']`.
+
+    Anchors high-level RL commands inside the frozen Tracker's real training distribution (HLO-AMP Eq. 2),
+    structurally preventing OOD queries that destabilize the frozen low-level prior.
+    """
+    dev = torch.device(device) if device is not None else next(generator.parameters()).device
+    try:
+        act_params = generator.normalizer.params_dict["action"]
+        in_stats = act_params["input_stats"]
+        c_min = in_stats["min"].detach().to(device=dev, dtype=torch.float32).reshape(-1).clone()
+        c_max = in_stats["max"].detach().to(device=dev, dtype=torch.float32).reshape(-1).clone()
+    except Exception:
+        # Fallback if a custom normalizer has no `input_stats`: invert [-1, +1] through `unnormalize`
+        lo_n = torch.full((1, 1, int(generator.action_dim)), -1.0, device=dev, dtype=torch.float32)
+        hi_n = torch.full((1, 1, int(generator.action_dim)), +1.0, device=dev, dtype=torch.float32)
+        c_min = generator.normalizer["action"].unnormalize(lo_n).reshape(-1).detach().clone()
+        c_max = generator.normalizer["action"].unnormalize(hi_n).reshape(-1).detach().clone()
+
+    lo = torch.minimum(c_min, c_max)
+    hi = torch.maximum(c_min, c_max)
+    span = (hi - lo).clamp_min(1e-3)
+    margin = max(0.0, float(slack)) * span
+    env_min = lo - margin
+    env_max = hi + margin
+    if env_min.numel() >= 36:
+        env_min[35] = 0.0
+        env_max[35] = 1.0
+    return env_min, env_max
+
+
+class HLOAMPPhaseScheduler:
+    """Deterministic training-only 5-phase CarryBox FSM with drop-fallback recovery (HLO-AMP Appendix D & E).
+
+    Phases (`s_t` in `{0, 1, 2, 3, 4}`):
+      0: WALK-TO-BOX    -> approach box & face it
+      1: LIFT-BOX       -> bilateral grasp & lift clear of floor
+      2: CARRY-TO-GOAL  -> transport box to goal (admits DROP-FALLBACK `2 -> 0` if contact/height lost!)
+      3: PLACE-BOX      -> lower box onto goal pose
+      4: IDLE           -> absorbing release & calm standing once placed
+
+    Crucially, `s_t` is fed ONLY to the reward function & asymmetric Critic; the deployed Actor NEVER sees `s_t`.
+    """
+
+    NUM_PHASES = 5
+
+    def __init__(self, num_envs: int, device: torch.device | str) -> None:
+        self.num_envs = int(num_envs)
+        self.device = torch.device(device)
+        self.phase = torch.zeros((self.num_envs,), dtype=torch.long, device=self.device)
+        self.phase_steps = torch.zeros((self.num_envs,), dtype=torch.long, device=self.device)
+        self.had_drop = torch.zeros((self.num_envs,), dtype=torch.bool, device=self.device)
+        self.drop_count = torch.zeros((self.num_envs,), dtype=torch.long, device=self.device)
+
+    def reset(self, env_ids: Tensor, init_phase: Tensor | None = None) -> None:
+        if env_ids.numel() == 0:
+            return
+        if init_phase is not None:
+            self.phase[env_ids] = init_phase.to(device=self.device, dtype=torch.long)
+        else:
+            self.phase[env_ids] = 0
+        self.phase_steps[env_ids] = 0
+        self.had_drop[env_ids] = False
+        self.drop_count[env_ids] = 0
+
+    def one_hot(self) -> Tensor:
+        return F.one_hot(self.phase.clamp(0, self.NUM_PHASES - 1), num_classes=self.NUM_PHASES).float()
+
+    def step_and_reward(
+        self,
+        *,
+        anc_pos: Tensor,
+        anc_fwd_xy: Tensor,
+        base_vel_xy: Tensor,
+        base_ang_vel: Tensor,
+        obj_pos: Tensor,
+        obj_vel: Tensor,
+        target_pos: Tensor,
+        mean_palm_d: Tensor,
+        contact_frac: Tensor,
+        max_obj_z_in_chunk: Tensor,
+        pel_z: Tensor,
+        fell_any: Tensor,
+        rest_obj_z: float,
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        """Advance FSM transitions (including `2 -> 0` drop fallback) and compute normalized `[0, 1]` phase reward."""
+        p_prev = self.phase.clone()
+        vec_bo_xy = obj_pos[:, :2] - anc_pos[:, :2]
+        approach_dist = vec_bo_xy.norm(dim=-1)
+        e_bo_xy = vec_bo_xy / approach_dist.clamp_min(1e-4).unsqueeze(-1)
+        cos_to_box = (anc_fwd_xy * e_bo_xy).sum(dim=-1).clamp(-1.0, 1.0)
+        theta_box = torch.acos(cos_to_box.clamp(-0.9999, 0.9999))
+
+        vec_bg_xy = target_pos[:, :2] - obj_pos[:, :2]
+        goal_dist_xy = vec_bg_xy.norm(dim=-1)
+        e_bg_xy = vec_bg_xy / goal_dist_xy.clamp_min(1e-4).unsqueeze(-1)
+        cos_to_goal = (anc_fwd_xy * e_bg_xy).sum(dim=-1).clamp(-1.0, 1.0)
+        theta_goal = torch.acos(cos_to_goal.clamp(-0.9999, 0.9999))
+
+        vec_bg_3d = target_pos - obj_pos
+        goal_dist_3d = vec_bg_3d.norm(dim=-1)
+        e_bg_3d = vec_bg_3d / goal_dist_3d.clamp_min(1e-4).unsqueeze(-1)
+
+        obj_speed = obj_vel.norm(dim=-1)
+        bilateral_c = contact_frac > 0.20
+
+        # Physical transition predicates (HLO-AMP Table 8 adapted to G1 CarryBox)
+        g_01 = (p_prev == 0) & (approach_dist < 0.65) & (theta_box < 0.48)
+        g_12 = (p_prev == 1) & bilateral_c & (max_obj_z_in_chunk >= float(rest_obj_z) + 0.34)
+        g_drop = (
+            (p_prev == 2)
+            & ((obj_pos[:, 2] < float(rest_obj_z) + 0.09) | (contact_frac < 0.05))
+            & (goal_dist_xy > 0.35)
+        )
+        g_23 = (p_prev == 2) & (~g_drop) & (goal_dist_xy < 0.45) & (theta_goal < 0.52)
+        g_done = (
+            (p_prev == 3)
+            & (~fell_any)
+            & (goal_dist_xy < 0.24)
+            & ((obj_pos[:, 2] - target_pos[:, 2]).abs() < 0.065)
+            & (obj_speed < 0.16)
+            & (pel_z > 0.55)
+        )
+
+        p_next = p_prev.clone()
+        p_next = torch.where(g_01, torch.ones_like(p_next), p_next)
+        p_next = torch.where(g_12, torch.full_like(p_next, 2), p_next)
+        p_next = torch.where(g_drop, torch.zeros_like(p_next), p_next)
+        p_next = torch.where(g_23, torch.full_like(p_next, 3), p_next)
+        p_next = torch.where(g_done, torch.full_like(p_next, 4), p_next)
+
+        changed = p_next != p_prev
+        self.phase = p_next
+        self.phase_steps = torch.where(changed, torch.zeros_like(self.phase_steps), self.phase_steps + 1)
+        self.had_drop |= g_drop
+        self.drop_count += g_drop.long()
+
+        # Velocity-projected normalized per-phase rewards `R_0..R_4 in [0, 1]` (HLO-AMP Eqs. 5-9)
+        v_app = (base_vel_xy * e_bo_xy).sum(dim=-1)
+        r0 = 0.5 * (
+            torch.tanh(2.5 * v_app).clamp_min(-0.2)
+            + torch.exp(-(theta_box ** 2) / (2.0 * (0.50 ** 2)))
+        )
+
+        c_f = contact_frac.clamp(0.0, 1.0)
+        palm_reach = torch.exp(-((mean_palm_d - 0.16).clamp_min(0.0) ** 2) / (0.25 ** 2))
+        lift_frac = ((obj_pos[:, 2] - float(rest_obj_z)) / 0.52).clamp(0.0, 1.0)
+        r1 = 0.5 * (1.0 - c_f) * palm_reach + 0.5 * c_f * (
+            0.5 * torch.tanh(3.0 * obj_vel[:, 2]).clamp_min(-0.1) + 0.5 * lift_frac + 0.5
+        ).clamp(0.0, 1.0)
+
+        v_car = (obj_vel[:, :2] * e_bg_xy).sum(dim=-1)
+        r2 = (
+            torch.tanh(2.5 * v_car).clamp_min(-0.2)
+            + torch.exp(-(theta_goal ** 2) / (2.0 * (0.55 ** 2)))
+            + c_f
+        ) / 3.0
+
+        v_plc = (obj_vel * e_bg_3d).sum(dim=-1)
+        r3 = 0.5 * (
+            torch.tanh(2.5 * v_plc).clamp_min(-0.2)
+            + torch.exp(-(goal_dist_3d ** 2) / (2.0 * (0.24 ** 2)))
+        ) * (0.4 + 0.6 * c_f)
+
+        v_base_n = base_vel_xy.norm(dim=-1)
+        w_base_n = base_ang_vel.norm(dim=-1)
+        r4 = (
+            torch.exp(-(v_base_n ** 2) / (0.15 ** 2))
+            + torch.exp(-(w_base_n ** 2) / (0.30 ** 2))
+            + (1.0 - c_f)
+        ) / 3.0
+
+        # Select active phase reward (evaluated at `p_prev` so transition step gets clean credit)
+        r_stack = torch.stack([r0, r1, r2, r3, r4], dim=-1)  # (N, 5)
+        r_phase = r_stack.gather(1, p_prev.unsqueeze(-1)).squeeze(-1)
+
+        events = {
+            "g_01": g_01,
+            "g_12": g_12,
+            "g_drop": g_drop,
+            "g_23": g_23,
+            "g_done": g_done,
+            "recovered_done": g_done & self.had_drop,
+        }
+        return r_phase, events
 
 
 @dataclass
@@ -98,6 +290,28 @@ class FrozenTrackerRLEnvCfg:
     leg_lat_knee_margin: float = 0.13     # 13 cm pelvis-Y knee separation corridor
     leg_turn_boost: float = 0.8           # Up to 1.8x during active turning
     w_alive: float = 0.05
+    # ---- V3.0 HLO-AMP x PASSAGE Closed-Loop Extensions (all opt-in -> 100% V2.x backward compatible!) ----
+    reward_mode: str = "legacy"           # "legacy" (144-D priv) | "hlo_amp_v3" (5-phase drop-fallback FSM + 149-D priv)
+    w_phase_task: float = 4.0             # HLO-AMP normalized [0,1] per-phase task reward weight
+    w_phase_transition: float = 1.5       # Milestone bonus on 0->1, 1->2, 2->3 forward progress
+    w_drop_recovery_bonus: float = 3.0    # Extra bonus when completing placement AFTER a mid-carry drop!
+    pickup_timeout_steps: int = 32        # Stage-specific pickup timeout (0 disables; HLO-AMP Sec. 3.4)
+    # Innovation #1: HL->LL Empirical Dataset Envelope Clipping + Pre-Clip OOD Penalty + Tracking Mismatch
+    use_cmd_envelope_clip: bool = False   # Hard-clip Generator commands inside empirical Tracker dataset [c_min, c_max]
+    cmd_envelope_slack: float = 0.03      # 3% relative margin around dataset min/max
+    w_action_clip_pen: float = 2.0        # Pre-clip OOD violation penalty (HLO-AMP Table 9)
+    w_hl_ll_mismatch: float = 0.25        # 50 Hz HL cmd vs LL realized joint-tracking mismatch penalty
+    # Innovation #3: Hard-Clipped Goal Observation for Arbitrary-Distance OOD Extrapolation
+    obs_goal_clip_m: float = 0.0          # Per-axis clamp on actor `target_obj_pos_b` (0 disables; V3.0 = 2.2 m)
+    # Innovation #4: Targeted HL RSI + Periodic Impulsive Carry-Box & Robot Push Curriculum
+    hl_rsi_prob: float = 0.0              # Prob of targeted near-box pre-grasp / post-drop recovery RSI (V3.0 = 0.30)
+    carry_push_prob: float = 0.0          # Prob per scheduled interval of mid-carry impulsive box push (V3.0 = 0.50)
+    carry_push_vel_xy: float = 0.30       # Max planar velocity impulse on box during carry (m/s, HLO-AMP Table 11)
+    carry_push_vel_z: float = 0.10        # Max downward/vertical impulse on box during carry (m/s)
+    carry_push_interval: tuple[int, int] = (5, 11)  # Every 2.0..4.4 s during carry
+    robot_push_prob: float = 0.0          # Prob per scheduled interval of impulsive robot pelvis push (V3.0 = 0.40)
+    robot_push_vel_xy: float = 0.35       # Max planar velocity impulse on robot base (m/s)
+    robot_push_interval: tuple[int, int] = (6, 12)  # Every 2.4..4.8 s
 
 
 class FrozenTrackerCarryBoxRLEnv:
@@ -110,6 +324,8 @@ class FrozenTrackerCarryBoxRLEnv:
         cfg: FrozenTrackerRLEnvCfg,
         *,
         box_dims_xyz: tuple[float, float, float] = (0.34, 0.30, 0.28),
+        cmd_env_min: Tensor | None = None,
+        cmd_env_max: Tensor | None = None,
     ) -> None:
         self.wrapped_env = isaac_env
         self.env = isaac_env.unwrapped
@@ -118,6 +334,24 @@ class FrozenTrackerCarryBoxRLEnv:
         self.num_envs = int(self.env.num_envs)
         self.robot = self.env.scene["robot"]
         self.obj = self.env.scene["obj"]
+        self.use_hlo_v3 = (str(cfg.reward_mode).lower() == "hlo_amp_v3")
+        self.priv_obs_dim = PRIV_OBS_DIM_V3 if self.use_hlo_v3 else PRIV_OBS_DIM
+        self.phase_fsm = HLOAMPPhaseScheduler(self.num_envs, self.device) if self.use_hlo_v3 else None
+        self.cmd_env_min = (
+            cmd_env_min.to(device=self.device, dtype=torch.float32).reshape(1, 1, -1)
+            if cmd_env_min is not None
+            else None
+        )
+        self.cmd_env_max = (
+            cmd_env_max.to(device=self.device, dtype=torch.float32).reshape(1, 1, -1)
+            if cmd_env_max is not None
+            else None
+        )
+        self.cmd_env_span = (
+            (self.cmd_env_max - self.cmd_env_min).clamp_min(0.05)
+            if (self.cmd_env_min is not None and self.cmd_env_max is not None)
+            else None
+        )
 
         # Freeze low-level 50 Hz Depth Tracker completely
         self.tracker = frozen_tracker.to(self.device).eval()
@@ -207,6 +441,8 @@ class FrozenTrackerCarryBoxRLEnv:
         self.prev_goal_dist = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
         self.disturb_step = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)
         self.disturb_done = torch.zeros((self.num_envs,), dtype=torch.bool, device=self.device)
+        self.next_carry_push_step = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)
+        self.next_robot_push_step = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)
         self.settle_streak = torch.zeros((self.num_envs,), dtype=torch.long, device=self.device)
 
         # Initial IsaacLab reset
@@ -284,11 +520,33 @@ class FrozenTrackerCarryBoxRLEnv:
         self.robot.write_root_velocity_to_sim(r_vel, env_ids=env_ids)
         self.robot.write_joint_state_to_sim(q_init, qd_init, env_ids=env_ids)
 
-        # 2. Random box pose in front workspace
+        # 2. Random box pose in front workspace (with optional V3.0 Targeted HL RSI: near pre-grasp / post-drop recovery)
         bx = cfg.box_init_x_range[0] + torch.rand(n, device=self.device) * (cfg.box_init_x_range[1] - cfg.box_init_x_range[0])
         by = cfg.box_init_y_range[0] + torch.rand(n, device=self.device) * (cfg.box_init_y_range[1] - cfg.box_init_y_range[0])
         bz = torch.full((n,), float(cfg.rest_obj_z), device=self.device)
         byaw = (torch.rand(n, device=self.device) * 2.0 - 1.0) * math.radians(cfg.box_init_yaw_deg)
+        init_phase = torch.zeros((n,), dtype=torch.long, device=self.device)
+
+        if float(cfg.hl_rsi_prob) > 0.0:
+            rsi_mask = torch.rand(n, device=self.device) < float(cfg.hl_rsi_prob)
+            if bool(rsi_mask.any().item()):
+                # 50% near-box pre-grasp RSI (ready for Phase 1 lift) & 50% displaced post-drop re-approach RSI
+                pregrasp_m = rsi_mask & (torch.rand(n, device=self.device) < 0.50)
+                recov_m = rsi_mask & (~pregrasp_m)
+                bx_pre = 0.43 + torch.rand(n, device=self.device) * 0.14
+                by_pre = (torch.rand(n, device=self.device) * 2.0 - 1.0) * 0.08
+                byaw_pre = (torch.rand(n, device=self.device) * 2.0 - 1.0) * math.radians(15.0)
+                bx = torch.where(pregrasp_m, bx_pre, bx)
+                by = torch.where(pregrasp_m, by_pre, by)
+                byaw = torch.where(pregrasp_m, byaw_pre, byaw)
+                init_phase = torch.where(pregrasp_m, torch.ones_like(init_phase), init_phase)
+
+                ang_rec = (torch.rand(n, device=self.device) * 2.0 - 1.0) * math.radians(70.0)
+                rad_rec = 0.45 + torch.rand(n, device=self.device) * 0.35
+                bx = torch.where(recov_m, rad_rec * torch.cos(ang_rec), bx)
+                by = torch.where(recov_m, rad_rec * torch.sin(ang_rec), by)
+                byaw = torch.where(recov_m, (torch.rand(n, device=self.device) * 2.0 - 1.0) * math.radians(45.0), byaw)
+
         bquat = axis_angle_to_quat(torch.stack([torch.zeros_like(byaw), torch.zeros_like(byaw), byaw], dim=-1))
         o_pose = torch.cat([origins + torch.stack([bx, by, bz], dim=-1), bquat], dim=-1)
         o_vel = torch.zeros((n, 6), dtype=torch.float32, device=self.device)
@@ -346,16 +604,29 @@ class FrozenTrackerCarryBoxRLEnv:
         dep_init = self.depth_ring.step_and_render(fk_now, s_now[:, 71:74], R_obj_now, self.depth_ctx)
         self.last_depth_1ch[env_ids] = dep_init[env_ids, -1:]
 
-        # 5. Reset episode trackers & schedule optional mid-approach box disturbance
+        # 5. Reset episode trackers & schedule optional mid-approach / mid-carry / robot push disturbances
         self.hl_step[env_ids] = 0
         self.has_lifted[env_ids] = False
         self.ever_lifted[env_ids] = False
         self.settle_streak[env_ids] = 0
         self.disturb_done[env_ids] = False
+        if self.phase_fsm is not None:
+            self.phase_fsm.reset(env_ids, init_phase=init_phase)
         do_dist = torch.rand(n, device=self.device) < float(cfg.box_disturb_prob)
         lo_s, hi_s = int(cfg.box_disturb_hl_range[0]), int(cfg.box_disturb_hl_range[1])
         d_steps = torch.randint(lo_s, max(lo_s + 1, hi_s + 1), (n,), device=self.device)
         self.disturb_step[env_ids] = torch.where(do_dist, d_steps, torch.full_like(d_steps, -1))
+
+        if float(cfg.carry_push_prob) > 0.0:
+            c_lo, c_hi = int(cfg.carry_push_interval[0]), int(cfg.carry_push_interval[1])
+            self.next_carry_push_step[env_ids] = torch.randint(c_lo, max(c_lo + 1, c_hi + 1), (n,), device=self.device)
+        else:
+            self.next_carry_push_step[env_ids] = -1
+        if float(cfg.robot_push_prob) > 0.0:
+            r_lo, r_hi = int(cfg.robot_push_interval[0]), int(cfg.robot_push_interval[1])
+            self.next_robot_push_step[env_ids] = torch.randint(r_lo, max(r_lo + 1, r_hi + 1), (n,), device=self.device)
+        else:
+            self.next_robot_push_step[env_ids] = -1
 
         # Initial progress distances
         obj_xy = s_now[env_ids, 71:73]
@@ -415,6 +686,50 @@ class FrozenTrackerCarryBoxRLEnv:
         return trig
 
     @torch.no_grad()
+    def _maybe_inject_impulsive_pushes(self, s_now: Tensor) -> None:
+        """V3.0 HLO-AMP Table 11 periodic impulsive pushes on carried box & robot base (triggers real drop recovery!)."""
+        cfg = self.cfg
+        # 1. Mid-carry impulsive box push (trains carry stability + intentional drop-and-regrasp recovery)
+        if float(cfg.carry_push_prob) > 0.0:
+            in_carry = (
+                (self.phase_fsm.phase == 2) if self.phase_fsm is not None else self.has_lifted
+            )
+            due_c = (self.next_carry_push_step >= 0) & (self.hl_step >= self.next_carry_push_step) & in_carry
+            if bool(due_c.any().item()):
+                due_ids = torch.nonzero(due_c, as_tuple=False).squeeze(-1)
+                c_lo, c_hi = int(cfg.carry_push_interval[0]), int(cfg.carry_push_interval[1])
+                self.next_carry_push_step[due_ids] = self.hl_step[due_ids] + torch.randint(
+                    c_lo, max(c_lo + 1, c_hi + 1), (due_ids.numel(),), device=self.device
+                )
+                fire_m = torch.rand(due_ids.numel(), device=self.device) < float(cfg.carry_push_prob)
+                if bool(fire_m.any().item()):
+                    f_ids = due_ids[fire_m]
+                    m = int(f_ids.numel())
+                    o_vel = torch.cat([s_now[f_ids, 78:81], s_now[f_ids, 81:84]], dim=-1).clone()
+                    dv_xy = (torch.rand((m, 2), device=self.device) * 2.0 - 1.0) * float(cfg.carry_push_vel_xy)
+                    dv_z = (torch.rand((m, 1), device=self.device) * 2.0 - 1.0) * float(cfg.carry_push_vel_z)
+                    o_vel[:, 0:2] += dv_xy
+                    o_vel[:, 2:3] += dv_z
+                    self.obj.write_root_velocity_to_sim(o_vel, env_ids=f_ids)
+
+        # 2. Periodic robot base planar velocity impulse (trains balance & safe-turn step recovery)
+        if float(cfg.robot_push_prob) > 0.0:
+            due_r = (self.next_robot_push_step >= 0) & (self.hl_step >= self.next_robot_push_step)
+            if bool(due_r.any().item()):
+                due_ids = torch.nonzero(due_r, as_tuple=False).squeeze(-1)
+                r_lo, r_hi = int(cfg.robot_push_interval[0]), int(cfg.robot_push_interval[1])
+                self.next_robot_push_step[due_ids] = self.hl_step[due_ids] + torch.randint(
+                    r_lo, max(r_lo + 1, r_hi + 1), (due_ids.numel(),), device=self.device
+                )
+                fire_m = torch.rand(due_ids.numel(), device=self.device) < float(cfg.robot_push_prob)
+                if bool(fire_m.any().item()):
+                    f_ids = due_ids[fire_m]
+                    m = int(f_ids.numel())
+                    r_vel = torch.cat([s_now[f_ids, 36:39], s_now[f_ids, 39:42]], dim=-1).clone()
+                    r_vel[:, 0:2] += (torch.rand((m, 2), device=self.device) * 2.0 - 1.0) * float(cfg.robot_push_vel_xy)
+                    self.robot.write_root_velocity_to_sim(r_vel, env_ids=f_ids)
+
+    @torch.no_grad()
     def _get_observations(self) -> tuple[Dict[str, Tensor], Tensor]:
         """Build 100% deployable Generator `obs_dict` and 144-D Asymmetric Privileged Critic `priv_obs`."""
         s_now = self._read_joint_state()
@@ -454,7 +769,11 @@ class FrozenTrackerCarryBoxRLEnv:
         if self.cfg.use_last_action:
             obs_dict["last_action"] = last_cmd_lagged.unsqueeze(1)
         if self.cfg.use_target:
-            obs_dict["target_obj_pos_b"] = t_pos_b.unsqueeze(1)
+            t_pos_actor = t_pos_b
+            if float(self.cfg.obs_goal_clip_m) > 0.0:
+                g_clip = float(self.cfg.obs_goal_clip_m)
+                t_pos_actor = t_pos_actor.clamp(-g_clip, g_clip)
+            obs_dict["target_obj_pos_b"] = t_pos_actor.unsqueeze(1)
             obs_dict["target_obj_ori_b"] = t_ori_6d.unsqueeze(1)
         if (not self.cfg.use_last_action) or self.cfg.use_proprio:
             obs_dict["joint_pos"] = q.unsqueeze(1)
@@ -482,35 +801,37 @@ class FrozenTrackerCarryBoxRLEnv:
         palm_dists = (palm_w - obj_pos.unsqueeze(1)).norm(dim=-1)  # (N, 2)
         lh_c, rh_c = self._read_hand_box_contacts()
 
-        priv_obs = torch.cat(
-            [
-                root_pos[:, 2:3],                 # 1
-                proj_grav,                        # 3
-                base_lin_b,                       # 3
-                base_ang_b,                       # 3
-                q_rel,                            # 29
-                qd,                               # 29  -> 68
-                obj_pos_b,                        # 3
-                obj_ori_6d,                       # 6
-                obj_v_b,                          # 3
-                obj_w_b,                          # 3
-                obj_pos[:, 2:3],                  # 1
-                self.obj_load_gt,                 # 4   -> 88
-                t_pos_b,                          # 3
-                t_ori_6d,                         # 6   -> 97
-                goal_err_h,                       # 3
-                goal_xy_dist,                     # 1
-                yaw_cos,                          # 1
-                yaw_sin,                          # 1   -> 103
-                palm_dists,                       # 2
-                lh_c.unsqueeze(-1),               # 1
-                rh_c.unsqueeze(-1),               # 1
-                self.has_lifted.float().unsqueeze(-1),  # 1 -> 108
-                last_cmd_lagged,                  # 36  -> 144
-            ],
-            dim=-1,
+        priv_parts = [
+            root_pos[:, 2:3],                 # 1
+            proj_grav,                        # 3
+            base_lin_b,                       # 3
+            base_ang_b,                       # 3
+            q_rel,                            # 29
+            qd,                               # 29  -> 68
+            obj_pos_b,                        # 3
+            obj_ori_6d,                       # 6
+            obj_v_b,                          # 3
+            obj_w_b,                          # 3
+            obj_pos[:, 2:3],                  # 1
+            self.obj_load_gt,                 # 4   -> 88
+            t_pos_b,                          # 3
+            t_ori_6d,                         # 6   -> 97
+            goal_err_h,                       # 3
+            goal_xy_dist,                     # 1
+            yaw_cos,                          # 1
+            yaw_sin,                          # 1   -> 103
+            palm_dists,                       # 2
+            lh_c.unsqueeze(-1),               # 1
+            rh_c.unsqueeze(-1),               # 1
+            self.has_lifted.float().unsqueeze(-1),  # 1 -> 108
+            last_cmd_lagged,                  # 36  -> 144
+        ]
+        if self.phase_fsm is not None:
+            priv_parts.append(self.phase_fsm.one_hot())  # +5 -> 149 (Critic-only; Actor stays phase-blind!)
+        priv_obs = torch.cat(priv_parts, dim=-1)
+        assert priv_obs.shape == (self.num_envs, self.priv_obs_dim), (
+            f"Unexpected priv_obs shape {priv_obs.shape}, expected {(self.num_envs, self.priv_obs_dim)}"
         )
-        assert priv_obs.shape == (self.num_envs, PRIV_OBS_DIM), f"Unexpected priv_obs shape {priv_obs.shape}"
         return obs_dict, priv_obs
 
     @staticmethod
@@ -530,7 +851,21 @@ class FrozenTrackerCarryBoxRLEnv:
         """Execute one 2.5 Hz Generator chunk (`20` frozen-Tracker 50 Hz control steps) in IsaacLab PhysX."""
         cfg = self.cfg
         K_low = int(cfg.generator_call_interval)
-        chunk_50 = self._interpolate_chunk_10hz_to_50hz(chunk_10hz_bfs.to(device=self.device, dtype=torch.float32))
+        raw_chunk_10 = torch.nan_to_num(
+            chunk_10hz_bfs.to(device=self.device, dtype=torch.float32), nan=0.0, posinf=0.0, neginf=0.0
+        )
+        # V3.0 HLO-AMP #1: Empirical dataset envelope clipping + pre-clip OOD penalty (structurally keeps LL in-distribution)
+        if cfg.use_cmd_envelope_clip and self.cmd_env_min is not None and self.cmd_env_max is not None:
+            clipped_10 = torch.clamp(raw_chunk_10, self.cmd_env_min, self.cmd_env_max)
+            ood_err = ((raw_chunk_10 - clipped_10) / self.cmd_env_span).pow(2).mean(dim=(-1, -2))
+            ood_frac = ((raw_chunk_10 < self.cmd_env_min) | (raw_chunk_10 > self.cmd_env_max)).float().mean()
+            chunk_10_exec = clipped_10
+        else:
+            ood_err = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
+            ood_frac = torch.zeros((), dtype=torch.float32, device=self.device)
+            chunk_10_exec = raw_chunk_10
+
+        chunk_50 = self._interpolate_chunk_10hz_to_50hz(chunk_10_exec)
         chunk_50 = torch.nan_to_num(chunk_50, nan=0.0, posinf=0.0, neginf=0.0)
         chunk_50[..., :35] = chunk_50[..., :35].clamp(-10.0, 10.0)
         chunk_50[..., 35:] = chunk_50[..., 35:].clamp(0.0, 1.0)
@@ -552,14 +887,16 @@ class FrozenTrackerCarryBoxRLEnv:
             self.prev_chunk_tail = chunk_50[:, K_low : K_low + cf, :].clone()
             self.has_prev_chunk.fill_(True)
 
-        # Active mid-approach box disturbance (at start of scheduled high-level step)
+        # Active mid-approach box disturbance + V3.0 periodic carry/robot impulsive pushes
         s_start = self._read_joint_state()
         self._maybe_inject_box_disturbance(s_start)
+        self._maybe_inject_impulsive_pushes(s_start)
 
         fell_any = torch.zeros((self.num_envs,), dtype=torch.bool, device=self.device)
         both_contact_steps = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
         max_obj_z_in_chunk = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
         leg_corridor_pen_sum = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
+        hl_ll_mismatch_sum = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
 
         # Keep underlying IsaacLab MotionCommand time_steps pinned to 0 so disabled offline terminations
         # never cause `motion.joint_pos[time_steps]` CUDA IndexKernel out-of-bounds asserts on long rollouts.
@@ -639,6 +976,8 @@ class FrozenTrackerCarryBoxRLEnv:
             lh_c, rh_c = self._read_hand_box_contacts()
             both_contact_steps += lh_c * rh_c
             max_obj_z_in_chunk = torch.maximum(max_obj_z_in_chunk, s_post[:, 73])
+            if cfg.use_cmd_envelope_clip and float(cfg.w_hl_ll_mismatch) > 0.0:
+                hl_ll_mismatch_sum += (s_post[:, 7:36] - cmd_bfs[:, :29]).pow(2).mean(dim=-1)
 
         # ---- High-level (2.5 Hz) dense + terminal CarryBox reward ----
         self.hl_step += 1
@@ -706,25 +1045,77 @@ class FrozenTrackerCarryBoxRLEnv:
         # 5. Penalties & termination
         oob = (obj_p[:, :2].norm(dim=-1) > 4.5) | (anc_p[:, :2].norm(dim=-1) > 4.5)
         failed = fell_any | oob
-        timeout = self.hl_step >= int(cfg.max_hl_steps)
-        dones = failed | success | timeout
+        leg_pen_mean = (leg_corridor_pen_sum / float(max(1, K_low))).clamp(0.0, 10.0)
+        hl_ll_err = (hl_ll_mismatch_sum / float(max(1, K_low))).clamp(0.0, 4.0)
 
-        rewards = (
-            r_approach
-            + r_face
-            + r_palm
-            + r_contact
-            + r_lift
-            + r_carry
-            + r_upright
-            + r_place
-            + cfg.w_success_bonus * success.float()
-            + cfg.w_drop_penalty * dropped_far.float()
-            + cfg.w_fall_penalty * failed.float()
-            + cfg.w_chunk_jump * chunk_jump.clamp_max(4.0)
-            - float(cfg.w_leg_corridor_pen) * (leg_corridor_pen_sum / float(max(1, K_low))).clamp(0.0, 10.0)
-            + cfg.w_alive * (~failed).float()
-        )
+        if self.phase_fsm is not None:
+            # ---- V3.0 HLO-AMP Phase-Blind 5-Stage Reward with Drop-Fallback (`Phase 2 -> 0`) ----
+            r_phase, ev = self.phase_fsm.step_and_reward(
+                anc_pos=anc_p,
+                anc_fwd_xy=torso_fwd,
+                base_vel_xy=s_end[:, 36:38],
+                base_ang_vel=s_end[:, 39:42],
+                obj_pos=obj_p,
+                obj_vel=obj_v,
+                target_pos=self.target_pos_w,
+                mean_palm_d=mean_palm_d,
+                contact_frac=contact_frac,
+                max_obj_z_in_chunk=max_obj_z_in_chunk,
+                pel_z=pel_z_end,
+                fell_any=fell_any,
+                rest_obj_z=float(cfg.rest_obj_z),
+            )
+            success = ev["g_done"]
+            recovered_success = ev["recovered_done"]
+            dropped_now = ev["g_drop"]
+            stage_timeout = (
+                (int(cfg.pickup_timeout_steps) > 0)
+                & (self.phase_fsm.phase <= 1)
+                & (self.phase_fsm.phase_steps >= int(cfg.pickup_timeout_steps))
+            )
+            timeout = (self.hl_step >= int(cfg.max_hl_steps)) | stage_timeout
+            dones = failed | success | timeout
+
+            rewards = (
+                float(cfg.w_phase_task) * r_phase
+                + float(cfg.w_phase_transition) * (ev["g_01"].float() + 1.5 * ev["g_12"].float() + ev["g_23"].float())
+                + cfg.w_success_bonus * success.float()
+                + float(cfg.w_drop_recovery_bonus) * recovered_success.float()
+                + cfg.w_drop_penalty * dropped_now.float()
+                + cfg.w_fall_penalty * failed.float()
+                + cfg.w_chunk_jump * chunk_jump.clamp_max(4.0)
+                - float(cfg.w_action_clip_pen) * ood_err.clamp(0.0, 5.0)
+                - float(cfg.w_hl_ll_mismatch) * hl_ll_err
+                - float(cfg.w_leg_corridor_pen) * leg_pen_mean
+                + cfg.w_alive * (~failed).float()
+            )
+            phase_fracs = self.phase_fsm.one_hot().mean(dim=0)
+            drop_rate_val = float(dropped_now.float().mean().item())
+            recov_rate_val = float(recovered_success.float().mean().item())
+        else:
+            timeout = self.hl_step >= int(cfg.max_hl_steps)
+            dones = failed | success | timeout
+            rewards = (
+                r_approach
+                + r_face
+                + r_palm
+                + r_contact
+                + r_lift
+                + r_carry
+                + r_upright
+                + r_place
+                + cfg.w_success_bonus * success.float()
+                + cfg.w_drop_penalty * dropped_far.float()
+                + cfg.w_fall_penalty * failed.float()
+                + cfg.w_chunk_jump * chunk_jump.clamp_max(4.0)
+                - float(cfg.w_action_clip_pen) * ood_err.clamp(0.0, 5.0)
+                - float(cfg.w_hl_ll_mismatch) * hl_ll_err
+                - float(cfg.w_leg_corridor_pen) * leg_pen_mean
+                + cfg.w_alive * (~failed).float()
+            )
+            phase_fracs = None
+            drop_rate_val = float(dropped_far.float().mean().item())
+            recov_rate_val = 0.0
 
         # Update progress trackers for surviving envs
         self.prev_approach_dist = approach_dist
@@ -734,12 +1125,19 @@ class FrozenTrackerCarryBoxRLEnv:
             "reward_mean": float(rewards.mean().item()),
             "lift_rate": float(self.ever_lifted.float().mean().item()),
             "success_rate": float(success.float().mean().item()),
+            "recovery_rate": recov_rate_val,
+            "drop_rate": drop_rate_val,
             "fall_rate": float(failed.float().mean().item()),
             "goal_dist_mean": float(goal_dist.mean().item()),
             "contact_frac": float(contact_frac.mean().item()),
             "chunk_jump": float(chunk_jump.sqrt().mean().item()),
-            "leg_corridor_pen": float((leg_corridor_pen_sum / float(max(1, K_low))).mean().item()),
+            "leg_corridor_pen": float(leg_pen_mean.mean().item()),
+            "ood_cmd_frac": float(ood_frac.item()),
+            "hl_ll_mismatch": float(hl_ll_err.mean().item()),
         }
+        if phase_fracs is not None:
+            for pi in range(HLOAMPPhaseScheduler.NUM_PHASES):
+                info[f"phase_{pi}"] = float(phase_fracs[pi].item())
 
         # Auto-reset finished environments before returning next high-level observation
         if bool(dones.any().item()):
