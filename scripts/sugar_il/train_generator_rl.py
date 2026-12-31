@@ -54,6 +54,7 @@ parser.add_argument("--robot_sim2real_dr", action="store_true", default=False)
 parser.add_argument("--action_delay_prob", type=float, default=0.35)
 parser.add_argument("--depth_bg_boxes", type=int, default=2)
 parser.add_argument("--depth_box_size_rand", type=float, default=0.10)
+parser.add_argument("--w_leg_corridor_pen", type=float, default=0.25, help="V2.3 high-level safe-turn leg corridor penalty weight.")
 
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -179,6 +180,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         action_delay_prob=float(args_cli.action_delay_prob),
         depth_bg_boxes=int(args_cli.depth_bg_boxes),
         depth_box_size_rand=float(args_cli.depth_box_size_rand),
+        w_leg_corridor_pen=max(0.0, float(args_cli.w_leg_corridor_pen)),
         use_depth_gen=bool(gen_wrap.use_depth),
         use_target=bool(gen_wrap.use_target),
         use_proprio=bool(gen_wrap.use_proprio),

@@ -331,6 +331,11 @@ class SugarHOITask:
         elbow_pos_weight: float = 0.0,
         leg_clearance_weight: float = 0.0,
         leg_clearance_margin: float = 0.05,
+        leg_lat_corridor_weight: float = 0.0,
+        leg_lat_foot_margin: float = 0.14,
+        leg_lat_knee_margin: float = 0.13,
+        leg_turn_boost: float = 0.0,
+        leg_toe_in_weight: float = 0.0,
     ) -> None:
         self.fk = fk
         self.profile = resolve_task_profile(task_name_or_id, stage=stage)
@@ -352,6 +357,11 @@ class SugarHOITask:
         self.elbow_pos_weight = float(elbow_pos_weight)
         self.leg_clearance_weight = float(leg_clearance_weight)
         self.leg_clearance_margin = float(leg_clearance_margin)
+        self.leg_lat_corridor_weight = float(leg_lat_corridor_weight)
+        self.leg_lat_foot_margin = float(leg_lat_foot_margin)
+        self.leg_lat_knee_margin = float(leg_lat_knee_margin)
+        self.leg_turn_boost = float(leg_turn_boost)
+        self.leg_toe_in_weight = float(leg_toe_in_weight)
         self.use_box_sdf = bool(use_box_sdf)
         self.history_len = max(1, int(history_len))
         self.anchor_idx = fk.anchor_tracked_idx  # 7 (`torso_link`)
@@ -1538,6 +1548,112 @@ class SugarHOITask:
         signed_dist = torch.where(dy >= 0.0, dist_3d, dist_xz + dy)
         return signed_dist - self._leg_capsule_r_sum.unsqueeze(0)
 
+    def compute_leg_corridor_metrics(self, fk_res: FKResult) -> dict[str, Tensor]:
+        """Compute pelvis-frame lateral foot/knee separations and bilateral relative toe-in (zero extra FK).
+
+        Pelvis +Y points left, so healthy non-crossing stances satisfy `dy_foot > 0` and `dy_knee > 0`
+        regardless of fore-aft stride stagger `dx`. Under XZ-plane reflection (Y -> -Y, L <-> R),
+        every returned scalar is strictly invariant.
+        """
+        tp = fk_res.tracked_pos_w
+        tm = fk_res.tracked_rotmat_w
+        B = tp.shape[0]
+        R_pel = tm[:, 0]  # (B, 3, 3) world <- pelvis
+        heel_off = self._leg_heel_local_offset.view(1, 3).expand(B, 3)
+        toe_off = self._leg_toe_local_offset.view(1, 3).expand(B, 3)
+        l_heel = tp[:, 3] + mat_vec(tm[:, 3], heel_off)
+        l_toe = tp[:, 3] + mat_vec(tm[:, 3], toe_off)
+        r_heel = tp[:, 6] + mat_vec(tm[:, 6], heel_off)
+        r_toe = tp[:, 6] + mat_vec(tm[:, 6], toe_off)
+
+        dy_heel = mat_t_vec(R_pel, l_heel - r_heel)[:, 1]
+        dy_ankle = mat_t_vec(R_pel, tp[:, 3] - tp[:, 6])[:, 1]
+        dy_toe = mat_t_vec(R_pel, l_toe - r_toe)[:, 1]
+        dy_knee = mat_t_vec(R_pel, tp[:, 2] - tp[:, 5])[:, 1]
+
+        # Relative toe-in convergence: `r_fwd_y - l_fwd_y` in pelvis frame.
+        # Strictly <= 0 for parallel turns (both feet turning left/right together) and natural toe-out;
+        # positive ONLY when left/right toes point inward toward each other (pigeon-toeing).
+        l_fwd_y = mat_t_vec(R_pel, tm[:, 3, :, 0])[:, 1]
+        r_fwd_y = mat_t_vec(R_pel, tm[:, 6, :, 0])[:, 1]
+        rel_toe_in = r_fwd_y - l_fwd_y
+
+        return {
+            "dy_heel": dy_heel,
+            "dy_ankle": dy_ankle,
+            "dy_toe": dy_toe,
+            "dy_knee": dy_knee,
+            "rel_toe_in": rel_toe_in,
+        }
+
+    def compute_leg_safety_penalty(
+        self,
+        fk_res: FKResult,
+        root_ang_vel_w: Tensor | None = None,
+        *,
+        cap_weight: float | None = None,
+        cap_margin: float | None = None,
+        lat_weight: float | None = None,
+        foot_margin: float | None = None,
+        knee_margin: float | None = None,
+        turn_boost: float | None = None,
+        toe_in_weight: float | None = None,
+        toe_in_tol: float = 0.14,
+    ) -> Tensor:
+        """Unified V2.3 differentiable anti-scissoring & safe-turn penalty (3D capsules + lateral corridor + toe-in).
+
+        - Strictly 0.0 on healthy walking / turning stances (`dy_foot >= 14 cm`, `dy_knee >= 13 cm`, `cap_gap >= margin`).
+        - Closes the fore-aft staggered crossover blindspot of pure 3D capsule distance.
+        - Smoothly boosts penalty up to `(1 + turn_boost)` during active turning (`|yaw_vel| > 0.15 rad/s`).
+        - Reduces identically to V2.2 3D capsule barrier when `lat_weight == 0`, `turn_boost == 0`, `toe_in_weight == 0`.
+        """
+        w_cap = self.leg_clearance_weight if cap_weight is None else float(cap_weight)
+        m_cap = self.leg_clearance_margin if cap_margin is None else float(cap_margin)
+        w_lat = self.leg_lat_corridor_weight if lat_weight is None else float(lat_weight)
+        m_foot = self.leg_lat_foot_margin if foot_margin is None else float(foot_margin)
+        m_knee = self.leg_lat_knee_margin if knee_margin is None else float(knee_margin)
+        t_boost = self.leg_turn_boost if turn_boost is None else float(turn_boost)
+        w_toe = self.leg_toe_in_weight if toe_in_weight is None else float(toe_in_weight)
+
+        B = fk_res.tracked_pos_w.shape[0]
+        dev = fk_res.tracked_pos_w.device
+        dtype = fk_res.tracked_pos_w.dtype
+        total_pen = torch.zeros((B,), dtype=dtype, device=dev)
+
+        def _huber_hinge(u: Tensor) -> Tensor:
+            uc = u.clamp(0.0, 4.0)
+            return torch.where(uc <= 1.0, 0.5 * (uc * uc), uc - 0.5)
+
+        if t_boost > 0.0 and root_ang_vel_w is not None:
+            w_pel_z = mat_t_vec(fk_res.tracked_rotmat_w[:, 0], root_ang_vel_w)[:, 2].abs()
+            turn_mult = 1.0 + t_boost * ((w_pel_z - 0.15) / 0.45).clamp(0.0, 1.0)
+        else:
+            turn_mult = 1.0
+
+        if w_cap > 0.0:
+            leg_gaps = self.compute_leg_clearance_gaps(fk_res)  # (B, 9) [m]
+            m_leg = max(1e-3, m_cap)
+            pen_cap = _huber_hinge((m_leg - leg_gaps) / m_leg).sum(dim=-1)
+            total_pen = total_pen + w_cap * turn_mult * pen_cap
+
+        if w_lat > 0.0 or w_toe > 0.0:
+            cm = self.compute_leg_corridor_metrics(fk_res)
+            if w_lat > 0.0:
+                mf = max(1e-3, m_foot)
+                mk = max(1e-3, m_knee)
+                pen_foot = (
+                    _huber_hinge((mf - cm["dy_heel"]) / mf)
+                    + _huber_hinge((mf - cm["dy_ankle"]) / mf)
+                    + _huber_hinge((mf - cm["dy_toe"]) / mf)
+                ) / 3.0
+                pen_knee = _huber_hinge((mk - cm["dy_knee"]) / mk)
+                total_pen = total_pen + w_lat * turn_mult * (1.25 * pen_foot + 1.0 * pen_knee)
+            if w_toe > 0.0:
+                u_toe = (cm["rel_toe_in"] - float(toe_in_tol)) / 0.25
+                total_pen = total_pen + w_toe * turn_mult * _huber_hinge(u_toe)
+
+        return total_pen
+
     def apply_imag_loco_noise(
         self,
         a_exec: Tensor,
@@ -1631,7 +1747,7 @@ class SugarHOITask:
             fk_next = self.run_fk(s_next, with_quat=False, with_anchor_quat=False)
 
         _, _, q_prev, _, _, qd_prev, _, _, obj_v_prev, _ = self.unpack_state(s_prev)
-        _, _, q_next, _, _, qd_next, obj_pos_w, obj_quat_w, obj_v_w, obj_w_w = self.unpack_state(s_next)
+        _, _, q_next, _, root_w_next, qd_next, obj_pos_w, obj_quat_w, obj_v_w, obj_w_w = self.unpack_state(s_next)
 
         ref_anc_pos = ref_target.body_pos_w[:, self.anchor_idx]
         ref_anc_quat = ref_target.body_quat_w[:, self.anchor_idx]
@@ -1989,14 +2105,14 @@ class SugarHOITask:
                 delta_e = 0.08  # 8 cm Pseudo-Huber knee
                 pen_elb_pos = ((delta_e ** 2) * (torch.sqrt(1.0 + err_elb_sq / (delta_e ** 2)) - 1.0)).sum(dim=-1)
                 unscaled_reward = unscaled_reward - self.elbow_pos_weight * pen_elb_pos
-            if self.leg_clearance_weight > 0.0:
-                # V2.2 Analytical 3x3 inter-leg capsule clearance barrier (thigh/shin/heel-to-toe foot)
-                # Prevents leg scissoring & foot tripping during sharp turns (0 penalty on valid >5cm stances)
-                leg_gaps = self.compute_leg_clearance_gaps(fk_next)  # (B, 9) [m]
-                m_leg = max(1e-3, self.leg_clearance_margin)
-                u_leg = ((m_leg - leg_gaps) / m_leg).clamp(0.0, 4.0)
-                pen_leg_pair = torch.where(u_leg <= 1.0, 0.5 * (u_leg ** 2), u_leg - 0.5)
-                unscaled_reward = unscaled_reward - self.leg_clearance_weight * pen_leg_pair.sum(dim=-1)
+            if (
+                self.leg_clearance_weight > 0.0
+                or self.leg_lat_corridor_weight > 0.0
+                or self.leg_toe_in_weight > 0.0
+            ):
+                # V2.2/V2.3 Analytical 3x3 inter-leg capsule barrier + pelvis-frame lateral no-cross corridor + toe-in guard
+                pen_leg_safety = self.compute_leg_safety_penalty(fk_next, root_ang_vel_w=root_w_next)
+                unscaled_reward = unscaled_reward - pen_leg_safety
         step_reward = unscaled_reward * self.step_dt
 
         # ---- F. Smooth Sigmoid Soft Terminations (5 terms from BaseTerminationsCfg) ----

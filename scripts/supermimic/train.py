@@ -270,6 +270,11 @@ parser.add_argument("--upper_posture_weight", type=float, default=0.0, help="V2.
 parser.add_argument("--elbow_pos_weight", type=float, default=0.0, help="V2.2 non-saturating torso-frame bilateral elbow_link position fidelity weight.")
 parser.add_argument("--leg_clearance_weight", type=float, default=0.0, help="V2.2 analytical 3x3 inter-leg capsule clearance barrier weight (thigh/shin/foot).")
 parser.add_argument("--leg_clearance_margin", type=float, default=0.05, help="V2.2 inter-leg surface clearance margin in meters (default 0.05m = 5cm).")
+parser.add_argument("--leg_lat_corridor_weight", type=float, default=0.0, help="V2.3 pelvis-frame lateral no-cross corridor penalty weight (feet & knees).")
+parser.add_argument("--leg_lat_foot_margin", type=float, default=0.14, help="V2.3 min pelvis-Y foot separation (heel/ankle/toe) in meters (default 0.14m).")
+parser.add_argument("--leg_lat_knee_margin", type=float, default=0.13, help="V2.3 min pelvis-Y knee separation in meters (default 0.13m).")
+parser.add_argument("--leg_turn_boost", type=float, default=0.0, help="V2.3 turning multiplier boost on leg barriers when |yaw_vel|>0.15 rad/s (e.g. 0.8).")
+parser.add_argument("--leg_toe_in_weight", type=float, default=0.0, help="V2.3 bilateral relative toe-in (pigeon-toe) convergence penalty weight (e.g. 1.5).")
 parser.add_argument("--imag_loco_noise_std", type=float, default=0.0, help="V2.2 reparameterized BPTT leg-only execution noise std (0 on arms/wrists/waist).")
 parser.add_argument("--mirror_sym_weight", type=float, default=0.0, help="V2.0 online BPTT XZ-plane mirror equivariance loss weight.")
 parser.add_argument("--mirror_sym_frac", type=float, default=0.25, help="V2.0 depth batch fraction for online mirror symmetry loss.")
@@ -669,6 +674,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         elbow_pos_weight=args_cli.elbow_pos_weight,
         leg_clearance_weight=max(0.0, float(args_cli.leg_clearance_weight)),
         leg_clearance_margin=max(1e-3, float(args_cli.leg_clearance_margin)),
+        leg_lat_corridor_weight=max(0.0, float(args_cli.leg_lat_corridor_weight)),
+        leg_lat_foot_margin=max(1e-3, float(args_cli.leg_lat_foot_margin)),
+        leg_lat_knee_margin=max(1e-3, float(args_cli.leg_lat_knee_margin)),
+        leg_turn_boost=max(0.0, float(args_cli.leg_turn_boost)),
+        leg_toe_in_weight=max(0.0, float(args_cli.leg_toe_in_weight)),
         imag_loco_noise_std=max(0.0, float(args_cli.imag_loco_noise_std)),
         mirror_sym_weight=args_cli.mirror_sym_weight,
         mirror_sym_frac=args_cli.mirror_sym_frac,

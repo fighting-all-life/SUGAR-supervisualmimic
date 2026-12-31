@@ -92,6 +92,11 @@ class FrozenTrackerRLEnvCfg:
     w_drop_penalty: float = -2.0
     w_fall_penalty: float = -8.0
     w_chunk_jump: float = -0.15
+    w_leg_corridor_pen: float = 0.25      # V2.3 high-level safe-turn leg corridor & anti-scissoring regularization
+    leg_clearance_margin: float = 0.065   # 6.5 cm 3D leg capsule margin
+    leg_lat_foot_margin: float = 0.14     # 14 cm pelvis-Y foot separation corridor
+    leg_lat_knee_margin: float = 0.13     # 13 cm pelvis-Y knee separation corridor
+    leg_turn_boost: float = 0.8           # Up to 1.8x during active turning
     w_alive: float = 0.05
 
 
@@ -301,6 +306,13 @@ class FrozenTrackerCarryBoxRLEnv:
         self.target_quat_w[env_ids] = tquat
 
         # Flush PhysX state buffers so `robot.data` and `obj.data` reflect new poses immediately
+        if hasattr(self.env, "command_manager"):
+            try:
+                _mt = self.env.command_manager.get_term("motion")
+                if _mt is not None and hasattr(_mt, "time_steps"):
+                    _mt.time_steps[env_ids] = 0
+            except Exception:
+                pass
         if hasattr(self.env.scene, "write_data_to_sim"):
             self.env.scene.write_data_to_sim()
         self.env.sim.forward()
@@ -519,6 +531,9 @@ class FrozenTrackerCarryBoxRLEnv:
         cfg = self.cfg
         K_low = int(cfg.generator_call_interval)
         chunk_50 = self._interpolate_chunk_10hz_to_50hz(chunk_10hz_bfs.to(device=self.device, dtype=torch.float32))
+        chunk_50 = torch.nan_to_num(chunk_50, nan=0.0, posinf=0.0, neginf=0.0)
+        chunk_50[..., :35] = chunk_50[..., :35].clamp(-10.0, 10.0)
+        chunk_50[..., 35:] = chunk_50[..., 35:].clamp(0.0, 1.0)
 
         # Measure boundary jump before crossfade (for smoothness penalty)
         last_exec = self.cmd_exec_hist[:, -1, :]
@@ -544,6 +559,17 @@ class FrozenTrackerCarryBoxRLEnv:
         fell_any = torch.zeros((self.num_envs,), dtype=torch.bool, device=self.device)
         both_contact_steps = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
         max_obj_z_in_chunk = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
+        leg_corridor_pen_sum = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
+
+        # Keep underlying IsaacLab MotionCommand time_steps pinned to 0 so disabled offline terminations
+        # never cause `motion.joint_pos[time_steps]` CUDA IndexKernel out-of-bounds asserts on long rollouts.
+        if hasattr(self.env, "command_manager"):
+            try:
+                _mt = self.env.command_manager.get_term("motion")
+                if _mt is not None and hasattr(_mt, "time_steps"):
+                    _mt.time_steps.zero_()
+            except Exception:
+                pass
 
         for k in range(K_low):
             cmd_bfs = chunk_50[:, min(k, chunk_50.shape[1] - 1), :]  # (N, 36)
@@ -583,9 +609,23 @@ class FrozenTrackerCarryBoxRLEnv:
                 act_trk = self.tracker.act_inference(depth_trk, cmd_trk, prop_hist)
 
             act_env = act_trk if self.same_joint_order else act_trk[:, self.trk_to_env]
+            act_env = torch.nan_to_num(act_env, nan=0.0, posinf=0.0, neginf=0.0).clamp(-10.0, 10.0)
             exec_act = (1.0 - self.delay1_mask) * act_env + self.delay1_mask * self.prev_act
             self.prev_act = act_env.clone()
             self.last_exec_act = exec_act.clone()
+
+            if float(cfg.w_leg_corridor_pen) > 0.0:
+                leg_corridor_pen_sum += self.task.compute_leg_safety_penalty(
+                    fk_cur,
+                    root_ang_vel_w=s_cur[:, 39:42],
+                    cap_weight=0.6,
+                    cap_margin=float(cfg.leg_clearance_margin),
+                    lat_weight=1.0,
+                    foot_margin=float(cfg.leg_lat_foot_margin),
+                    knee_margin=float(cfg.leg_lat_knee_margin),
+                    turn_boost=float(cfg.leg_turn_boost),
+                    toe_in_weight=0.4,
+                )
 
             self.wrapped_env.step(exec_act)
 
@@ -682,6 +722,7 @@ class FrozenTrackerCarryBoxRLEnv:
             + cfg.w_drop_penalty * dropped_far.float()
             + cfg.w_fall_penalty * failed.float()
             + cfg.w_chunk_jump * chunk_jump.clamp_max(4.0)
+            - float(cfg.w_leg_corridor_pen) * (leg_corridor_pen_sum / float(max(1, K_low))).clamp(0.0, 10.0)
             + cfg.w_alive * (~failed).float()
         )
 
@@ -697,6 +738,7 @@ class FrozenTrackerCarryBoxRLEnv:
             "goal_dist_mean": float(goal_dist.mean().item()),
             "contact_frac": float(contact_frac.mean().item()),
             "chunk_jump": float(chunk_jump.sqrt().mean().item()),
+            "leg_corridor_pen": float((leg_corridor_pen_sum / float(max(1, K_low))).mean().item()),
         }
 
         # Auto-reset finished environments before returning next high-level observation

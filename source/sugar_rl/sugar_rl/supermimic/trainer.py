@@ -127,6 +127,11 @@ class SuperMimicTrainCfg:
     elbow_pos_weight: float = 0.0                    # V2.2 non-saturating torso-frame bilateral elbow_link 3D position fidelity
     leg_clearance_weight: float = 0.0                # V2.2 analytical 3x3 inter-leg capsule clearance barrier (thigh/shin/foot)
     leg_clearance_margin: float = 0.05               # V2.2 inter-leg surface clearance safety margin in meters (5 cm)
+    leg_lat_corridor_weight: float = 0.0             # V2.3 pelvis-frame lateral no-cross corridor penalty (feet & knees)
+    leg_lat_foot_margin: float = 0.14                # V2.3 min pelvis-Y foot separation (heel/ankle/toe) in meters (14 cm)
+    leg_lat_knee_margin: float = 0.13                # V2.3 min pelvis-Y knee separation in meters (13 cm)
+    leg_turn_boost: float = 0.0                      # V2.3 extra turning multiplier on leg barriers when |yaw_vel| > 0.15 rad/s
+    leg_toe_in_weight: float = 0.0                   # V2.3 bilateral relative toe-in (pigeon-toe) convergence penalty weight
     imag_loco_noise_std: float = 0.0                 # V2.2 reparameterized BPTT leg-only execution noise std (0 on arms/wrists/waist)
     mirror_sym_weight: float = 0.0                   # Online BPTT XZ-plane left-right mirror equivariance weight
     mirror_sym_frac: float = 0.25                    # Fraction of depth batch evaluated for online mirror symmetry
@@ -586,6 +591,11 @@ class SuperMimicTrainer:
         self.task.elbow_pos_weight = float(self.cfg.elbow_pos_weight)
         self.task.leg_clearance_weight = float(self.cfg.leg_clearance_weight)
         self.task.leg_clearance_margin = float(self.cfg.leg_clearance_margin)
+        self.task.leg_lat_corridor_weight = float(self.cfg.leg_lat_corridor_weight)
+        self.task.leg_lat_foot_margin = float(self.cfg.leg_lat_foot_margin)
+        self.task.leg_lat_knee_margin = float(self.cfg.leg_lat_knee_margin)
+        self.task.leg_turn_boost = float(self.cfg.leg_turn_boost)
+        self.task.leg_toe_in_weight = float(self.cfg.leg_toe_in_weight)
         if self.cfg.use_box_sdf:
             self.task.use_box_sdf = True
             self.task.set_box_sdf_probes(int(self.cfg.box_sdf_probes))
