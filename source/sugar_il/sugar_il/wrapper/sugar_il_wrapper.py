@@ -43,6 +43,7 @@ class GeneratorWrapper:
                 use_target: bool,
                 use_proprio: bool = False,
                 use_depth: bool = False,
+                depth_in_channels: int = 1,
                 obs_goal_clip_m: float = 0.0,
                 cmd_env_min: Optional[torch.Tensor] = None,
                 cmd_env_max: Optional[torch.Tensor] = None,
@@ -59,6 +60,7 @@ class GeneratorWrapper:
         self.use_target = use_target
         self.use_proprio = bool(use_proprio)
         self.use_depth = bool(use_depth)
+        self.depth_in_channels = max(1, int(depth_in_channels))
         self.obs_goal_clip_m = max(0.0, float(obs_goal_clip_m))
         self.cmd_env_min = (
             cmd_env_min.to(device=device, dtype=torch.float32).reshape(1, 1, -1)
@@ -100,6 +102,9 @@ class GeneratorWrapper:
         policy_cfg = cfg.policy
         use_proprio = bool(cfg.get("use_proprio", policy_cfg.get("use_proprio", False)))
         use_depth = bool(cfg.get("use_depth", policy_cfg.obs_encoder.get("use_depth", False)))
+        depth_in_channels = max(
+            1, int(policy_cfg.obs_encoder.get("depth_in_channels", cfg.get("depth_in_channels", 1)))
+        )
         last_action_drop_prob = policy_cfg.get("last_action_drop_prob", None)
         
         # Build shape_meta (需要包含obs和action)
@@ -120,6 +125,7 @@ class GeneratorWrapper:
             use_target=use_target,
             use_proprio=use_proprio,
             use_depth=use_depth,
+            depth_in_channels=depth_in_channels,
         )
         
         # Create noise scheduler matching training config (DDIMScheduler by default; backward-compatible with DDPMScheduler)
@@ -206,6 +212,7 @@ class GeneratorWrapper:
                    use_target=use_target,
                    use_proprio=use_proprio,
                    use_depth=use_depth,
+                   depth_in_channels=depth_in_channels,
                    obs_goal_clip_m=obs_goal_clip_m,
                    cmd_env_min=cmd_env_min,
                    cmd_env_max=cmd_env_max,

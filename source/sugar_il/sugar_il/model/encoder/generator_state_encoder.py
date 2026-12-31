@@ -18,7 +18,8 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
             use_proprio: bool = False,
             use_depth: bool = False,
             depth_shape: tuple[int, int] = (58, 87),
-        ):
+            depth_in_channels: int = 1,
+        ): 
         super().__init__()
 
         self.use_last_action = use_last_action
@@ -26,11 +27,12 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
         self.use_proprio = bool(use_proprio)
         self.use_depth = bool(use_depth)
         self.depth_shape = (int(depth_shape[0]), int(depth_shape[1]))
+        self.depth_in_channels = max(1, int(depth_in_channels))
 
         if self.use_depth:
             # 4-layer Strided CNN encoding 58x87 normalized depth directly into `feature_dim` (256-D) token
             self.depth_cnn = nn.Sequential(
-                nn.Conv2d(1, 16, kernel_size=5, stride=2, padding=2),
+                nn.Conv2d(self.depth_in_channels, 16, kernel_size=5, stride=2, padding=2),
                 nn.ELU(),
                 nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
                 nn.ELU(),
@@ -41,7 +43,7 @@ class GeneratorStateObsEncoder(ModuleAttrMixin):
                 nn.Flatten(1),
             )
             with torch.no_grad():
-                flat_d = int(self.depth_cnn(torch.zeros(1, 1, self.depth_shape[0], self.depth_shape[1])).shape[-1])
+                flat_d = int(self.depth_cnn(torch.zeros(1, self.depth_in_channels, self.depth_shape[0], self.depth_shape[1])).shape[-1])
             self.depth_proj = nn.Sequential(
                 nn.Linear(flat_d, 256),
                 nn.LayerNorm(256),

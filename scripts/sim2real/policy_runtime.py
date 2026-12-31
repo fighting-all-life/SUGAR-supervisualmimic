@@ -26,6 +26,11 @@ from typing import Callable, Dict, Optional, Sequence
 
 import numpy as np
 
+try:
+    from .generator_numpy_runtime import apply_contact_hysteresis
+except ImportError:
+    from scripts.sim2real.generator_numpy_runtime import apply_contact_hysteresis
+
 from .kinematics_np import (
     G1_29DOF_SDK_JOINT_NAMES,
     G1_ISAACLAB_BFS_JOINT_NAMES,
@@ -67,9 +72,13 @@ class RuntimeConfig:
     action_delay_steps: int = 0
     action_ema_alpha: float = 1.0
     simulated_gen_async_delay_steps: int = 0  # Stage 0 simulation of 40-80ms (2-4 steps) async Generator latency
+    contact_hysteresis_enabled: bool = False
+    contact_hysteresis_hi: float = 0.60
+    contact_hysteresis_lo: float = 0.40
     perception_mode: str = "legacy_pose"      # "legacy_pose" | "e2e_depth"
     history_len: int = HISTORY_LEN            # 5 for legacy 510-D Tracker, 10 (V2.1) or 16 (V2.2) for E2E Depth Tracker
-    depth_in_channels: int = 1                # V2.2 P0-2: stacked depth frames along channel dim (1 or 3)
+    depth_in_channels: int = 1                # Tracker depth channels (1 or 3)
+    generator_depth_in_channels: int = 1       # Generator depth channels, opt-in C=3
     depth_stack_stride: int = 4               # V2.2 P0-2: 50 Hz control steps between stacked depth frames
 
 
@@ -134,16 +143,19 @@ class AsyncPlanner:
         self.worker_ms: list[float] = []
         self.requests = 0
 
-    def request(self, step: int, obs: dict[str, np.ndarray], seed: int | None) -> None:
+    def request(self, step: int, obs: dict[str, np.ndarray], seed: int | None, rtc_kwargs: dict | None = None) -> None:
         if self.pending is not None or self.error:
             raise RuntimeError("Planner already busy or stopped")
         started = time.monotonic()
 
-        def timed_inference(snapshot, request_seed):
-            plan = self.infer_fn(snapshot, request_seed)
+        def timed_inference(snapshot, request_seed, request_rtc_kwargs):
+            if request_rtc_kwargs and getattr(self.infer_fn, "supports_rtc", False):
+                plan = self.infer_fn(snapshot, request_seed, **request_rtc_kwargs)
+            else:
+                plan = self.infer_fn(snapshot, request_seed)
             return plan, time.monotonic() - started
 
-        future = self.pool.submit(timed_inference, {k: v.copy() for k, v in obs.items()}, seed)
+        future = self.pool.submit(timed_inference, {k: v.copy() for k, v in obs.items()}, seed, rtc_kwargs or {})
         self.pending = (step, started, future)
         self.requests += 1
 
@@ -212,8 +224,9 @@ class PolicyRuntime:
         self.history_len = max(1, int(cfg.history_len))
         self.is_e2e_depth = str(cfg.perception_mode).lower() == "e2e_depth"
         self.depth_in_channels = max(1, int(cfg.depth_in_channels))
+        self.generator_depth_in_channels = max(1, int(cfg.generator_depth_in_channels))
         self.depth_stack_stride = max(1, int(cfg.depth_stack_stride))
-        self._depth_ring_len = (self.depth_in_channels - 1) * self.depth_stack_stride + 1
+        self._depth_ring_len = (max(self.depth_in_channels, self.generator_depth_in_channels) - 1) * self.depth_stack_stride + 1
         self._depth_stack_ring = np.zeros((self._depth_ring_len, 58, 87), dtype=np.float32)
         self._depth_stack_seeded = False
 
@@ -226,7 +239,7 @@ class PolicyRuntime:
 
         if self.is_e2e_depth:
             self.gen_obs_buffer: dict[str, np.ndarray] = {
-                "depth_img": np.zeros((1, self.obs_buf_len, 1, 58, 87), dtype=np.float32),
+                "depth_img": np.zeros((1, self.obs_buf_len, self.generator_depth_in_channels, 58, 87), dtype=np.float32),
                 "joint_pos": np.zeros((1, self.obs_buf_len, 29), dtype=np.float32),
                 "project_gravity": np.zeros((1, self.obs_buf_len, 3), dtype=np.float32),
                 "target_obj_pos_b": np.zeros((1, self.obs_buf_len, 3), dtype=np.float32),
@@ -281,6 +294,7 @@ class PolicyRuntime:
         self._pending_async_plan: tuple[int, int, np.ndarray] | None = None
         self.rtc_prev_chunk_bfs: np.ndarray | None = None
         self.rtc_exec_advance_steps: int = 0  # (trigger_step, ready_step, pred_bfs)
+        self.contact_hysteresis_state = np.float32(0.0)
 
     @property
     def effective_rtc_delay_50hz(self) -> int:
@@ -372,7 +386,10 @@ class PolicyRuntime:
         if self.is_e2e_depth:
             if obs.depth_img is None:
                 raise ValueError("`RuntimeObservation.depth_img` is required in `e2e_depth` mode!")
-            frame["depth_img"] = np.asarray(obs.depth_img, dtype=np.float32).reshape(1, 58, 87)
+            if self.generator_depth_in_channels <= 1:
+                frame["depth_img"] = self._depth_stack_ring[-1][None, :, :].copy()
+            else:
+                frame["depth_img"] = self._depth_stack_ring[:: self.depth_stack_stride][: self.generator_depth_in_channels].copy()
         else:
             frame["obj_pos_b"] = np.asarray(obs.gen_obj_pos_b, dtype=np.float32).reshape(3)
             frame["obj_ori_b"] = np.asarray(obs.gen_obj_quat_b, dtype=np.float32).reshape(4)
@@ -402,6 +419,13 @@ class PolicyRuntime:
         pred = np.asarray(pred_bfs_36, dtype=np.float32).reshape(1, -1, 36).copy()
         delta_k = max(0, int(arrival_step - trigger_step))
         delta_k = min(delta_k, pred.shape[1] - 1)
+
+        if bool(self.cfg.contact_hysteresis_enabled) and pred.shape[-1] > 35:
+            state = np.full((pred.shape[0],), self.contact_hysteresis_state, dtype=np.float32)
+            for ti in range(pred.shape[1]):
+                state = apply_contact_hysteresis(pred[:, ti, 35], state, self.cfg.contact_hysteresis_hi, self.cfg.contact_hysteresis_lo)
+                pred[:, ti, 35] = state
+            self.contact_hysteresis_state = np.float32(state[0])
 
         if self.cfg.crossfade_steps > 0:
             if old_tail_override_bfs is not None:
@@ -461,6 +485,7 @@ class PolicyRuntime:
         self._action_delay_seeded = False
         self._ema_action = None
         self._pending_async_plan = None
+        self.contact_hysteresis_state = np.float32(0.0)
         self._seed_depth_stack(init_obs.depth_img)
 
         if initial_fixed_cmd_bfs is not None or self.generator_infer_fn is None:
@@ -852,7 +877,16 @@ class PolicyRuntime:
                             else:
                                 self.rtc_prev_chunk_bfs = None
                                 self.rtc_exec_advance_steps = 0
-                            planner.request(self.step_count, self.gen_obs_buffer, None)
+                            rtc_kwargs = None
+                            if self.cfg.rtc_mode != "off" and self.rtc_prev_chunk_bfs is not None:
+                                rtc_kwargs = {
+                                    "prev_chunk_50hz": self.rtc_prev_chunk_bfs.copy(),
+                                    "exec_advance_50hz": int(self.rtc_exec_advance_steps),
+                                    "rtc_mode": self.cfg.rtc_mode,
+                                    "rtc_delay_50hz": int(self.effective_rtc_delay_50hz),
+                                    "rtc_overlap_steps": int(self.cfg.rtc_overlap_steps),
+                                }
+                            planner.request(self.step_count, self.gen_obs_buffer, None, rtc_kwargs=rtc_kwargs)
                     elif (
                         self._pending_async_plan is None
                         and (self.step_count - self.gen_plan_step) >= self.gen_interval

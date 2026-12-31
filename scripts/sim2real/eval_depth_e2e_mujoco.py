@@ -137,6 +137,9 @@ class DepthE2EMuJoCoHarness:
         self.pelvis_body_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "pelvis")
         self.torso_body_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
         self.obj_body_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "obj")
+        self._orig_obj_mass = float(self.mj_model.body_mass[self.obj_body_id])
+        self._orig_obj_inertia = np.asarray(self.mj_model.body_inertia[self.obj_body_id], dtype=np.float64).copy()
+        self._orig_obj_ipos = np.asarray(self.mj_model.body_ipos[self.obj_body_id], dtype=np.float64).copy()
         self.obj_geom_ids = [
             gid for gid in range(self.mj_model.ngeom) if int(self.mj_model.geom_bodyid[gid]) == self.obj_body_id
         ]
@@ -421,6 +424,10 @@ class DepthE2EMuJoCoHarness:
         box_scale: float = 1.0,
         clutter_positions: Sequence[tuple[float, float, float]] = (),
         action_delay_override: int | None = None,
+        drop_pulse_step: int | None = None,
+        drop_pulse_vel: tuple[float, float, float] = (0.65, 0.0, -0.45),
+        obj_mass_kg: float | None = None,
+        obj_com_offset_m: tuple[float, float, float] | None = None,
     ) -> dict[str, Any]:
         t_wall0 = time.perf_counter()
         torch.manual_seed(seed)
@@ -429,7 +436,14 @@ class DepthE2EMuJoCoHarness:
         if action_delay_override is not None:
             self.rt_cfg.action_delay_steps = int(action_delay_override)
 
-        # Apply optional OOB box scaling & clutter boxes
+        # Apply optional stress payload (scaling inertia proportionally with mass) and OOB box scaling & clutter boxes
+        eff_mass = self._orig_obj_mass if obj_mass_kg is None else float(obj_mass_kg)
+        mass_ratio = eff_mass / max(self._orig_obj_mass, 1e-6)
+        self.mj_model.body_mass[self.obj_body_id] = eff_mass
+        self.mj_model.body_inertia[self.obj_body_id] = self._orig_obj_inertia * mass_ratio
+        self.mj_model.body_ipos[self.obj_body_id] = self._orig_obj_ipos + (
+            np.zeros(3, dtype=np.float64) if obj_com_offset_m is None else np.asarray(obj_com_offset_m, dtype=np.float64)
+        )
         for gid in self.obj_geom_ids:
             self.mj_model.geom_size[gid] = self._orig_obj_geom_sizes[gid] * float(box_scale)
         rest_z_scaled = self.box_rest_z * float(box_scale)
@@ -498,6 +512,7 @@ class DepthE2EMuJoCoHarness:
         min_pelvis_z = 999.0
         max_obj_z_gt = rest_z_scaled
         has_lifted_gt = False
+        drop_detected_gt = False
         snap_settle = 0
         settled_xy_err = float("nan")
         boundary_jumps: list[float] = []
@@ -626,6 +641,10 @@ class DepthE2EMuJoCoHarness:
             )
             self.runtime.advance_after_step(next_obs, raw_a)
 
+            # Optional V3.1 S9 drop pulse, applied in MuJoCo only and never exposed to policy inputs.
+            if drop_pulse_step is not None and loop_idx == int(drop_pulse_step):
+                self.mj_data.qvel[self.obj_dof_adr : self.obj_dof_adr + 3] += np.asarray(drop_pulse_vel, dtype=np.float64)
+
             # Ground-truth scoring ONLY (never fed to policies!)
             pel_z_gt = float(self.mj_data.qpos[self.pelvis_qpos_adr + 2])
             min_pelvis_z = min(min_pelvis_z, pel_z_gt)
@@ -635,6 +654,15 @@ class DepthE2EMuJoCoHarness:
             if max_obj_z_gt > rest_z_scaled + 0.15:
                 has_lifted_gt = True
             xy_err = float(np.linalg.norm(obj_p[:2] - target_pos_arr[:2]))
+            # Only count a mid-carry DROP when box falls near floor FAR from goal (`xy_err > 0.35m`),
+            # never on normal final placement at the goal!
+            if has_lifted_gt and float(obj_p[2]) < rest_z_scaled + 0.06 and xy_err > 0.35:
+                drop_detected_gt = True
+            # If the robot re-lifts the box after a mid-carry drop, clear any earlier drop-floor settle latch
+            # so final post-recovery placement at the goal is accurately scored!
+            if drop_detected_gt and float(obj_p[2]) > rest_z_scaled + 0.18:
+                settled_xy_err = float("nan")
+                snap_settle = 0
             if has_lifted_gt and not np.isfinite(settled_xy_err):
                 if float(obj_p[2]) < rest_z_scaled + 0.03 and obj_v < 0.05:
                     snap_settle += 1
@@ -664,6 +692,10 @@ class DepthE2EMuJoCoHarness:
             "min_pelvis_z_m": round(min_pelvis_z, 4),
             "end_tilt_deg": round(end_tilt_deg, 2),
             "box_scale": float(box_scale),
+            "drop_detected": bool(drop_detected_gt),
+            "recovered_success": bool(drop_detected_gt and np.isfinite(settled_xy_err) and settled_xy_err < 0.24),
+            "obj_mass_kg": float(self.mj_model.body_mass[self.obj_body_id]),
+            "obj_com_offset_m": [float(x) for x in (np.zeros(3) if obj_com_offset_m is None else obj_com_offset_m)],
             "num_clutter_boxes": len(clutter_positions),
             "boundary_replans": len(boundary_jumps),
             "mean_boundary_cmd_jump_rad": round(float(np.mean(boundary_jumps)), 4) if boundary_jumps else 0.0,
@@ -684,6 +716,23 @@ DEFAULT_SCENARIOS: dict[str, dict[str, Any]] = {
     "S6_delay": {"obj_pos_w": (0.75, 0.10, 0.14), "target_pos_w": (1.50, -0.10, 0.14), "action_delay_override": 1},
     "S7_oob_small": {"obj_pos_w": (0.70, 0.0, 0.14), "target_pos_w": (1.45, 0.0, 0.14), "box_scale": 0.88},
     "S7_oob_large": {"obj_pos_w": (0.75, 0.0, 0.14), "target_pos_w": (1.50, 0.0, 0.14), "box_scale": 1.12},
+    "S9_drop_recovery": {
+        "obj_pos_w": (0.78, 0.0, 0.14), "target_pos_w": (1.55, 0.0, 0.14),
+        "drop_pulse_step": 420, "drop_pulse_vel": (0.65, 0.0, -0.45),
+    },
+    "S10_far_goal_extrapolation": {
+        "obj_pos_w": (0.78, 0.0, 0.14), "target_pos_w": (4.00, 0.0, 0.14),
+    },
+    "S11_heavy_payload": {
+        "obj_pos_w": (0.78, 0.0, 0.14), "target_pos_w": (1.55, 0.0, 0.14),
+        "obj_mass_kg": 3.5, "obj_com_offset_m": (0.03, -0.03, 0.03),
+    },
+    "S12_box_size_small": {
+        "obj_pos_w": (0.78, 0.0, 0.12), "target_pos_w": (1.55, 0.0, 0.12), "box_scale": 0.82,
+    },
+    "S12_box_size_large": {
+        "obj_pos_w": (0.78, 0.0, 0.165), "target_pos_w": (1.55, 0.0, 0.165), "box_scale": 1.18,
+    },
     "S8_clutter": {
         "obj_pos_w": (0.75, 0.0, 0.14),
         "target_pos_w": (1.50, 0.0, 0.14),
@@ -710,6 +759,7 @@ def main() -> None:
     p.add_argument("--rtc_guidance_weight", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out_json", type=str, default=None)
+    p.add_argument("--enable_v3_stress_suite", action="store_true", help="Append V3.1 S9-S12 stress scenarios.")
     args = p.parse_args()
 
     harness = DepthE2EMuJoCoHarness(
@@ -727,6 +777,11 @@ def main() -> None:
         rtc_guidance_weight=args.rtc_guidance_weight,
     )
     results: dict[str, Any] = {}
+    if args.enable_v3_stress_suite:
+        for name, cfg in DEFAULT_SCENARIOS.items():
+            if name.startswith("S9_") or name.startswith("S10_") or name.startswith("S11_") or name.startswith("S12_"):
+                if name not in args.scenarios:
+                    args.scenarios.append(name)
     try:
         for sc_name in args.scenarios:
             if sc_name not in DEFAULT_SCENARIOS:

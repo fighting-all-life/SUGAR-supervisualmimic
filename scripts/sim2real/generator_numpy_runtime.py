@@ -46,6 +46,17 @@ def interpolate_1d_align_corners_np(x: np.ndarray, out_steps: int) -> np.ndarray
     return ((1.0 - w1) * x[:, idx0, :] + w1 * x[:, idx1, :]).astype(np.float32)
 
 
+
+def apply_contact_hysteresis(raw_contact: np.ndarray, prev_state: np.ndarray | float, hi: float = 0.60, lo: float = 0.40) -> np.ndarray:
+    """NumPy Schmitt trigger for the discrete contact intent channel."""
+    if hi <= lo:
+        raise ValueError(f"contact hysteresis requires hi>lo, got hi={hi}, lo={lo}")
+    raw = np.nan_to_num(np.asarray(raw_contact, dtype=np.float32), nan=0.0, posinf=1.0, neginf=0.0)
+    raw = np.clip(raw, 0.0, 1.0)
+    prev = np.asarray(prev_state, dtype=np.float32)
+    return np.where(prev >= 0.5, (raw >= float(lo)).astype(np.float32), (raw >= float(hi)).astype(np.float32))
+
+
 def _betas_for_alpha_bar_squaredcos_cap_v2(num_diffusion_timesteps: int, max_beta: float = 0.999) -> np.ndarray:
     """Exact `diffusers` `squaredcos_cap_v2` beta schedule."""
     betas = []
@@ -168,6 +179,7 @@ class NumpyDDIMGeneratorRuntime:
         self.use_depth = bool(data["use_depth"]) if "use_depth" in data.files else False
         self.supports_stand_start = bool(data["supports_stand_start"])
         self.gen_mode = str(data["gen_mode"].item()) if "gen_mode" in data.files else "diffusion"
+        self.gen_depth_in_channels = max(1, int(data["gen_depth_in_channels"])) if "gen_depth_in_channels" in data.files else 1
         self.flow_time_scale = float(data["flow_time_scale"]) if "flow_time_scale" in data.files else 100.0
         self.clip_sample = bool(data["clip_sample"])
         self.clip_sample_range = float(data["clip_sample_range"]) if "clip_sample_range" in data.files else 1.0
@@ -246,6 +258,126 @@ class NumpyDDIMGeneratorRuntime:
             parts.append(self._norm("project_gravity", gen_obs_buffer["project_gravity"][:, ::ds, :]))
 
         return np.concatenate(parts, axis=-1).astype(np.float32)
+
+
+    def _build_prev_chunk_10hz_norm(self, prev_chunk_50hz: np.ndarray, exec_advance_50hz: int) -> np.ndarray:
+        prev = np.asarray(prev_chunk_50hz, dtype=np.float32)
+        B, L50, D = prev.shape
+        adv = max(0, min(int(exec_advance_50hz), L50 - 1))
+        tail50 = prev[:, adv:, :]
+        tail10 = tail50[:, :: self.downsample_rate, :]
+        H = self.action_horizon
+        off = self.n_obs_steps - 1
+        chunk10 = np.zeros((B, H, D), dtype=np.float32)
+        if off > 0:
+            prior = prev[:, max(0, adv - off * self.downsample_rate) : adv : self.downsample_rate, :]
+            chunk10[:, : min(off, prior.shape[1]), :] = prior[:, :off, :]
+        n_copy = min(H - off, tail10.shape[1])
+        if n_copy > 0:
+            chunk10[:, off : off + n_copy, :] = tail10[:, :n_copy, :]
+        if off + n_copy < H:
+            chunk10[:, off + n_copy :, :] = tail10[:, -1:, :]
+        return self._norm("action", chunk10).astype(np.float32)
+
+    @staticmethod
+    def _rtc_mask(horizon: int, action_dim: int, delay_steps: int, overlap_steps: int, prefix_offset: int) -> np.ndarray:
+        d = max(0, int(delay_steps))
+        span = max(0, int(overlap_steps))
+        off = max(0, int(prefix_offset))
+        w = np.zeros((horizon, action_dim), dtype=np.float32)
+        denom = np.e - 1.0
+        for i in range(horizon):
+            rel = i - off
+            if rel < d:
+                val = 1.0
+                w[i, :] = val
+                if 0 <= 35 < action_dim:
+                    w[i, 35] = 1.0
+            elif span > 0 and rel < d + span:
+                c = float(d + span - rel) / float(span)
+                val = c * (math.exp(c) - 1.0) / denom
+                w[i, :] = val
+                if 0 <= 35 < action_dim:
+                    w[i, 35] = 0.0
+        return w[None, :, :]
+
+    def predict_rtc(
+        self,
+        gen_obs_buffer: dict[str, np.ndarray],
+        *,
+        prev_chunk_50hz: np.ndarray | None = None,
+        exec_advance_50hz: int = 20,
+        rtc_mode: str = "inpaint",
+        rtc_delay_50hz: int = 1,
+        rtc_overlap_steps: int = 4,
+        seed: int | None = None,
+        initial_noise: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Flow-Matching RTC equivalent of GeneratorWrapper.predict_rtc."""
+        if prev_chunk_50hz is None or str(rtc_mode).lower() == "off":
+            return self.predict(gen_obs_buffer, seed=seed, initial_noise=initial_noise)
+        if self.gen_mode != "flow_matching":
+            return self.predict(gen_obs_buffer, seed=seed, initial_noise=initial_noise)
+        if str(rtc_mode).lower() not in ("inpaint",):
+            raise ValueError("NumPy RTC currently supports rtc_mode='inpaint' only")
+
+        nobs_flat = self.pack_normalized_obs(gen_obs_buffer)
+        B = nobs_flat.shape[0]
+        if self.use_depth:
+            depth_img = np.asarray(gen_obs_buffer["depth_img"][:, :: self.downsample_rate], dtype=np.float32)
+            cond = self.encode_fn(depth_img, nobs_flat)
+        else:
+            cond = self.encode_fn(nobs_flat)
+
+        if seed is not None:
+            self._rng = np.random.default_rng(int(seed) % (2**32 - 1))
+        trajectory = (
+            np.asarray(initial_noise, dtype=np.float32).copy()
+            if initial_noise is not None
+            else self._rng.standard_normal((B, self.action_horizon, self.action_dim)).astype(np.float32)
+        )
+        target_prev = self._build_prev_chunk_10hz_norm(prev_chunk_50hz, exec_advance_50hz)
+        d50 = max(0, int(rtc_delay_50hz))
+        eff_delay = max(0, int(math.ceil(float(d50) / float(self.downsample_rate))))
+        W = self._rtc_mask(self.action_horizon, self.action_dim, eff_delay, rtc_overlap_steps, self.n_obs_steps - 1)
+        K = max(1, int(self.num_inference_steps))
+        dt = np.float32(1.0 / float(K))
+        clip_r = float(self.clip_sample_range)
+        for k in range(K):
+            t_val = np.float32(float(k) / float(K))
+            rem = max(1.0e-4, 1.0 - float(t_val))
+            t_arr = np.full((B,), np.float32(t_val * self.flow_time_scale), dtype=np.float32)
+            v_pred = np.asarray(self.denoise_step_fn(trajectory, t_arr, cond), dtype=np.float32)
+            x1_hat = trajectory + np.float32(rem) * v_pred
+            if self.clip_sample:
+                x1_hat = np.clip(x1_hat, -clip_r, clip_r)
+            x1_guided = x1_hat + np.minimum(1.0, max(0.0, 1.0)) * W * (target_prev - x1_hat)
+            if self.clip_sample:
+                x1_guided = np.clip(x1_guided, -clip_r, clip_r)
+            trajectory = (trajectory + dt * ((x1_guided - trajectory) / np.float32(rem))).astype(np.float32)
+        if self.clip_sample:
+            trajectory = np.clip(trajectory, -clip_r, clip_r).astype(np.float32)
+        action_full = self._unnorm_action(trajectory)
+        action_slice = action_full[:, self.n_obs_steps - 1 :, :]
+        if self.cmd_env_min is not None and self.cmd_env_max is not None:
+            action_slice = np.clip(action_slice, self.cmd_env_min, self.cmd_env_max).astype(np.float32)
+        out_steps = (action_slice.shape[1] - 1) * self.downsample_rate + 1
+        out50 = interpolate_1d_align_corners_np(action_slice, out_steps)
+        adv = max(0, min(int(exec_advance_50hz), prev_chunk_50hz.shape[1] - 1))
+        tail50 = np.asarray(prev_chunk_50hz, dtype=np.float32)[:, adv:, :]
+        if d50 > 0:
+            n_lock_cont = min(d50 + 1, out50.shape[1], tail50.shape[1])
+            if n_lock_cont > 0:
+                out50[:, :n_lock_cont, :35] = tail50[:, :n_lock_cont, :35]
+                n_lock_c = min(d50, n_lock_cont)
+                if n_lock_c > 0 and out50.shape[-1] > 35:
+                    out50[:, :n_lock_c, 35] = tail50[:, :n_lock_c, 35]
+                stitch_rem = min(2, out50.shape[1] - n_lock_cont, tail50.shape[1] - n_lock_cont)
+                for si in range(stitch_rem):
+                    w_old = float(stitch_rem - si) / float(stitch_rem + 1)
+                    idx = n_lock_cont + si
+                    out50[:, idx, :35] = w_old * tail50[:, idx, :35] + (1.0 - w_old) * out50[:, idx, :35]
+        return out50.astype(np.float32)
 
     def predict(
         self,

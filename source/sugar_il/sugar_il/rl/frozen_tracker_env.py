@@ -84,6 +84,15 @@ def extract_cmd_envelope_from_generator(
     return env_min, env_max
 
 
+def apply_contact_hysteresis(raw_contact: Tensor, prev_state: Tensor, hi: float = 0.60, lo: float = 0.40) -> Tensor:
+    """Apply a Schmitt trigger to contact intent. Defaults are opt-in at callers."""
+    if hi <= lo:
+        raise ValueError(f"contact hysteresis requires hi>lo, got hi={hi}, lo={lo}")
+    raw = torch.nan_to_num(raw_contact, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+    prev = torch.as_tensor(prev_state, device=raw.device, dtype=raw.dtype).clamp(0.0, 1.0) >= 0.5
+    return torch.where(prev, (raw >= float(lo)).to(raw.dtype), (raw >= float(hi)).to(raw.dtype))
+
+
 class HLOAMPPhaseScheduler:
     """Deterministic training-only 5-phase CarryBox FSM with drop-fallback recovery (HLO-AMP Appendix D & E).
 
@@ -143,6 +152,8 @@ class HLOAMPPhaseScheduler:
         pel_z: Tensor,
         fell_any: Tensor,
         rest_obj_z: float,
+        pickup_surface_z: float | None = None,
+        place_surface_z: float | None = None,
     ) -> tuple[Tensor, dict[str, Tensor]]:
         """Advance FSM transitions (including `2 -> 0` drop fallback) and compute normalized `[0, 1]` phase reward."""
         p_prev = self.phase.clone()
@@ -162,12 +173,14 @@ class HLOAMPPhaseScheduler:
         goal_dist_3d = vec_bg_3d.norm(dim=-1)
         e_bg_3d = vec_bg_3d / goal_dist_3d.clamp_min(1e-4).unsqueeze(-1)
 
+        pickup_z = float(rest_obj_z if pickup_surface_z is None else pickup_surface_z)
+        place_z = float(rest_obj_z if place_surface_z is None else place_surface_z)
         obj_speed = obj_vel.norm(dim=-1)
         bilateral_c = contact_frac > 0.20
 
         # Physical transition predicates with hysteresis & anti-farming guards (HLO-AMP Table 8 adapted to G1 CarryBox)
         g_01 = (p_prev == 0) & (approach_dist < 0.65) & (theta_box < 0.48)
-        g_12 = (p_prev == 1) & bilateral_c & (max_obj_z_in_chunk >= float(rest_obj_z) + 0.34)
+        g_12 = (p_prev == 1) & bilateral_c & (max_obj_z_in_chunk >= pickup_z + 0.34)
         # Drop hysteresis: immediate fallback if box fell near floor (`< rest+0.08m`) or dropped low (`< rest+0.16m`)
         # without contact; if box is still held high (`>= rest+0.16m`), require 2 consecutive zero-contact chunks (`0.8s`)
         # so single-chunk contact sensor flicker cannot falsely trigger drop fallback.
@@ -179,17 +192,18 @@ class HLOAMPPhaseScheduler:
             (p_prev == 2)
             & (goal_dist_xy > 0.35)
             & (
-                (obj_pos[:, 2] < float(rest_obj_z) + 0.08)
-                | ((obj_pos[:, 2] < float(rest_obj_z) + 0.16) & (contact_frac < 0.05))
+                (obj_pos[:, 2] < pickup_z + 0.08)
+                | ((obj_pos[:, 2] < pickup_z + 0.16) & (contact_frac < 0.05))
                 | (self.drop_contact_streak >= 2)
             )
         )
         g_23 = (p_prev == 2) & (~g_drop) & (goal_dist_xy < 0.45) & (theta_goal < 0.52)
+        place_tgt_z = target_pos[:, 2] if place_surface_z is None else torch.full_like(target_pos[:, 2], place_z)
         g_done = (
             (p_prev == 3)
             & (~fell_any)
             & (goal_dist_xy < 0.24)
-            & ((obj_pos[:, 2] - target_pos[:, 2]).abs() < 0.065)
+            & ((obj_pos[:, 2] - place_tgt_z).abs() < 0.065)
             & (obj_speed < 0.16)
             & (pel_z > 0.55)
         )
@@ -223,7 +237,7 @@ class HLOAMPPhaseScheduler:
 
         c_f = contact_frac.clamp(0.0, 1.0)
         palm_reach = torch.exp(-((mean_palm_d - 0.16).clamp_min(0.0) ** 2) / (0.25 ** 2))
-        lift_frac = ((obj_pos[:, 2] - float(rest_obj_z)) / 0.52).clamp(0.0, 1.0)
+        lift_frac = ((obj_pos[:, 2] - pickup_z) / 0.52).clamp(0.0, 1.0)
         r1 = 0.5 * (1.0 - c_f) * palm_reach + 0.5 * c_f * (
             0.5 * torch.tanh(3.0 * obj_vel[:, 2]).clamp_min(-0.1) + 0.5 * lift_frac + 0.5
         ).clamp(0.0, 1.0)
@@ -270,6 +284,10 @@ class HLOAMPPhaseScheduler:
 @dataclass
 class FrozenTrackerRLEnvCfg:
     generator_call_interval: int = 20     # 2.5 Hz (0.40 s per high-level step)
+    gen_async_delay_max: int = 0           # V3.1 opt-in random 50Hz delay in [0, max]
+    contact_hysteresis_enabled: bool = False
+    contact_hysteresis_hi: float = 0.60
+    contact_hysteresis_lo: float = 0.40
     cmd_lag_steps: int = 5                # Executed-command lag FIFO (matches PolicyRuntime)
     crossfade_steps: int = 4              # Block-boundary continuous crossfade on [:35]
     max_hl_steps: int = 50                # 50 * 0.40 s = 20.0 s max episode
@@ -340,6 +358,11 @@ class FrozenTrackerRLEnvCfg:
     robot_push_prob: float = 0.0          # Prob per scheduled interval of impulsive robot pelvis push (V3.0 = 0.40)
     robot_push_vel_xy: float = 0.35       # Max planar velocity impulse on robot base (m/s)
     robot_push_interval: tuple[int, int] = (6, 12)  # Every 2.4..4.8 s
+    pickup_surface_z: float | None = None
+    place_surface_z: float | None = None
+    internal_slosh_prob: float = 0.0
+    internal_slosh_vel_xy: float = 0.08
+    internal_slosh_ang_vel: float = 0.60
 
 
 class FrozenTrackerCarryBoxRLEnv:
@@ -449,8 +472,10 @@ class FrozenTrackerCarryBoxRLEnv:
         self.hist_states = torch.zeros((self.num_envs, self.trk_history_len, 84), dtype=torch.float32, device=self.device)
         self.hist_actions = torch.zeros((self.num_envs, self.trk_history_len, 29), dtype=torch.float32, device=self.device)
         self.cmd_exec_hist = torch.zeros((self.num_envs, max(1, int(cfg.cmd_lag_steps)), 36), dtype=torch.float32, device=self.device)
-        self.prev_chunk_tail = torch.zeros((self.num_envs, max(1, int(cfg.crossfade_steps)), 36), dtype=torch.float32, device=self.device)
+        tail_len = max(1, int(cfg.gen_async_delay_max) + int(cfg.crossfade_steps))
+        self.prev_chunk_tail = torch.zeros((self.num_envs, tail_len, 36), dtype=torch.float32, device=self.device)
         self.has_prev_chunk = torch.zeros((self.num_envs,), dtype=torch.bool, device=self.device)
+        self.contact_hysteresis_state = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
         self.last_depth_1ch = torch.full((self.num_envs, 1, 58, 87), 0.5, dtype=torch.float32, device=self.device)
 
         # Action delay buffers (1-step 20ms motor lag DR)
@@ -471,6 +496,7 @@ class FrozenTrackerCarryBoxRLEnv:
         self.disturb_done = torch.zeros((self.num_envs,), dtype=torch.bool, device=self.device)
         self.next_carry_push_step = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)
         self.next_robot_push_step = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)
+        self.next_slosh_step = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)
         self.settle_streak = torch.zeros((self.num_envs,), dtype=torch.long, device=self.device)
 
         # Initial IsaacLab reset
@@ -551,7 +577,7 @@ class FrozenTrackerCarryBoxRLEnv:
         # 2. Random box pose in front workspace (with optional V3.0 Targeted HL RSI: near pre-grasp / post-drop recovery)
         bx = cfg.box_init_x_range[0] + torch.rand(n, device=self.device) * (cfg.box_init_x_range[1] - cfg.box_init_x_range[0])
         by = cfg.box_init_y_range[0] + torch.rand(n, device=self.device) * (cfg.box_init_y_range[1] - cfg.box_init_y_range[0])
-        bz = torch.full((n,), float(cfg.rest_obj_z), device=self.device)
+        bz = torch.full((n,), float(cfg.rest_obj_z if cfg.pickup_surface_z is None else cfg.pickup_surface_z), device=self.device)
         byaw = (torch.rand(n, device=self.device) * 2.0 - 1.0) * math.radians(cfg.box_init_yaw_deg)
         init_phase = torch.zeros((n,), dtype=torch.long, device=self.device)
 
@@ -586,7 +612,7 @@ class FrozenTrackerCarryBoxRLEnv:
         dx = cfg.goal_dx_range[0] + torch.rand(n, device=self.device) * (cfg.goal_dx_range[1] - cfg.goal_dx_range[0])
         tx = bx + dx
         ty = cfg.goal_y_range[0] + torch.rand(n, device=self.device) * (cfg.goal_y_range[1] - cfg.goal_y_range[0])
-        tz = torch.full((n,), float(cfg.rest_obj_z), device=self.device)
+        tz = torch.full((n,), float(cfg.rest_obj_z if cfg.place_surface_z is None else cfg.place_surface_z), device=self.device)
         tyaw = (torch.rand(n, device=self.device) * 2.0 - 1.0) * math.radians(cfg.goal_yaw_deg)
         tquat = axis_angle_to_quat(torch.stack([torch.zeros_like(tyaw), torch.zeros_like(tyaw), tyaw], dim=-1))
         self.target_pos_w[env_ids] = torch.stack([tx, ty, tz], dim=-1)
@@ -619,6 +645,7 @@ class FrozenTrackerCarryBoxRLEnv:
         self.cmd_exec_hist[env_ids] = stand_cmd.unsqueeze(1)
         self.prev_chunk_tail[env_ids] = stand_cmd.unsqueeze(1)
         self.has_prev_chunk[env_ids] = False
+        self.contact_hysteresis_state[env_ids] = stand_cmd[:, 35].clamp(0.0, 1.0)
 
         sub_ctx = self.depth_cam.sample_episode_context(
             n,
@@ -656,6 +683,11 @@ class FrozenTrackerCarryBoxRLEnv:
             self.next_robot_push_step[env_ids] = torch.randint(r_lo, max(r_lo + 1, r_hi + 1), (n,), device=self.device)
         else:
             self.next_robot_push_step[env_ids] = -1
+        if float(cfg.internal_slosh_prob) > 0.0:
+            s_lo, s_hi = int(cfg.carry_push_interval[0]), int(cfg.carry_push_interval[1])
+            self.next_slosh_step[env_ids] = torch.randint(s_lo, max(s_lo + 1, s_hi + 1), (n,), device=self.device)
+        else:
+            self.next_slosh_step[env_ids] = -1
 
         # Initial progress distances
         obj_xy = s_now[env_ids, 71:73]
@@ -742,6 +774,24 @@ class FrozenTrackerCarryBoxRLEnv:
                     self.obj.write_root_velocity_to_sim(o_vel, env_ids=f_ids)
 
         # 2. Periodic robot base planar velocity impulse (trains balance & safe-turn step recovery)
+        if float(cfg.internal_slosh_prob) > 0.0:
+            in_carry_s = (self.phase_fsm.phase == 2) if self.phase_fsm is not None else self.has_lifted
+            due_s = (self.next_slosh_step >= 0) & (self.hl_step >= self.next_slosh_step) & in_carry_s
+            if bool(due_s.any().item()):
+                due_ids = torch.nonzero(due_s, as_tuple=False).squeeze(-1)
+                s_lo, s_hi = int(cfg.carry_push_interval[0]), int(cfg.carry_push_interval[1])
+                self.next_slosh_step[due_ids] = self.hl_step[due_ids] + torch.randint(
+                    s_lo, max(s_lo + 1, s_hi + 1), (due_ids.numel(),), device=self.device
+                )
+                fire_m = torch.rand(due_ids.numel(), device=self.device) < float(cfg.internal_slosh_prob)
+                if bool(fire_m.any().item()):
+                    f_ids = due_ids[fire_m]
+                    m = int(f_ids.numel())
+                    o_vel = torch.cat([s_now[f_ids, 78:81], s_now[f_ids, 81:84]], dim=-1).clone()
+                    o_vel[:, 0:2] += (torch.rand((m, 2), device=self.device) * 2.0 - 1.0) * float(cfg.internal_slosh_vel_xy)
+                    o_vel[:, 3:6] += (torch.rand((m, 3), device=self.device) * 2.0 - 1.0) * float(cfg.internal_slosh_ang_vel)
+                    self.obj.write_root_velocity_to_sim(o_vel, env_ids=f_ids)
+
         if float(cfg.robot_push_prob) > 0.0:
             due_r = (self.next_robot_push_step >= 0) & (self.hl_step >= self.next_robot_push_step)
             if bool(due_r.any().item()):
@@ -903,18 +953,43 @@ class FrozenTrackerCarryBoxRLEnv:
         last_exec = self.cmd_exec_hist[:, -1, :]
         chunk_jump = (chunk_50[:, 0, :35] - last_exec[:, :35]).pow(2).mean(dim=-1)
 
-        # Apply PolicyRuntime-identical 4-step smooth crossfade on continuous dims [:35]
-        cf = min(int(cfg.crossfade_steps), chunk_50.shape[1], self.prev_chunk_tail.shape[1])
-        if cf > 0 and bool(self.has_prev_chunk.any().item()):
-            alpha = torch.linspace(1.0 / (cf + 1), cf / (cf + 1), cf, device=self.device).view(1, cf, 1)
-            mask_cf = self.has_prev_chunk.view(-1, 1, 1)
-            blended = (1.0 - alpha) * self.prev_chunk_tail[:, :cf, :35] + alpha * chunk_50[:, :cf, :35]
-            chunk_50[:, :cf, :35] = torch.where(mask_cf, blended, chunk_50[:, :cf, :35])
+        # V3.1 opt-in asynchronous inference delay. Each environment holds its own old tail.
+        max_delay = max(0, int(cfg.gen_async_delay_max))
+        delay_steps = torch.zeros((self.num_envs,), dtype=torch.long, device=self.device)
+        if max_delay > 0 and bool(self.has_prev_chunk.any().item()):
+            sampled = torch.randint(0, max_delay + 1, (self.num_envs,), device=self.device)
+            delay_steps = torch.where(self.has_prev_chunk, sampled, delay_steps)
+            for d in range(1, max_delay + 1):
+                mask = self.has_prev_chunk & (delay_steps >= d)
+                if bool(mask.any().item()) and d <= chunk_50.shape[1] and d <= self.prev_chunk_tail.shape[1]:
+                    chunk_50[mask, :d, :] = self.prev_chunk_tail[mask, :d, :]
 
-        # Save remaining tail `[K_low : K_low + cf]` for next chunk's crossfade
-        if cf > 0 and chunk_50.shape[1] >= K_low + cf:
-            self.prev_chunk_tail = chunk_50[:, K_low : K_low + cf, :].clone()
-            self.has_prev_chunk.fill_(True)
+        cf_base = max(0, int(cfg.crossfade_steps))
+        for d in range(max_delay + 1):
+            mask = self.has_prev_chunk & (delay_steps == d)
+            cf = min(cf_base, chunk_50.shape[1] - d, self.prev_chunk_tail.shape[1] - d)
+            if cf > 0 and bool(mask.any().item()):
+                alpha = torch.linspace(1.0 / (cf + 1), cf / (cf + 1), cf, device=self.device).view(1, cf, 1)
+                blended = (1.0 - alpha) * self.prev_chunk_tail[mask, d : d + cf, :35] + alpha * chunk_50[mask, d : d + cf, :35]
+                chunk_50[mask, d : d + cf, :35] = blended
+
+        if bool(cfg.contact_hysteresis_enabled) and chunk_50.shape[-1] > 35:
+            state = self.contact_hysteresis_state.clone()
+            for ti in range(chunk_50.shape[1]):
+                state = apply_contact_hysteresis(
+                    chunk_50[:, ti, 35], state, float(cfg.contact_hysteresis_hi), float(cfg.contact_hysteresis_lo)
+                )
+                chunk_50[:, ti, 35] = state
+            self.contact_hysteresis_state.copy_(state)
+
+        tail_len = self.prev_chunk_tail.shape[1]
+        tail_src = chunk_50[:, K_low:, :]
+        if tail_src.shape[1] == 0:
+            tail_src = chunk_50[:, -1:, :]
+        if tail_src.shape[1] < tail_len:
+            tail_src = torch.cat([tail_src, tail_src[:, -1:, :].expand(-1, tail_len - tail_src.shape[1], -1)], dim=1)
+        self.prev_chunk_tail.copy_(tail_src[:, :tail_len, :])
+        self.has_prev_chunk.fill_(True)
 
         # Active mid-approach box disturbance + V3.0 periodic carry/robot impulsive pushes
         s_start = self._read_joint_state()
@@ -1093,6 +1168,8 @@ class FrozenTrackerCarryBoxRLEnv:
                 pel_z=pel_z_end,
                 fell_any=fell_any,
                 rest_obj_z=float(cfg.rest_obj_z),
+                pickup_surface_z=cfg.pickup_surface_z,
+                place_surface_z=cfg.place_surface_z,
             )
             success = ev["g_done"]
             recovered_success = ev["recovered_done"]

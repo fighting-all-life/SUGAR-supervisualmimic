@@ -15,10 +15,13 @@ STAGE="${1:-full}"
 GPU_ID="${2:-7}"
 
 WS_ROOT="/home/airsea/users/zhangxingming/sugar-supervisualmimic"
-FUSION_DIR="${WS_ROOT}/fusion"
+SCRIPT_FUSION_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+FUSION_DIR="${FUSION_DIR:-${SCRIPT_FUSION_DIR}}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-8}"
 source "${WS_ROOT}/env.sh" "${GPU_ID}"
+export FUSION_ROOT="${FUSION_DIR}"
+export PYTHONPATH="${FUSION_DIR}:${FUSION_DIR}/source/sugar_rl:${FUSION_DIR}/source/sugar_il"
 cd "${FUSION_DIR}"
 
 OUT_ROOT="${OUT_ROOT:-outputs/CarryBox_svm_v30_hlo_passage_195d}"
@@ -45,6 +48,10 @@ DEPTH_BOX_SIZE_RAND="${DEPTH_BOX_SIZE_RAND:-0.25}"
 ROBOT_SIM2REAL_DR="${ROBOT_SIM2REAL_DR:-1}"
 RTC_MODE="${RTC_MODE:-inpaint}"
 GEN_ASYNC_DELAY="${GEN_ASYNC_DELAY:-1}"
+GEN_ASYNC_DELAY_MAX="${GEN_ASYNC_DELAY_MAX:-2}"
+CONTACT_HYSTERESIS="${CONTACT_HYSTERESIS:-1}"
+INTERNAL_SLOSH_PROB="${INTERNAL_SLOSH_PROB:-0.20}"
+ENABLE_V3_STRESS_SUITE="${ENABLE_V3_STRESS_SUITE:-1}"
 PYTHON_BIN="${PYTHON_BIN:-${WS_ROOT}/bin/zxm_svm_v30_hlo}"
 
 check_tracker_meta() {
@@ -137,11 +144,14 @@ run_c2() {
   if [[ "${ROBOT_SIM2REAL_DR}" == "1" ]]; then
     dr_args+=(--robot_sim2real_dr)
   fi
+  if [[ "${CONTACT_HYSTERESIS}" == "1" ]]; then
+    dr_args+=(--contact_hysteresis)
+  fi
   echo "================================================================"
-  echo "[V3.0 Step C2] PASSAGE x HLO-AMP Closed-Loop ReinFlow PPO (GPU ${GPU_ID})"
+  echo "[V3.1 Step C2] PASSAGE x HLO-AMP Closed-Loop ReinFlow PPO (GPU ${GPU_ID})"
   echo "  frozen_tracker=${TRACKER_CKPT}"
   echo "  c1_prior=${c1_ckpt} -> ${GEN_C2_DIR}"
-  echo "  HLO-AMP: 5-phase drop-fallback | envelope-clip | goal-clip=2.2m | hl_rsi=0.30 | push(box=0.50,rob=0.40) | mass=${OBJ_MASS_RANGE}kg | size=+-${DEPTH_BOX_SIZE_RAND}"
+  echo "  V3.1 HLO-AMP: 5-phase drop-fallback | envelope-clip | goal-clip=2.2m | hl_rsi=0.30 | async_delay=0..${GEN_ASYNC_DELAY_MAX} | hyst=${CONTACT_HYSTERESIS} | slosh=${INTERNAL_SLOSH_PROB} | push(box=0.50,rob=0.40) | mass=${OBJ_MASS_RANGE}kg | size=+-${DEPTH_BOX_SIZE_RAND}"
   echo "================================================================"
   mkdir -p "${GEN_C2_DIR}"
   "${PYTHON_BIN}" -u scripts/sugar_il/train_generator_rl.py \
@@ -168,6 +178,8 @@ run_c2() {
     --robot_push_vel 0.35 \
     --pickup_timeout_steps 32 \
     --w_leg_corridor_pen 0.25 \
+    --gen_async_delay_max "${GEN_ASYNC_DELAY_MAX}" \
+    --internal_slosh_prob "${INTERNAL_SLOSH_PROB}" \
     --obj_mass_range "${OBJ_MASS_RANGE}" \
     --obj_com_range "${OBJ_COM_RANGE}" \
     --depth_box_size_rand "${DEPTH_BOX_SIZE_RAND}" \
@@ -180,6 +192,10 @@ run_eval() {
   echo "================================================================"
   echo "[V3.0 Step D1] 500Hz MuJoCo E2E Depth + 4-Step Flow RTC Eval"
   echo "================================================================"
+  local stress_args=()
+  if [[ "${ENABLE_V3_STRESS_SUITE}" == "1" ]]; then
+    stress_args+=(--enable_v3_stress_suite)
+  fi
   export MUJOCO_GL=egl
   "${PYTHON_BIN}" -u scripts/sim2real/eval_depth_e2e_mujoco.py \
     --tracker_ckpt "${TRACKER_CKPT}" \
@@ -192,6 +208,7 @@ run_eval() {
     --rtc_mode "${RTC_MODE}" \
     --rtc_overlap_steps 4 \
     --rtc_guidance_weight 1.0 \
+    "${stress_args[@]}" \
     --out_json "${EVAL_JSON}"
 }
 

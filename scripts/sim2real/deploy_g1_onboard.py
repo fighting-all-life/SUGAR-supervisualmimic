@@ -709,6 +709,10 @@ def build_inference_backends(
     enable_generator: bool,
     soft_limit_factor: float = 0.90,
     perception_mode: str = "legacy_pose",
+    enable_flow_rtc: bool = False,
+    rtc_mode: str = "inpaint",
+    rtc_delay_50hz: int = 1,
+    rtc_overlap_steps: int = 4,
 ):
     is_e2e_depth = str(perception_mode).lower() == "e2e_depth"
     meta_path = export_dir / "tracker_meta.json"
@@ -811,6 +815,24 @@ def build_inference_backends(
 
     gen_fn = None
     supports_stand = False
+
+    def _wrap_numpy_runtime(runtime):
+        def _gen(buf, sd, **kwargs):
+            if enable_flow_rtc and kwargs.get("prev_chunk_50hz") is not None and runtime.gen_mode == "flow_matching":
+                return runtime.predict_rtc(
+                    buf,
+                    prev_chunk_50hz=kwargs["prev_chunk_50hz"],
+                    exec_advance_50hz=int(kwargs.get("exec_advance_50hz", 20)),
+                    rtc_mode=str(kwargs.get("rtc_mode", rtc_mode)),
+                    rtc_delay_50hz=int(kwargs.get("rtc_delay_50hz", rtc_delay_50hz)),
+                    rtc_overlap_steps=int(kwargs.get("rtc_overlap_steps", rtc_overlap_steps)),
+                    seed=sd,
+                )
+            return runtime.predict(buf, seed=sd)
+
+        _gen.supports_rtc = bool(enable_flow_rtc)
+        _gen.depth_in_channels = int(getattr(runtime, "gen_depth_in_channels", 1))
+        return _gen
     if enable_generator:
         enc_stem = "depth_gen_obs_encoder" if is_e2e_depth else "generator_obs_encoder"
         norm_npz = export_dir / "generator_norm_cfg.npz"
@@ -834,13 +856,13 @@ def build_inference_backends(
                 denoise_step_fn=lambda s, t, c: trt_den.run({"sample": s, "timestep": t, "cond": c})["eps_pred"],
             )
             supports_stand = np_gen.supports_stand_start
-            gen_fn = lambda buf, sd: np_gen.predict(buf, seed=sd)
+            gen_fn = _wrap_numpy_runtime(np_gen)
         elif norm_npz.is_file() and enc_onnx.is_file() and den_onnx.is_file():
             try:
                 ort_enc, ort_den = _load_onnxruntime_generator_fns(enc_onnx, den_onnx, use_depth=is_e2e_depth)
                 np_gen = NumpyDDIMGeneratorRuntime(norm_npz, encode_fn=ort_enc, denoise_step_fn=ort_den)
                 supports_stand = np_gen.supports_stand_start
-                gen_fn = lambda buf, sd: np_gen.predict(buf, seed=sd)
+                gen_fn = _wrap_numpy_runtime(np_gen)
             except ImportError:
                 gen_fn = None
 
@@ -869,7 +891,7 @@ def build_inference_backends(
                 ).detach().cpu().numpy(),
             )
             supports_stand = np_gen.supports_stand_start
-            gen_fn = lambda buf, sd: np_gen.predict(buf, seed=sd)
+            gen_fn = _wrap_numpy_runtime(np_gen)
 
         if gen_fn is None:
             if generator_ckpt is not None:
@@ -886,6 +908,7 @@ def build_inference_backends(
                     return gw.predict(g_obs).detach().cpu().numpy()
 
                 gen_fn = _pt_gen
+                gen_fn.depth_in_channels = int(getattr(gw, "depth_in_channels", 1))
             else:
                 raise FileNotFoundError(
                     "Autonomous Level 4 requires TRT 8.5 `.engine` (or `.onnx` + onnxruntime) in `--export_dir` or `--generator_ckpt`."
@@ -912,7 +935,8 @@ def build_inference_backends(
             "last_command": np.zeros((1, 1, 36), dtype=np.float32),
         }
         if is_e2e_depth:
-            dummy_gen_buf["depth_img"] = np.zeros((1, 1, 1, 58, 87), dtype=np.float32)
+            gen_depth_c = int(getattr(gen_fn, "depth_in_channels", 1))
+            dummy_gen_buf["depth_img"] = np.zeros((1, 1, gen_depth_c, 58, 87), dtype=np.float32)
         else:
             dummy_gen_buf["obj_pos_b"] = np.zeros((1, 1, 3), dtype=np.float32)
             dummy_gen_buf["obj_ori_b"] = np.array([[[1.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
@@ -967,6 +991,11 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--log_out", type=str, default=str(_FUSION_ROOT / "sim2real" / "logs" / "onboard_run.npz"))
     p.add_argument("--check_ground_calib", action="store_true", help="Run zero-tool ground RANSAC vs FK extrinsic check & exit.")
     p.add_argument("--dry_run", action="store_true", help="Run offline loop verification without physical hardware.")
+    p.add_argument("--enable_flow_rtc", action="store_true", help="Opt-in NumPy Flow-Matching RTC for async generator planning.")
+    p.add_argument("--rtc_mode", choices=["inpaint"], default="inpaint")
+    p.add_argument("--rtc_delay_50hz", type=int, default=1)
+    p.add_argument("--rtc_overlap_steps", type=int, default=4)
+    p.add_argument("--enable_contact_hysteresis", action="store_true")
     return p.parse_args()
 
 
@@ -1060,6 +1089,10 @@ def main() -> None:
         enable_generator=enable_gen,
         soft_limit_factor=soft_limit_factor,
         perception_mode=args.perception_mode,
+        enable_flow_rtc=bool(args.enable_flow_rtc),
+        rtc_mode=str(args.rtc_mode),
+        rtc_delay_50hz=max(0, int(args.rtc_delay_50hz)),
+        rtc_overlap_steps=max(0, int(args.rtc_overlap_steps)),
     )
     history_len = int(meta.get("history_len", 10 if is_e2e_depth else 5))
     depth_shape_meta = meta.get("depth_shape", [1, 58, 87])
@@ -1148,7 +1181,12 @@ def main() -> None:
         perception_mode=args.perception_mode,
         history_len=history_len,
         depth_in_channels=depth_in_channels,
+        generator_depth_in_channels=int(getattr(gen_fn, "depth_in_channels", 1)) if gen_fn is not None else 1,
         depth_stack_stride=depth_stack_stride,
+        rtc_mode=(str(args.rtc_mode) if args.enable_flow_rtc else "off"),
+        rtc_delay_50hz=(max(0, int(args.rtc_delay_50hz)) if args.enable_flow_rtc else -1),
+        rtc_overlap_steps=max(0, int(args.rtc_overlap_steps)),
+        contact_hysteresis_enabled=bool(args.enable_contact_hysteresis),
     )
     runtime = PolicyRuntime(
         rt_cfg,

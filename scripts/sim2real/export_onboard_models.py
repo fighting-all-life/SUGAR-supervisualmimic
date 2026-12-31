@@ -19,6 +19,7 @@ import copy
 import json
 from pathlib import Path
 import sys
+import subprocess
 from typing import Any
 
 import numpy as np
@@ -254,6 +255,7 @@ def export_onboard_bundle(
         "use_target": np.bool_(gen_wrap.use_target),
         "use_proprio": np.bool_(gen_wrap.use_proprio),
         "use_depth": np.bool_(gen_use_depth),
+        "gen_depth_in_channels": np.int64(max(1, int(getattr(gen_wrap, "depth_in_channels", getattr(pol.obs_encoder, "depth_in_channels", 1))))),
         "supports_stand_start": np.bool_(getattr(gen_wrap.cfg, "supports_stand_start", False)),
         "obs_goal_clip_m": np.float32(v3_obs_goal_clip_m),
         "has_cmd_envelope": np.bool_(v3_has_env),
@@ -303,7 +305,7 @@ def export_onboard_bundle(
         flat_dim = (36 if gen_wrap.use_last_action else 32) + (9 if gen_wrap.use_target else 0) + (
             32 if (gen_wrap.use_last_action and gen_wrap.use_proprio) else 0
         )
-        dummy_depth = torch.zeros(1, int(gen_wrap.n_obs_steps), 1, 58, 87, dtype=torch.float32)
+        dummy_depth = torch.zeros(1, int(gen_wrap.n_obs_steps), int(getattr(gen_wrap, 'depth_in_channels', 1)), 58, 87, dtype=torch.float32)
         dummy_nobs = torch.randn(1, int(gen_wrap.n_obs_steps), flat_dim, dtype=torch.float32)
         enc_dummy_inputs: tuple[Tensor, ...] = (dummy_depth, dummy_nobs)
         enc_input_names = ["depth_img", "nobs_flat"]
@@ -408,12 +410,53 @@ def export_onboard_bundle(
     ]
     trt_sh.write_text("\n".join(trt_lines), encoding="utf-8")
 
+    try:
+        git_commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=str(_FUSION_ROOT), text=True
+        ).strip()
+        git_dirty = bool(subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=str(_FUSION_ROOT), text=True
+        ).strip())
+    except Exception:
+        git_commit, git_dirty = "unknown", True
+    box_size = [0.34, 0.30, 0.28]
+    box_spec = _FUSION_ROOT / "data" / "CarryBoxUnified_V23_SafeTurn" / "box_spec.json"
+    if box_spec.is_file():
+        try:
+            box_size = json.loads(box_spec.read_text(encoding="utf-8")).get("size_m", box_size)
+        except Exception:
+            pass
+    manifest = {
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "tracker_meta": {
+            "history_len": trk_meta.get("history_len"),
+            "depth_in_channels": trk_meta.get("depth_in_channels", 1),
+            "policy_arch": trk_meta.get("policy_arch"),
+        },
+        "generator_meta": {
+            "gen_mode": gen_mode,
+            "num_inference_steps": int(pol.num_inference_steps),
+            "depth_in_channels": int(getattr(gen_wrap, "depth_in_channels", 1)),
+            "v3_interface": {
+                "obs_goal_clip_m": v3_obs_goal_clip_m,
+                "has_cmd_envelope": v3_has_env,
+                "cmd_env_min": npz_dict["cmd_env_min"].tolist() if v3_has_env else None,
+                "cmd_env_max": npz_dict["cmd_env_max"].tolist() if v3_has_env else None,
+            },
+        },
+        "box_spec_size_m": [float(x) for x in box_size],
+    }
+    manifest_path = out_p / "bundle_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
     return {
         "out_dir": str(out_p),
         "tracker_export": trk_report,
         "tracker_meta_json": str(meta_json_path),
         "generator_norm_npz": str(norm_npz_path),
         "v3_interface_json": str(v3_json_path) if v3_json_path is not None else None,
+        "bundle_manifest_json": str(manifest_path),
         "generator_onnx_exported": has_onnx,
         "onnx_graph_checked": onnx_checked,
         "generator_encoder_onnx": str(enc_onnx_p) if has_onnx else str(enc_jit_p),
@@ -456,7 +499,8 @@ def verify_generator_numpy_parity(
         "last_command": rng.uniform(-0.3, 0.3, size=(1, obs_buf_len, 36)).astype(np.float32),
     }
     if gen_use_depth:
-        raw_buf["depth_img"] = rng.uniform(-0.5, 0.5, size=(1, obs_buf_len, 1, 58, 87)).astype(np.float32)
+        c_img = max(1, int(getattr(gen_wrap, "depth_in_channels", getattr(gen_wrap.policy.obs_encoder, "depth_in_channels", 1))))
+        raw_buf["depth_img"] = rng.uniform(-0.5, 0.5, size=(1, obs_buf_len, c_img, 58, 87)).astype(np.float32)
     else:
         raw_buf["obj_pos_b"] = rng.uniform(-0.4, 0.8, size=(1, obs_buf_len, 3)).astype(np.float32)
         raw_buf["obj_ori_b"] = _rand_quat((1, obs_buf_len, 4))

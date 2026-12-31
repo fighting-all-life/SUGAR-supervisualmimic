@@ -119,12 +119,12 @@ def subtract_frame_transforms_np(t01: np.ndarray, q01: np.ndarray, t02: np.ndarr
     return t12, q12
 
 
-def collect_npz_files(input_dir: str) -> list[str]:
-    """Collect all NPZ files from input directory."""
+def collect_npz_files(input_dir: str, *, allow_recursive: bool = False) -> list[str]:
+    """Collect all NPZ files from input directory (non-recursive by default to prevent cross-run mix-ins)."""
     pattern = os.path.join(input_dir, "*.npz")
     files = sorted(glob.glob(pattern))
 
-    if len(files) == 0:
+    if len(files) == 0 and allow_recursive:
         pattern = os.path.join(input_dir, "**", "*.npz")
         files = sorted(glob.glob(pattern, recursive=True))
 
@@ -565,15 +565,21 @@ def main() -> None:
         default="0.34,0.30,0.28",
         help="Nominal box XYZ dimensions in metres stored as `box_size` in Zarr for online depth synthesis.",
     )
+    parser.add_argument(
+        "--allow_recursive",
+        action="store_true",
+        help="Explicitly allow recursive subdirectory `.npz` search when top-level directories are empty.",
+    )
     args = parser.parse_args()
     box_size_xyz = tuple(float(x) for x in args.box_size.split(","))
     assert len(box_size_xyz) == 3, f"Expected 3 floats for --box_size, got {args.box_size}"
 
-    npz_file_paths = collect_npz_files(f"{args.data_dir}/raw_npz/trajectory_complete")
+    rec = bool(args.allow_recursive)
+    npz_file_paths = collect_npz_files(f"{args.data_dir}/raw_npz/trajectory_complete", allow_recursive=rec)
     if not npz_file_paths:
-        npz_file_paths = collect_npz_files(f"{args.data_dir}/trajectory_complete")
+        npz_file_paths = collect_npz_files(f"{args.data_dir}/trajectory_complete", allow_recursive=rec)
     if not npz_file_paths:
-        npz_file_paths = collect_npz_files(args.data_dir)
+        npz_file_paths = collect_npz_files(args.data_dir, allow_recursive=rec)
     if not npz_file_paths:
         raise SystemExit(
             f"No complete tracker rollouts under {args.data_dir}/raw_npz/trajectory_complete "

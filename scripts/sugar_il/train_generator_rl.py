@@ -68,6 +68,13 @@ parser.add_argument("--carry_push_vel", type=float, default=0.30)
 parser.add_argument("--robot_push_prob", type=float, default=0.0)
 parser.add_argument("--robot_push_vel", type=float, default=0.35)
 parser.add_argument("--pickup_timeout_steps", type=int, default=32)
+parser.add_argument("--gen_async_delay_max", type=int, default=0, help="V3.1 opt-in random 50Hz async delay upper bound.")
+parser.add_argument("--contact_hysteresis", action="store_true", default=False)
+parser.add_argument("--contact_hysteresis_hi", type=float, default=0.60)
+parser.add_argument("--contact_hysteresis_lo", type=float, default=0.40)
+parser.add_argument("--pickup_surface_z", type=float, default=None)
+parser.add_argument("--place_surface_z", type=float, default=None)
+parser.add_argument("--internal_slosh_prob", type=float, default=0.0)
 
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -224,6 +231,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         robot_push_prob=max(0.0, min(1.0, float(args_cli.robot_push_prob))),
         robot_push_vel_xy=max(0.0, float(args_cli.robot_push_vel)),
         pickup_timeout_steps=max(0, int(args_cli.pickup_timeout_steps)),
+        gen_async_delay_max=max(0, int(args_cli.gen_async_delay_max)),
+        contact_hysteresis_enabled=bool(args_cli.contact_hysteresis),
+        contact_hysteresis_hi=float(args_cli.contact_hysteresis_hi),
+        contact_hysteresis_lo=float(args_cli.contact_hysteresis_lo),
+        pickup_surface_z=args_cli.pickup_surface_z,
+        place_surface_z=args_cli.place_surface_z,
+        internal_slosh_prob=max(0.0, min(1.0, float(args_cli.internal_slosh_prob))),
+
     )
     rl_env = FrozenTrackerCarryBoxRLEnv(
         isaac_env, frozen_tracker, rl_env_cfg, cmd_env_min=cmd_env_min, cmd_env_max=cmd_env_max
