@@ -103,7 +103,9 @@ class HLOAMPPhaseScheduler:
         self.num_envs = int(num_envs)
         self.device = torch.device(device)
         self.phase = torch.zeros((self.num_envs,), dtype=torch.long, device=self.device)
+        self.max_phase_reached = torch.zeros((self.num_envs,), dtype=torch.long, device=self.device)
         self.phase_steps = torch.zeros((self.num_envs,), dtype=torch.long, device=self.device)
+        self.drop_contact_streak = torch.zeros((self.num_envs,), dtype=torch.long, device=self.device)
         self.had_drop = torch.zeros((self.num_envs,), dtype=torch.bool, device=self.device)
         self.drop_count = torch.zeros((self.num_envs,), dtype=torch.long, device=self.device)
 
@@ -111,10 +113,14 @@ class HLOAMPPhaseScheduler:
         if env_ids.numel() == 0:
             return
         if init_phase is not None:
-            self.phase[env_ids] = init_phase.to(device=self.device, dtype=torch.long)
+            p0 = init_phase.to(device=self.device, dtype=torch.long)
+            self.phase[env_ids] = p0
+            self.max_phase_reached[env_ids] = p0
         else:
             self.phase[env_ids] = 0
+            self.max_phase_reached[env_ids] = 0
         self.phase_steps[env_ids] = 0
+        self.drop_contact_streak[env_ids] = 0
         self.had_drop[env_ids] = False
         self.drop_count[env_ids] = 0
 
@@ -159,13 +165,24 @@ class HLOAMPPhaseScheduler:
         obj_speed = obj_vel.norm(dim=-1)
         bilateral_c = contact_frac > 0.20
 
-        # Physical transition predicates (HLO-AMP Table 8 adapted to G1 CarryBox)
+        # Physical transition predicates with hysteresis & anti-farming guards (HLO-AMP Table 8 adapted to G1 CarryBox)
         g_01 = (p_prev == 0) & (approach_dist < 0.65) & (theta_box < 0.48)
         g_12 = (p_prev == 1) & bilateral_c & (max_obj_z_in_chunk >= float(rest_obj_z) + 0.34)
+        # Drop hysteresis: immediate fallback if box fell near floor (`< rest+0.08m`) or dropped low (`< rest+0.16m`)
+        # without contact; if box is still held high (`>= rest+0.16m`), require 2 consecutive zero-contact chunks (`0.8s`)
+        # so single-chunk contact sensor flicker cannot falsely trigger drop fallback.
+        low_contact_carry = (p_prev == 2) & (contact_frac < 0.05) & (goal_dist_xy > 0.35)
+        self.drop_contact_streak = torch.where(
+            low_contact_carry, self.drop_contact_streak + 1, torch.zeros_like(self.drop_contact_streak)
+        )
         g_drop = (
             (p_prev == 2)
-            & ((obj_pos[:, 2] < float(rest_obj_z) + 0.09) | (contact_frac < 0.05))
             & (goal_dist_xy > 0.35)
+            & (
+                (obj_pos[:, 2] < float(rest_obj_z) + 0.08)
+                | ((obj_pos[:, 2] < float(rest_obj_z) + 0.16) & (contact_frac < 0.05))
+                | (self.drop_contact_streak >= 2)
+            )
         )
         g_23 = (p_prev == 2) & (~g_drop) & (goal_dist_xy < 0.45) & (theta_goal < 0.52)
         g_done = (
@@ -177,6 +194,11 @@ class HLOAMPPhaseScheduler:
             & (pel_z > 0.55)
         )
 
+        # One-shot milestone flags prevent infinite drop->re-lift reward farming (`+transition` only paid FIRST time!)
+        first_01 = g_01 & (self.max_phase_reached < 1)
+        first_12 = g_12 & (self.max_phase_reached < 2)
+        first_23 = g_23 & (self.max_phase_reached < 3)
+
         p_next = p_prev.clone()
         p_next = torch.where(g_01, torch.ones_like(p_next), p_next)
         p_next = torch.where(g_12, torch.full_like(p_next, 2), p_next)
@@ -186,7 +208,9 @@ class HLOAMPPhaseScheduler:
 
         changed = p_next != p_prev
         self.phase = p_next
+        self.max_phase_reached = torch.maximum(self.max_phase_reached, p_next)
         self.phase_steps = torch.where(changed, torch.zeros_like(self.phase_steps), self.phase_steps + 1)
+        self.drop_contact_streak = torch.where(g_drop, torch.zeros_like(self.drop_contact_streak), self.drop_contact_streak)
         self.had_drop |= g_drop
         self.drop_count += g_drop.long()
 
@@ -235,7 +259,10 @@ class HLOAMPPhaseScheduler:
             "g_drop": g_drop,
             "g_23": g_23,
             "g_done": g_done,
-            "recovered_done": g_done & self.had_drop,
+            "first_01": first_01,
+            "first_12": first_12,
+            "first_23": first_23,
+            "recovered_done": g_done & self.had_drop & (self.drop_count <= 2),
         }
         return r_phase, events
 
@@ -294,7 +321,8 @@ class FrozenTrackerRLEnvCfg:
     reward_mode: str = "legacy"           # "legacy" (144-D priv) | "hlo_amp_v3" (5-phase drop-fallback FSM + 149-D priv)
     w_phase_task: float = 4.0             # HLO-AMP normalized [0,1] per-phase task reward weight
     w_phase_transition: float = 1.5       # Milestone bonus on 0->1, 1->2, 2->3 forward progress
-    w_drop_recovery_bonus: float = 3.0    # Extra bonus when completing placement AFTER a mid-carry drop!
+    w_drop_recovery_bonus: float = 3.0    # Extra bonus when completing placement AFTER a mid-carry drop (max 2 drops)!
+    max_drop_count: int = 3               # Terminate episode on repeated drops (>=3) to prevent drop-loop farming
     pickup_timeout_steps: int = 32        # Stage-specific pickup timeout (0 disables; HLO-AMP Sec. 3.4)
     # Innovation #1: HL->LL Empirical Dataset Envelope Clipping + Pre-Clip OOD Penalty + Tracking Mismatch
     use_cmd_envelope_clip: bool = False   # Hard-clip Generator commands inside empirical Tracker dataset [c_min, c_max]
@@ -539,6 +567,7 @@ class FrozenTrackerCarryBoxRLEnv:
                 bx = torch.where(pregrasp_m, bx_pre, bx)
                 by = torch.where(pregrasp_m, by_pre, by)
                 byaw = torch.where(pregrasp_m, byaw_pre, byaw)
+                # Phase 1 (`LIFT-BOX`) starts from standing pre-grasp pose (<0.65m facing box) ready to squat/grasp/lift.
                 init_phase = torch.where(pregrasp_m, torch.ones_like(init_phase), init_phase)
 
                 ang_rec = (torch.rand(n, device=self.device) * 2.0 - 1.0) * math.radians(70.0)
@@ -1073,12 +1102,14 @@ class FrozenTrackerCarryBoxRLEnv:
                 & (self.phase_fsm.phase <= 1)
                 & (self.phase_fsm.phase_steps >= int(cfg.pickup_timeout_steps))
             )
+            too_many_drops = (int(cfg.max_drop_count) > 0) & (self.phase_fsm.drop_count >= int(cfg.max_drop_count))
             timeout = (self.hl_step >= int(cfg.max_hl_steps)) | stage_timeout
-            dones = failed | success | timeout
+            dones = failed | success | timeout | too_many_drops
 
             rewards = (
                 float(cfg.w_phase_task) * r_phase
-                + float(cfg.w_phase_transition) * (ev["g_01"].float() + 1.5 * ev["g_12"].float() + ev["g_23"].float())
+                + float(cfg.w_phase_transition)
+                * (ev["first_01"].float() + 1.5 * ev["first_12"].float() + ev["first_23"].float())
                 + cfg.w_success_bonus * success.float()
                 + float(cfg.w_drop_recovery_bonus) * recovered_success.float()
                 + cfg.w_drop_penalty * dropped_now.float()

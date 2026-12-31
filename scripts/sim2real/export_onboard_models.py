@@ -236,6 +236,11 @@ def export_onboard_bundle(
     flow_time_scale = float(getattr(pol, "flow_time_scale", 100.0))
     sched_cfg = gen_wrap.cfg.policy.noise_scheduler
 
+    v3_obs_goal_clip_m = float(getattr(gen_wrap, "obs_goal_clip_m", 0.0))
+    v3_cmd_min = getattr(gen_wrap, "cmd_env_min", None)
+    v3_cmd_max = getattr(gen_wrap, "cmd_env_max", None)
+    v3_has_env = (v3_cmd_min is not None) and (v3_cmd_max is not None)
+
     npz_dict: dict[str, Any] = {
         "n_obs_steps": np.int64(gen_wrap.n_obs_steps),
         "n_action_steps": np.int64(gen_wrap.n_action_steps),
@@ -250,6 +255,8 @@ def export_onboard_bundle(
         "use_proprio": np.bool_(gen_wrap.use_proprio),
         "use_depth": np.bool_(gen_use_depth),
         "supports_stand_start": np.bool_(getattr(gen_wrap.cfg, "supports_stand_start", False)),
+        "obs_goal_clip_m": np.float32(v3_obs_goal_clip_m),
+        "has_cmd_envelope": np.bool_(v3_has_env),
         "num_train_timesteps": np.int64(sched_cfg.num_train_timesteps),
         "beta_start": np.float32(sched_cfg.beta_start),
         "beta_end": np.float32(sched_cfg.beta_end),
@@ -261,12 +268,30 @@ def export_onboard_bundle(
         "prediction_type": np.array(str(sched_cfg.prediction_type)),
         "timestep_spacing": np.array(str(sched_cfg.get("timestep_spacing", "leading"))),
     }
+    if v3_has_env:
+        npz_dict["cmd_env_min"] = v3_cmd_min.detach().cpu().numpy().reshape(-1).astype(np.float32)
+        npz_dict["cmd_env_max"] = v3_cmd_max.detach().cpu().numpy().reshape(-1).astype(np.float32)
     for key, p_dict in pol.normalizer.params_dict.items():
         npz_dict[f"scale__{key}"] = p_dict["scale"].detach().cpu().numpy().astype(np.float32)
         npz_dict[f"offset__{key}"] = p_dict["offset"].detach().cpu().numpy().astype(np.float32)
 
     norm_npz_path = out_p / "generator_norm_cfg.npz"
     np.savez(str(norm_npz_path), **npz_dict)
+    v3_json_path: Path | None = None
+    if v3_obs_goal_clip_m > 0.0 or v3_has_env:
+        v3_json_path = out_p / "v3_interface.json"
+        v3_json_path.write_text(
+            json.dumps(
+                {
+                    "obs_goal_clip_m": v3_obs_goal_clip_m,
+                    "has_cmd_envelope": v3_has_env,
+                    "cmd_env_min": npz_dict["cmd_env_min"].tolist() if v3_has_env else None,
+                    "cmd_env_max": npz_dict["cmd_env_max"].tolist() if v3_has_env else None,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
     if gen_use_depth:
         enc_wrap: nn.Module = _DepthFlatGeneratorObsEncoderWrapper(
@@ -388,6 +413,7 @@ def export_onboard_bundle(
         "tracker_export": trk_report,
         "tracker_meta_json": str(meta_json_path),
         "generator_norm_npz": str(norm_npz_path),
+        "v3_interface_json": str(v3_json_path) if v3_json_path is not None else None,
         "generator_onnx_exported": has_onnx,
         "onnx_graph_checked": onnx_checked,
         "generator_encoder_onnx": str(enc_onnx_p) if has_onnx else str(enc_jit_p),
@@ -414,10 +440,18 @@ def verify_generator_numpy_parity(
         return q / np.maximum(np.linalg.norm(q, axis=-1, keepdims=True), 1e-6)
 
     gen_use_depth = bool(getattr(gen_wrap, "use_depth", False) or getattr(gen_wrap.policy, "use_depth", False))
+    # When V3.0 `obs_goal_clip_m > 0`, probe an intentionally OOD far target (e.g. >3.5m) to verify clip parity!
+    t_clip = float(getattr(gen_wrap, "obs_goal_clip_m", 0.0))
+    t_pos_probe = (
+        rng.uniform(t_clip + 0.8, t_clip + 2.5, size=(1, obs_buf_len, 3)).astype(np.float32)
+        * rng.choice([-1.0, 1.0], size=(1, obs_buf_len, 3)).astype(np.float32)
+        if t_clip > 0.0
+        else rng.uniform(0.2, 1.4, size=(1, obs_buf_len, 3)).astype(np.float32)
+    )
     raw_buf: dict[str, np.ndarray] = {
         "joint_pos": rng.uniform(-0.5, 0.5, size=(1, obs_buf_len, 29)).astype(np.float32),
         "project_gravity": np.repeat(np.array([[[0.0, 0.0, -1.0]]], dtype=np.float32), obs_buf_len, axis=1),
-        "target_obj_pos_b": rng.uniform(0.2, 1.4, size=(1, obs_buf_len, 3)).astype(np.float32),
+        "target_obj_pos_b": t_pos_probe,
         "target_obj_ori_b": _rand_quat((1, obs_buf_len, 4)),
         "last_command": rng.uniform(-0.3, 0.3, size=(1, obs_buf_len, 36)).astype(np.float32),
     }

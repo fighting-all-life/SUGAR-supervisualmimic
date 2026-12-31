@@ -178,9 +178,14 @@ class ReinFlowActorCritic(nn.Module):
         priv_obs: Tensor,
         *,
         deterministic: bool = False,
+        apply_sample_clip: bool = True,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Sample a K-step ReinFlow denoising chain and return:
         `(action_10hz_unnorm, x_chain, logp_chain, value, mean_sigma)`.
+
+        Set `apply_sample_clip=False` when the environment applies a unified empirical command envelope
+        (`[cmd_env_min, cmd_env_max]`) + pre-clip OOD penalty so `step_chunk` sees the true pre-clip
+        command and avoids double-clipping blindspots.
         """
         gen = self.generator
         cond = self._encode_cond(obs_dict)
@@ -214,7 +219,7 @@ class ReinFlowActorCritic(nn.Module):
             x = x_next
 
         x_chain = torch.stack(chain, dim=1)  # (B, K+1, H, D)
-        x_final = x.clamp(-clip_r, clip_r) if clip_sample else x
+        x_final = x.clamp(-clip_r, clip_r) if (apply_sample_clip and clip_sample) else x
         action_10hz = gen.normalizer["action"].unnormalize(x_final)
         value = self.critic(priv_obs)
         return action_10hz, x_chain, logp_total, value, sigma_sum / float(K)
@@ -227,7 +232,8 @@ class ReinFlowActorCritic(nn.Module):
         *,
         compute_prior_loss: bool = True,
         compute_smooth_loss: bool = True,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        return_bound_pen: bool = False,
+    ) -> tuple[Tensor, ...]:
         """Re-evaluate joint Markov-chain log-prob, entropy, value, prior anchor loss, and C1/C2 smooth loss."""
         gen = self.generator
         cond = self._encode_cond(obs_dict)
@@ -235,6 +241,7 @@ class ReinFlowActorCritic(nn.Module):
         K = self.num_flow_steps
         dt = 1.0 / float(K)
         dev = cond.device
+        clip_r = float(getattr(gen.noise_scheduler.config, "clip_sample_range", 1.0))
 
         prior_cond = None
         if compute_prior_loss and self.prior_generator is not None:
@@ -245,6 +252,7 @@ class ReinFlowActorCritic(nn.Module):
         ent_total = torch.zeros((B,), device=dev, dtype=torch.float32)
         prior_mse = torch.zeros((), device=dev, dtype=torch.float32)
         smooth_pen = torch.zeros((), device=dev, dtype=torch.float32)
+        bound_pen = torch.zeros((), device=dev, dtype=torch.float32)
 
         c_dim = 35 if self.action_dim == 36 else self.action_dim
         for k in range(K):
@@ -268,13 +276,19 @@ class ReinFlowActorCritic(nn.Module):
                     )
                 prior_mse = prior_mse + F.mse_loss(v_pred, v_ref) / float(K)
 
-            if compute_smooth_loss and k == K - 1 and self.action_horizon >= 3:
-                x1_hat = mu[:, :, :c_dim]
-                d1 = x1_hat[:, 1:, :] - x1_hat[:, :-1, :]
-                d2 = d1[:, 1:, :] - d1[:, :-1, :]
-                smooth_pen = 0.25 * d1.pow(2).mean() + 0.75 * d2.pow(2).mean()
+            if k == K - 1:
+                if compute_smooth_loss and self.action_horizon >= 3:
+                    x1_hat = mu[:, :, :c_dim]
+                    d1 = x1_hat[:, 1:, :] - x1_hat[:, :-1, :]
+                    d2 = d1[:, 1:, :] - d1[:, :-1, :]
+                    smooth_pen = 0.25 * d1.pow(2).mean() + 0.75 * d2.pow(2).mean()
+                # Direct analytic anti-drift guard: pulls deterministic flow mean `mu` back inside `[-clip_r, clip_r]`
+                bound_lim = max(1.0, clip_r) * 1.03
+                bound_pen = (mu - mu.clamp(-bound_lim, bound_lim)).pow(2).mean()
 
         value = self.critic(priv_obs)
+        if return_bound_pen:
+            return logp_total, ent_total / float(K), value, prior_mse, smooth_pen, bound_pen
         return logp_total, ent_total / float(K), value, prior_mse, smooth_pen
 
 
@@ -289,6 +303,7 @@ class ReinFlowPPOCfg:
     entropy_coef: float = 0.005
     prior_kl_coef: float = 0.08
     smooth_coef: float = 0.02
+    bound_coef: float = 0.05
     actor_lr: float = 2.0e-5
     encoder_lr_scale: float = 0.30
     noise_lr: float = 1.0e-4
@@ -427,12 +442,13 @@ class ReinFlowPPOTrainer:
             for start in range(0, total, mb):
                 idx = perm[start : start + mb]
                 mb_obs = {k: v[idx] for k, v in obs_flat.items()}
-                new_logp, ent, new_val, prior_mse, smooth_pen = self.ac.evaluate_chain(
+                new_logp, ent, new_val, prior_mse, smooth_pen, bound_pen = self.ac.evaluate_chain(
                     mb_obs,
                     chain_flat[idx],
                     priv_flat[idx],
                     compute_prior_loss=(cfg.prior_kl_coef > 0.0),
                     compute_smooth_loss=(cfg.smooth_coef > 0.0),
+                    return_bound_pen=True,
                 )
 
                 log_ratio = (new_logp - old_logp_flat[idx]).clamp(-10.0, 10.0)
@@ -456,6 +472,7 @@ class ReinFlowPPOTrainer:
                     - cfg.entropy_coef * ent_mean
                     + cfg.prior_kl_coef * prior_mse
                     + cfg.smooth_coef * smooth_pen
+                    + cfg.bound_coef * bound_pen
                 )
 
                 self.optimizer.zero_grad(set_to_none=True)

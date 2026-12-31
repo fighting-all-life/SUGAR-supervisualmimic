@@ -47,11 +47,21 @@ RTC_MODE="${RTC_MODE:-inpaint}"
 GEN_ASYNC_DELAY="${GEN_ASYNC_DELAY:-1}"
 PYTHON_BIN="${PYTHON_BIN:-${WS_ROOT}/bin/zxm_svm_v30_hlo}"
 
+check_tracker_meta() {
+  "${PYTHON_BIN}" -c "
+import torch, sys
+p = sys.argv[1]
+d = torch.load(p, map_location='cpu', weights_only=False)
+print(f'[V3.0 Tracker Metadata Check] {p} -> arch={d.get(\"policy_arch\")}, history_len={d.get(\"history_len\")}, depth_in_channels={d.get(\"depth_in_channels\", 1)}, depth_stack_stride={d.get(\"depth_stack_stride\", 4)}, format={d.get(\"format\")}')
+" "${TRACKER_CKPT}"
+}
+
 run_rollout() {
   if [[ ! -f "${TRACKER_CKPT}" ]]; then
     echo "[ERROR] Missing Depth Tracker checkpoint: ${TRACKER_CKPT}" >&2
     exit 1
   fi
+  check_tracker_meta
   echo "================================================================"
   echo "[V3.0 Step B] 3-Frame Depth-Tracker Rollout + Zero-Storage Zarr (GPU ${GPU_ID})"
   echo "  tracker=${TRACKER_CKPT} -> ${ROLLOUT_DIR}"
@@ -122,6 +132,7 @@ run_c2() {
     echo "[ERROR] Missing Step C1 Flow Generator ckpt: ${c1_ckpt}" >&2
     exit 1
   fi
+  check_tracker_meta
   local dr_args=()
   if [[ "${ROBOT_SIM2REAL_DR}" == "1" ]]; then
     dr_args+=(--robot_sim2real_dr)

@@ -4,7 +4,7 @@ Supports Phase II (`M2.1` + `M2.2`) offline reconstruction:
 - Diagnostic summary of terminal `ref_root_lin_vel_b`, `ref_root_ang_vel_b`, and original target errors.
 - `--hindsight_relabel`: Physics-only completion gating + Hindsight Experience Replay (HER)
   goal relabeling strictly on terminal rollout windows (never backfilling prior sliding windows).
-- `--zero_pad_vel`: Zero out reference velocity/contact dims `[29:36]` on the 7 terminal `end_padding` frames
+- `--zero_pad_vel`: Zero out reference velocity/contact dims `[29:36]` on the 10 terminal `end_padding` frames
   and shift `last_action` consistently.
 - `--prepend_stand_start`: Prepend 3 static-start ramp frames (`[q_stand, 0*6, 0]` -> `action[0]`)
   on `rollout_start == 0` windows so `Generator` learns static standing start.
@@ -543,7 +543,7 @@ def main() -> None:
     parser.add_argument("--data_dir", type=str, required=True)
     parser.add_argument("--out_zarr_name", type=str, default="il_dataset", help="Output Zarr directory name under `--data_dir`.")
     parser.add_argument("--hindsight_relabel", action="store_true", help="M2.1: Physics-only gate + HER relabel on terminal windows.")
-    parser.add_argument("--zero_pad_vel", action="store_true", help="M2.1: Zero action[29:36] on terminal 7-frame end_padding.")
+    parser.add_argument("--zero_pad_vel", action="store_true", help="M2.1: Zero action[29:36] on terminal 10-frame end_padding.")
     parser.add_argument("--prepend_stand_start", action="store_true", help="M2.1: Prepend 3 static-stand ramp frames on t=0 windows.")
     parser.add_argument("--base_generator_ckpt", type=str, default=None, help="M2.2: Base generator.ckpt for union normalizer.")
     parser.add_argument("--export_union_normalizer", type=str, default=None, help="M2.2: Output path for union normalizer.pkl.")

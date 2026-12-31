@@ -171,6 +171,14 @@ class NumpyDDIMGeneratorRuntime:
         self.flow_time_scale = float(data["flow_time_scale"]) if "flow_time_scale" in data.files else 100.0
         self.clip_sample = bool(data["clip_sample"])
         self.clip_sample_range = float(data["clip_sample_range"]) if "clip_sample_range" in data.files else 1.0
+        # V3.0 HLO-AMP onboard parity interface (goal observation clipping + empirical LL command envelope)
+        self.obs_goal_clip_m = max(0.0, float(data["obs_goal_clip_m"])) if "obs_goal_clip_m" in data.files else 0.0
+        if "cmd_env_min" in data.files and "cmd_env_max" in data.files:
+            self.cmd_env_min: np.ndarray | None = data["cmd_env_min"].astype(np.float32).reshape(1, 1, -1)
+            self.cmd_env_max: np.ndarray | None = data["cmd_env_max"].astype(np.float32).reshape(1, 1, -1)
+        else:
+            self.cmd_env_min = None
+            self.cmd_env_max = None
 
         self.scales: dict[str, np.ndarray] = {}
         self.offsets: dict[str, np.ndarray] = {}
@@ -226,7 +234,10 @@ class NumpyDDIMGeneratorRuntime:
             parts.append(self._norm("project_gravity", gen_obs_buffer["project_gravity"][:, ::ds, :]))
 
         if self.use_target:
-            t_pos = self._norm("target_obj_pos_b", gen_obs_buffer["target_obj_pos_b"][:, ::ds, :])
+            t_pos_raw = gen_obs_buffer["target_obj_pos_b"][:, ::ds, :]
+            if self.obs_goal_clip_m > 0.0:
+                t_pos_raw = np.clip(t_pos_raw, -self.obs_goal_clip_m, self.obs_goal_clip_m)
+            t_pos = self._norm("target_obj_pos_b", t_pos_raw)
             t_ori = self._norm("target_obj_ori_b", quat_to_6d_rotation_col_np(gen_obs_buffer["target_obj_ori_b"])[:, ::ds, :])
             parts.extend([t_pos, t_ori])
 
@@ -278,6 +289,8 @@ class NumpyDDIMGeneratorRuntime:
 
         action_full = self._unnorm_action(traj)
         act_slice = action_full[:, self.n_obs_steps - 1 :, :]
+        if self.cmd_env_min is not None and self.cmd_env_max is not None:
+            act_slice = np.clip(act_slice, self.cmd_env_min, self.cmd_env_max).astype(np.float32)
         out_steps = (act_slice.shape[1] - 1) * self.downsample_rate + 1
         return interpolate_1d_align_corners_np(act_slice, out_steps)
 

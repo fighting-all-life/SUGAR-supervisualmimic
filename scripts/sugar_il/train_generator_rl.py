@@ -297,7 +297,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
             for k_obs, v_obs in obs.items():
                 obs_buf[k_obs][t] = v_obs
             priv_buf[t] = priv
-            act_10hz, x_chain, logp, val, sig = ac.act(obs, priv, deterministic=False)
+            act_10hz, x_chain, logp, val, sig = ac.act(
+                obs,
+                priv,
+                deterministic=False,
+                apply_sample_clip=(not rl_env_cfg.use_cmd_envelope_clip),
+            )
             next_obs, next_priv, rew, done, info = rl_env.step_chunk(act_10hz)
             chain_buf[t] = x_chain
             logp_buf[t] = logp

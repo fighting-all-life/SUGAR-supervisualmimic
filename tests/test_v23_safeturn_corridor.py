@@ -69,7 +69,7 @@ def _make_synthetic_fk(
     )
 
 
-def main() -> None:
+def test_v23_safeturn_corridor_all() -> None:
     fk = FastTreeKinematics(env_joint_names=G1_ISAACLAB_BFS_JOINT_NAMES, device="cpu")
     task = SugarHOITask(
         fk,
@@ -192,6 +192,10 @@ def main() -> None:
         f"(w={ecfg.w_leg_corridor_pen}, cap={ecfg.leg_clearance_margin}, foot={ecfg.leg_lat_foot_margin}, knee={ecfg.leg_lat_knee_margin})."
     )
     print("\nALL 6 V2.3 SAFE-TURN CORRIDOR TESTS PASSED!")
+
+
+def main() -> None:
+    test_v23_safeturn_corridor_all()
 
 
 if __name__ == "__main__":
