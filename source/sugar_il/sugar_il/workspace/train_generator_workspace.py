@@ -443,6 +443,19 @@ class TrainGeneratorWorkspace(BaseWorkspace):
                 # run diffusion sampling on a training batch
                 if (self.epoch % cfg.training.sample_every) == 0 and accelerator.is_main_process:
                     with torch.no_grad():
+                        def _prepare_obs_for_predict(sample_batch):
+                            obs_in = sample_batch['obs']
+                            if (
+                                getattr(policy, 'use_depth', False)
+                                and 'depth_img' not in obs_in
+                                and 'geom' in sample_batch
+                            ):
+                                obs_in = dict(obs_in)
+                                obs_in['depth_img'] = policy._synthesize_depth_from_geom(
+                                    sample_batch['geom'], training=False
+                                )
+                            return obs_in
+
                         # sample trajectory from training set, and evaluate difference
                         batch = dict_apply(train_sampling_batch, lambda x: x.to(device, non_blocking=True))
                         gt_action = batch['action']
@@ -452,7 +465,7 @@ class TrainGeneratorWorkspace(BaseWorkspace):
                             output_path = os.path.join(train_sample_attn_maps_dir, f'{self.epoch}.pkl')
                         else:
                             output_path = None
-                        pred_action = policy.predict_action(batch['obs'], output_path)
+                        pred_action = policy.predict_action(_prepare_obs_for_predict(batch), output_path)
                         log_action_mse(step_log, 'train', pred_action, gt_action)
 
                         if len(val_dataloader) > 0:
@@ -465,7 +478,7 @@ class TrainGeneratorWorkspace(BaseWorkspace):
                                 output_path = os.path.join(val_sample_attn_maps_dir, f'{self.epoch}.pkl')
                             else:
                                 output_path = None
-                            pred_action = policy.predict_action(batch['obs'], output_path)
+                            pred_action = policy.predict_action(_prepare_obs_for_predict(batch), output_path)
                             log_action_mse(step_log, 'val', pred_action, gt_action)
 
                         del batch
