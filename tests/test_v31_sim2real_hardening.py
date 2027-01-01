@@ -329,3 +329,135 @@ def test_nonflat_surface_heights_and_slosh_optin() -> None:
         rest_obj_z=0.14, pickup_surface_z=0.40, place_surface_z=0.30,
     )
     assert bool(ev_done["g_done"].item()) and int(fsm.phase.item()) == 4
+
+
+def test_c2_two_stage_difficulty_curriculum_schedule() -> None:
+    from sugar_il.rl.frozen_tracker_env import compute_difficulty_curriculum_scale
+
+    # Legacy disabled mode (warmup_frac=0) always returns 1.0
+    for p in (0.0, 0.2, 0.5, 1.0):
+        assert compute_difficulty_curriculum_scale(p, warmup_frac=0.0, min_scale=0.15) == 1.0
+
+    # V3.1 Plan-2 two-stage schedule: first 40% stays at 0.15, last 60% ramps linearly to 1.0
+    assert abs(compute_difficulty_curriculum_scale(0.0, warmup_frac=0.40, min_scale=0.15) - 0.15) < 1e-9
+    assert abs(compute_difficulty_curriculum_scale(0.20, warmup_frac=0.40, min_scale=0.15) - 0.15) < 1e-9
+    assert abs(compute_difficulty_curriculum_scale(0.40, warmup_frac=0.40, min_scale=0.15) - 0.15) < 1e-9
+    mid = compute_difficulty_curriculum_scale(0.70, warmup_frac=0.40, min_scale=0.15)
+    assert abs(mid - 0.575) < 1e-9, f"Expected 0.575 at midpoint, got {mid}"
+    assert abs(compute_difficulty_curriculum_scale(1.0, warmup_frac=0.40, min_scale=0.15) - 1.0) < 1e-9
+
+
+def test_c2_torso_backlean_penalty_sign_and_deadzone() -> None:
+    import math
+    from sugar_il.rl.frozen_tracker_env import compute_torso_backlean_penalty
+
+    def rot_zy(yaw_deg: float, pitch_deg: float) -> torch.Tensor:
+        cy, sy = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+        cp, sp = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+        Rz = torch.tensor([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32)
+        Ry = torch.tensor([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]], dtype=torch.float32)
+        return Rz @ Ry
+
+    # Pitch > 0 is forward lean (squat), Pitch < 0 is backward lean
+    pitches = [60.0, 10.0, 0.0, -5.0, -8.0, -13.0, -18.0, -35.0]
+    yaws = [0.0, 45.0, -120.0, 175.0, -30.0, 90.0, -135.0, 15.0]
+    R = torch.stack([rot_zy(y, p) for y, p in zip(yaws, pitches)], dim=0)
+    pen, bl_deg = compute_torso_backlean_penalty(R, limit_deg=8.0)
+
+    # Forward lean & within 8 deg backward deadzone => exact 0 penalty
+    assert torch.all(pen[:5] == 0.0), f"Expected 0 penalty inside deadzone/forward, got {pen[:5]}"
+    assert abs(float(bl_deg[0].item()) - 0.0) < 1e-4
+    assert abs(float(bl_deg[4].item()) - 8.0) < 1e-3
+    # -13 deg => 5 deg excess => (5/10)^2 = 0.25
+    assert abs(float(pen[5].item()) - 0.25) < 1e-3, f"got {pen[5]}"
+    # -18 deg => 10 deg excess => (10/10)^2 = 1.00
+    assert abs(float(pen[6].item()) - 1.00) < 1e-3, f"got {pen[6]}"
+    # Extreme -35 deg => safely clamped at 4.0
+    assert abs(float(pen[7].item()) - 4.00) < 1e-3, f"got {pen[7]}"
+    # Strict yaw invariance at -18 deg
+    R_yaws = torch.stack([rot_zy(y, -18.0) for y in (-170.0, -45.0, 0.0, 88.0, 160.0)], dim=0)
+    pen_y, _ = compute_torso_backlean_penalty(R_yaws, limit_deg=8.0)
+    assert float((pen_y - 1.0).abs().max().item()) < 1e-3
+
+
+def test_hoi_task_stepA_posture_patch_backward_compat_and_asymmetry() -> None:
+    import math
+    from scripts.sim2sim.scene_builder import G1_ISAACLAB_BFS_JOINT_NAMES
+    from sugar_rl.supermimic.hoi_task import SugarHOITask
+    from sugar_rl.supermimic.urdf_kinematics import FastTreeKinematics
+
+    fk = FastTreeKinematics(env_joint_names=G1_ISAACLAB_BFS_JOINT_NAMES, device="cpu")
+    idx_wp = G1_ISAACLAB_BFS_JOINT_NAMES.index("waist_pitch_joint")
+    idx_lk = G1_ISAACLAB_BFS_JOINT_NAMES.index("left_knee_joint")
+    idx_la = G1_ISAACLAB_BFS_JOINT_NAMES.index("left_ankle_pitch_joint")
+
+    def rot_y(pitch_deg: float) -> torch.Tensor:
+        c, s = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+        return torch.tensor([[[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]], dtype=torch.float32)
+
+    q_ref = torch.zeros((1, 29), dtype=torch.float32)
+    R_id = rot_y(0.0)
+
+    # 1. Default V2.2/V3.1 config must be bit-identical to legacy formula
+    task_def = SugarHOITask(fk, "CarryBox", upper_posture_weight=1.0)
+    q_test = q_ref.clone()
+    q_test[0, idx_wp] = -0.25
+    R_back15 = rot_y(-15.0)
+    p_def = task_def.compute_posture_penalty(q_test, q_ref, R_id, R_id, R_back15, R_id)
+    delta_0 = 0.45
+    expected_q = 2.0 * (delta_0 ** 2) * (math.sqrt(1.0 + (0.25 / delta_0) ** 2) - 1.0)
+    err_t = math.sin(math.radians(15.0)) ** 2
+    expected_t = 3.0 * (delta_0 ** 2) * (math.sqrt(1.0 + err_t / (delta_0 ** 2)) - 1.0)
+    assert abs(float(p_def.item()) - (expected_q + expected_t)) < 1e-6
+
+    # 2. Plan-2 tightened delta=0.20 + asymmetric 2.5x backlean + mild lower posture
+    task_p2 = SugarHOITask(
+        fk,
+        "CarryBox",
+        upper_posture_weight=1.0,
+        posture_huber_delta=0.20,
+        asym_backlean_scale=2.5,
+        asym_backlean_margin_rad=math.radians(4.0),
+        lower_posture_weight=0.35,
+    )
+    # Forward +15 deg vs Backward -15 deg with q == q_ref: backward must be strictly much stronger!
+    p_fwd15 = task_p2.compute_posture_penalty(q_ref, q_ref, R_id, R_id, rot_y(+15.0), R_id)
+    p_bak15 = task_p2.compute_posture_penalty(q_ref, q_ref, R_id, R_id, rot_y(-15.0), R_id)
+    assert float(p_bak15.item()) > 1.8 * float(p_fwd15.item()), f"Expected asymmetric boost: fwd={p_fwd15}, bak={p_bak15}"
+    # Inside 4 deg deadzone (-3 deg vs +3 deg): must stay symmetric!
+    p_fwd3 = task_p2.compute_posture_penalty(q_ref, q_ref, R_id, R_id, rot_y(+3.0), R_id)
+    p_bak3 = task_p2.compute_posture_penalty(q_ref, q_ref, R_id, R_id, rot_y(-3.0), R_id)
+    assert abs(float(p_fwd3.item()) - float(p_bak3.item())) < 1e-6
+    # Tightened delta=0.20 must be strictly stronger than legacy delta=0.45 at 15 deg
+    assert float(p_fwd15.item()) > 2.5 * expected_t
+
+    # 3. Lower-body fidelity penalizes knee slump, leaves ankle untouched
+    q_knee = q_ref.clone()
+    q_knee[0, idx_lk] = math.radians(10.0)
+    q_ank = q_ref.clone()
+    q_ank[0, idx_la] = math.radians(10.0)
+    assert float(task_p2.compute_posture_penalty(q_knee, q_ref, R_id, R_id, R_id, R_id).item()) > 0.01
+    assert float(task_p2.compute_posture_penalty(q_ank, q_ref, R_id, R_id, R_id, R_id).item()) == 0.0
+    assert float(task_def.compute_posture_penalty(q_knee, q_ref, R_id, R_id, R_id, R_id).item()) == 0.0
+
+
+def test_v31_plan2_cli_and_shell_parity() -> None:
+    root = Path(__file__).resolve().parents[1]
+    tgrl = (root / "scripts/sugar_il/train_generator_rl.py").read_text(encoding="utf-8")
+    sh_c2 = (root / "scripts/server/train_generator_rl_v3.sh").read_text(encoding="utf-8")
+    for flag in (
+        "--sigma_min", "--sigma_max", "--init_sigma",
+        "--disturb_curriculum_warmup_frac", "--disturb_curriculum_min_scale",
+        "--w_torso_backlean_pen", "--torso_backlean_limit_deg",
+    ):
+        assert flag in tgrl, f"Missing {flag} in train_generator_rl.py"
+        assert flag in sh_c2, f"Missing {flag} in train_generator_rl_v3.sh"
+
+    train_py = (root / "scripts/supermimic/train.py").read_text(encoding="utf-8")
+    sh_v3 = (root / "scripts/server/train_svm_e2e_depth_v3.sh").read_text(encoding="utf-8")
+    for flag in (
+        "--posture_huber_delta", "--asym_backlean_scale",
+        "--asym_backlean_margin_deg", "--lower_posture_weight",
+    ):
+        assert flag in train_py, f"Missing {flag} in train.py"
+        assert flag in sh_v3, f"Missing {flag} in train_svm_e2e_depth_v3.sh"

@@ -51,6 +51,13 @@ GEN_ASYNC_DELAY="${GEN_ASYNC_DELAY:-1}"
 GEN_ASYNC_DELAY_MAX="${GEN_ASYNC_DELAY_MAX:-2}"
 CONTACT_HYSTERESIS="${CONTACT_HYSTERESIS:-1}"
 INTERNAL_SLOSH_PROB="${INTERNAL_SLOSH_PROB:-0.20}"
+SIGMA_MIN="${SIGMA_MIN:-0.02}"
+SIGMA_MAX="${SIGMA_MAX:-0.12}"
+INIT_SIGMA="${INIT_SIGMA:-0.06}"
+CURRIC_WARMUP_FRAC="${CURRIC_WARMUP_FRAC:-0.40}"
+CURRIC_MIN_SCALE="${CURRIC_MIN_SCALE:-0.15}"
+W_TORSO_BACKLEAN_PEN="${W_TORSO_BACKLEAN_PEN:-1.5}"
+TORSO_BACKLEAN_LIMIT_DEG="${TORSO_BACKLEAN_LIMIT_DEG:-8.0}"
 ENABLE_V3_STRESS_SUITE="${ENABLE_V3_STRESS_SUITE:-1}"
 PYTHON_BIN="${PYTHON_BIN:-${WS_ROOT}/bin/zxm_svm_v30_hlo}"
 
@@ -180,6 +187,13 @@ run_c2() {
     --w_leg_corridor_pen 0.25 \
     --gen_async_delay_max "${GEN_ASYNC_DELAY_MAX}" \
     --internal_slosh_prob "${INTERNAL_SLOSH_PROB}" \
+    --sigma_min "${SIGMA_MIN}" \
+    --sigma_max "${SIGMA_MAX}" \
+    --init_sigma "${INIT_SIGMA}" \
+    --disturb_curriculum_warmup_frac "${CURRIC_WARMUP_FRAC}" \
+    --disturb_curriculum_min_scale "${CURRIC_MIN_SCALE}" \
+    --w_torso_backlean_pen "${W_TORSO_BACKLEAN_PEN}" \
+    --torso_backlean_limit_deg "${TORSO_BACKLEAN_LIMIT_DEG}" \
     --obj_mass_range "${OBJ_MASS_RANGE}" \
     --obj_com_range "${OBJ_COM_RANGE}" \
     --depth_box_size_rand "${DEPTH_BOX_SIZE_RAND}" \

@@ -25,6 +25,7 @@ Drop-in CLI replacement for `scripts/sugar_rl/train.py`:
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import pathlib
 import sys
@@ -267,6 +268,10 @@ parser.add_argument("--palm_sym_weight", type=float, default=0.0, help="V2.0 bil
 parser.add_argument("--wrist_sat_weight", type=float, default=0.0, help="V2.0 4010 wrist pitch/yaw soft saturation guard (|a|>6).")
 parser.add_argument("--upper_smooth_mult", type=float, default=1.0, help="V2.0 upper-body+waist rate/jerk multiplier during contact.")
 parser.add_argument("--upper_posture_weight", type=float, default=0.0, help="V2.2 non-saturating Pseudo-Huber upper-body/waist/torso-tilt fidelity weight.")
+parser.add_argument("--posture_huber_delta", type=float, default=0.45, help="V3.1 Plan-2 opt-in Pseudo-Huber knee in rad (default 0.45; tighten to 0.20 for fine-tune).")
+parser.add_argument("--asym_backlean_scale", type=float, default=1.0, help="V3.1 Plan-2 opt-in asymmetric backward-lean multiplier (default 1.0; set 2.5 for fine-tune).")
+parser.add_argument("--asym_backlean_margin_deg", type=float, default=4.0, help="V3.1 Plan-2 backward-lean deadzone in degrees before asymmetric boost (default 4.0).")
+parser.add_argument("--lower_posture_weight", type=float, default=0.0, help="V3.1 Plan-2 opt-in mild hip_pitch/knee fidelity weight (default 0.0; set 0.35 for fine-tune).")
 parser.add_argument("--elbow_pos_weight", type=float, default=0.0, help="V2.2 non-saturating torso-frame bilateral elbow_link position fidelity weight.")
 parser.add_argument("--leg_clearance_weight", type=float, default=0.0, help="V2.2 analytical 3x3 inter-leg capsule clearance barrier weight (thigh/shin/foot).")
 parser.add_argument("--leg_clearance_margin", type=float, default=0.05, help="V2.2 inter-leg surface clearance margin in meters (default 0.05m = 5cm).")
@@ -671,6 +676,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         wrist_sat_weight=args_cli.wrist_sat_weight,
         upper_smooth_mult=args_cli.upper_smooth_mult,
         upper_posture_weight=args_cli.upper_posture_weight,
+        posture_huber_delta=max(0.05, float(args_cli.posture_huber_delta)),
+        asym_backlean_scale=max(1.0, float(args_cli.asym_backlean_scale)),
+        asym_backlean_margin_rad=math.radians(max(0.0, float(args_cli.asym_backlean_margin_deg))),
+        lower_posture_weight=max(0.0, float(args_cli.lower_posture_weight)),
         elbow_pos_weight=args_cli.elbow_pos_weight,
         leg_clearance_weight=max(0.0, float(args_cli.leg_clearance_weight)),
         leg_clearance_margin=max(1e-3, float(args_cli.leg_clearance_margin)),

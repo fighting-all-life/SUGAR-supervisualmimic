@@ -93,6 +93,53 @@ def apply_contact_hysteresis(raw_contact: Tensor, prev_state: Tensor, hi: float 
     return torch.where(prev, (raw >= float(lo)).to(raw.dtype), (raw >= float(hi)).to(raw.dtype))
 
 
+def compute_difficulty_curriculum_scale(
+    progress: float,
+    warmup_frac: float = 0.0,
+    min_scale: float = 0.15,
+) -> float:
+    """Two-stage C2 RL disturbance curriculum scale in `[min_scale, 1.0]`.
+
+    - `warmup_frac <= 0.0` (default): disabled -> returns `1.0` (100% backward-compatible).
+    - `progress <= warmup_frac` (Stage 1, e.g. first 40% iters): holds light `min_scale` disturbances so RL
+      first locks in high lift rate and accurate stop-and-place before heavy shoves/slosh ramp up.
+    - `progress > warmup_frac` (Stage 2, remaining 60% iters): linearly ramps `min_scale -> 1.0`.
+    """
+    wf = float(warmup_frac)
+    if wf <= 0.0:
+        return 1.0
+    ms = max(0.0, min(1.0, float(min_scale)))
+    p = max(0.0, min(1.0, float(progress)))
+    if p <= wf:
+        return ms
+    if wf >= 1.0:
+        return ms
+    u = (p - wf) / (1.0 - wf)
+    return ms + (1.0 - ms) * u
+
+
+def compute_torso_backlean_penalty(
+    anchor_rotmat_w: Tensor,
+    limit_deg: float = 8.0,
+) -> tuple[Tensor, Tensor]:
+    """Compute yaw-invariant upper-torso backward-lean penalty and excess angle (deg).
+
+    Uses world-frame `torso_link` rotation matrix `R_anc` (`R_y(pitch)` has `R_20 = -sin(pitch)`,
+    where `pitch > 0` is forward lean / squatting and `pitch < 0` is backward lean).
+    Returns `(penalty_unit, backlean_deg)` where `penalty_unit` is normalized by `(10 deg)^2` and clamped to `4.0`.
+    """
+    r20 = anchor_rotmat_w[:, 2, 0]
+    r21 = anchor_rotmat_w[:, 2, 1]
+    r22 = anchor_rotmat_w[:, 2, 2]
+    torso_pitch_rad = torch.atan2(-r20, torch.sqrt(r21 * r21 + r22 * r22 + 1e-8))
+    backlean_rad = (-torso_pitch_rad).clamp_min(0.0)
+    limit_rad = math.radians(max(0.0, float(limit_deg)))
+    excess_rad = (backlean_rad - limit_rad).clamp_min(0.0)
+    # 10 deg = 0.174532925 rad -> penalty=1.0 at (limit + 10 deg), clamped at 4.0 for stability
+    pen = (excess_rad / 0.174532925).pow(2).clamp_max(4.0)
+    return pen, backlean_rad * (180.0 / math.pi)
+
+
 class HLOAMPPhaseScheduler:
     """Deterministic training-only 5-phase CarryBox FSM with drop-fallback recovery (HLO-AMP Appendix D & E).
 
@@ -363,6 +410,11 @@ class FrozenTrackerRLEnvCfg:
     internal_slosh_prob: float = 0.0
     internal_slosh_vel_xy: float = 0.08
     internal_slosh_ang_vel: float = 0.60
+    # V3.1 Plan-2: Two-stage C2 disturbance difficulty curriculum & upper-torso backward-lean guard (opt-in defaults)
+    disturb_curriculum_warmup_frac: float = 0.0  # 0.0 disables; V3.1 C2 uses 0.40 (first 40% light, last 60% ramp->1.0)
+    disturb_curriculum_min_scale: float = 0.15
+    w_torso_backlean_pen: float = 0.0            # 0.0 disables; V3.1 C2 uses 1.5
+    torso_backlean_limit_deg: float = 8.0        # Deadzone: 0 penalty for forward lean or up to -8 deg counterbalance
 
 
 class FrozenTrackerCarryBoxRLEnv:
@@ -498,9 +550,23 @@ class FrozenTrackerCarryBoxRLEnv:
         self.next_robot_push_step = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)
         self.next_slosh_step = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)
         self.settle_streak = torch.zeros((self.num_envs,), dtype=torch.long, device=self.device)
+        self.curriculum_scale: float = compute_difficulty_curriculum_scale(
+            0.0,
+            warmup_frac=float(cfg.disturb_curriculum_warmup_frac),
+            min_scale=float(cfg.disturb_curriculum_min_scale),
+        )
 
         # Initial IsaacLab reset
         self.wrapped_env.reset()
+
+    def set_curriculum_progress(self, progress: float) -> float:
+        """Update C2 disturbance difficulty curriculum scale for training progress in `[0.0, 1.0]`."""
+        self.curriculum_scale = compute_difficulty_curriculum_scale(
+            progress,
+            warmup_frac=float(self.cfg.disturb_curriculum_warmup_frac),
+            min_scale=float(self.cfg.disturb_curriculum_min_scale),
+        )
+        return self.curriculum_scale
 
     @torch.no_grad()
     def _extract_obj_load_gt(self) -> Tensor:
@@ -668,7 +734,8 @@ class FrozenTrackerCarryBoxRLEnv:
         self.disturb_done[env_ids] = False
         if self.phase_fsm is not None:
             self.phase_fsm.reset(env_ids, init_phase=init_phase)
-        do_dist = torch.rand(n, device=self.device) < float(cfg.box_disturb_prob)
+        eff_box_dist_prob = float(cfg.box_disturb_prob) * float(self.curriculum_scale)
+        do_dist = torch.rand(n, device=self.device) < eff_box_dist_prob
         lo_s, hi_s = int(cfg.box_disturb_hl_range[0]), int(cfg.box_disturb_hl_range[1])
         d_steps = torch.randint(lo_s, max(lo_s + 1, hi_s + 1), (n,), device=self.device)
         self.disturb_step[env_ids] = torch.where(do_dist, d_steps, torch.full_like(d_steps, -1))
@@ -713,12 +780,13 @@ class FrozenTrackerCarryBoxRLEnv:
         cur_p = s_now[ids, 71:74].clone()
         cur_q = s_now[ids, 74:78].clone()
 
-        # Perturb XY within workspace bounds and rotate yaw
-        dxy = (torch.rand((m, 2), device=self.device) * 2.0 - 1.0) * float(cfg.box_disturb_xy_m)
+        # Perturb XY within workspace bounds and rotate yaw (scaled by C2 curriculum)
+        amp_scale = 0.50 + 0.50 * float(self.curriculum_scale)
+        dxy = (torch.rand((m, 2), device=self.device) * 2.0 - 1.0) * (float(cfg.box_disturb_xy_m) * amp_scale)
         new_p = cur_p.clone()
         new_p[:, :2] = (cur_p[:, :2] + dxy).clamp(min=-2.0, max=2.5)
         new_p[:, 2] = float(cfg.rest_obj_z)
-        dyaw = (torch.rand(m, device=self.device) * 2.0 - 1.0) * math.radians(cfg.box_disturb_yaw_deg)
+        dyaw = (torch.rand(m, device=self.device) * 2.0 - 1.0) * math.radians(float(cfg.box_disturb_yaw_deg) * amp_scale)
         q_delta = axis_angle_to_quat(torch.stack([torch.zeros_like(dyaw), torch.zeros_like(dyaw), dyaw], dim=-1))
         # Quaternion multiply `q_delta * cur_q`
         w1, x1, y1, z1 = q_delta.unbind(-1)
@@ -748,10 +816,12 @@ class FrozenTrackerCarryBoxRLEnv:
 
     @torch.no_grad()
     def _maybe_inject_impulsive_pushes(self, s_now: Tensor) -> None:
-        """V3.0 HLO-AMP Table 11 periodic impulsive pushes on carried box & robot base (triggers real drop recovery!)."""
+        """V3.0/V3.1 periodic impulsive pushes on carried box & robot base (curriculum-scaled for stable lift->recovery)."""
         cfg = self.cfg
+        c_scale = float(self.curriculum_scale)
+        imp_scale = 0.40 + 0.60 * c_scale
         # 1. Mid-carry impulsive box push (trains carry stability + intentional drop-and-regrasp recovery)
-        if float(cfg.carry_push_prob) > 0.0:
+        if float(cfg.carry_push_prob) > 0.0 and c_scale > 0.0:
             in_carry = (
                 (self.phase_fsm.phase == 2) if self.phase_fsm is not None else self.has_lifted
             )
@@ -762,19 +832,19 @@ class FrozenTrackerCarryBoxRLEnv:
                 self.next_carry_push_step[due_ids] = self.hl_step[due_ids] + torch.randint(
                     c_lo, max(c_lo + 1, c_hi + 1), (due_ids.numel(),), device=self.device
                 )
-                fire_m = torch.rand(due_ids.numel(), device=self.device) < float(cfg.carry_push_prob)
+                fire_m = torch.rand(due_ids.numel(), device=self.device) < (float(cfg.carry_push_prob) * c_scale)
                 if bool(fire_m.any().item()):
                     f_ids = due_ids[fire_m]
                     m = int(f_ids.numel())
                     o_vel = torch.cat([s_now[f_ids, 78:81], s_now[f_ids, 81:84]], dim=-1).clone()
-                    dv_xy = (torch.rand((m, 2), device=self.device) * 2.0 - 1.0) * float(cfg.carry_push_vel_xy)
-                    dv_z = (torch.rand((m, 1), device=self.device) * 2.0 - 1.0) * float(cfg.carry_push_vel_z)
+                    dv_xy = (torch.rand((m, 2), device=self.device) * 2.0 - 1.0) * (float(cfg.carry_push_vel_xy) * imp_scale)
+                    dv_z = (torch.rand((m, 1), device=self.device) * 2.0 - 1.0) * (float(cfg.carry_push_vel_z) * imp_scale)
                     o_vel[:, 0:2] += dv_xy
                     o_vel[:, 2:3] += dv_z
                     self.obj.write_root_velocity_to_sim(o_vel, env_ids=f_ids)
 
-        # 2. Periodic robot base planar velocity impulse (trains balance & safe-turn step recovery)
-        if float(cfg.internal_slosh_prob) > 0.0:
+        # 2. Periodic internal box slosh impulse during carry
+        if float(cfg.internal_slosh_prob) > 0.0 and c_scale > 0.0:
             in_carry_s = (self.phase_fsm.phase == 2) if self.phase_fsm is not None else self.has_lifted
             due_s = (self.next_slosh_step >= 0) & (self.hl_step >= self.next_slosh_step) & in_carry_s
             if bool(due_s.any().item()):
@@ -783,16 +853,17 @@ class FrozenTrackerCarryBoxRLEnv:
                 self.next_slosh_step[due_ids] = self.hl_step[due_ids] + torch.randint(
                     s_lo, max(s_lo + 1, s_hi + 1), (due_ids.numel(),), device=self.device
                 )
-                fire_m = torch.rand(due_ids.numel(), device=self.device) < float(cfg.internal_slosh_prob)
+                fire_m = torch.rand(due_ids.numel(), device=self.device) < (float(cfg.internal_slosh_prob) * c_scale)
                 if bool(fire_m.any().item()):
                     f_ids = due_ids[fire_m]
                     m = int(f_ids.numel())
                     o_vel = torch.cat([s_now[f_ids, 78:81], s_now[f_ids, 81:84]], dim=-1).clone()
-                    o_vel[:, 0:2] += (torch.rand((m, 2), device=self.device) * 2.0 - 1.0) * float(cfg.internal_slosh_vel_xy)
-                    o_vel[:, 3:6] += (torch.rand((m, 3), device=self.device) * 2.0 - 1.0) * float(cfg.internal_slosh_ang_vel)
+                    o_vel[:, 0:2] += (torch.rand((m, 2), device=self.device) * 2.0 - 1.0) * (float(cfg.internal_slosh_vel_xy) * imp_scale)
+                    o_vel[:, 3:6] += (torch.rand((m, 3), device=self.device) * 2.0 - 1.0) * (float(cfg.internal_slosh_ang_vel) * imp_scale)
                     self.obj.write_root_velocity_to_sim(o_vel, env_ids=f_ids)
 
-        if float(cfg.robot_push_prob) > 0.0:
+        # 3. Periodic robot base planar velocity impulse (trains balance & safe-turn step recovery)
+        if float(cfg.robot_push_prob) > 0.0 and c_scale > 0.0:
             due_r = (self.next_robot_push_step >= 0) & (self.hl_step >= self.next_robot_push_step)
             if bool(due_r.any().item()):
                 due_ids = torch.nonzero(due_r, as_tuple=False).squeeze(-1)
@@ -800,12 +871,12 @@ class FrozenTrackerCarryBoxRLEnv:
                 self.next_robot_push_step[due_ids] = self.hl_step[due_ids] + torch.randint(
                     r_lo, max(r_lo + 1, r_hi + 1), (due_ids.numel(),), device=self.device
                 )
-                fire_m = torch.rand(due_ids.numel(), device=self.device) < float(cfg.robot_push_prob)
+                fire_m = torch.rand(due_ids.numel(), device=self.device) < (float(cfg.robot_push_prob) * c_scale)
                 if bool(fire_m.any().item()):
                     f_ids = due_ids[fire_m]
                     m = int(f_ids.numel())
                     r_vel = torch.cat([s_now[f_ids, 36:39], s_now[f_ids, 39:42]], dim=-1).clone()
-                    r_vel[:, 0:2] += (torch.rand((m, 2), device=self.device) * 2.0 - 1.0) * float(cfg.robot_push_vel_xy)
+                    r_vel[:, 0:2] += (torch.rand((m, 2), device=self.device) * 2.0 - 1.0) * (float(cfg.robot_push_vel_xy) * imp_scale)
                     self.robot.write_root_velocity_to_sim(r_vel, env_ids=f_ids)
 
     @torch.no_grad()
@@ -1001,6 +1072,8 @@ class FrozenTrackerCarryBoxRLEnv:
         max_obj_z_in_chunk = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
         leg_corridor_pen_sum = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
         hl_ll_mismatch_sum = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
+        backlean_pen_sum = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
+        max_backlean_deg = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
 
         # Keep underlying IsaacLab MotionCommand time_steps pinned to 0 so disabled offline terminations
         # never cause `motion.joint_pos[time_steps]` CUDA IndexKernel out-of-bounds asserts on long rollouts.
@@ -1067,6 +1140,11 @@ class FrozenTrackerCarryBoxRLEnv:
                     turn_boost=float(cfg.leg_turn_boost),
                     toe_in_weight=0.4,
                 )
+            bl_pen_k, bl_deg_k = compute_torso_backlean_penalty(
+                fk_cur.anchor_rotmat_w, limit_deg=float(cfg.torso_backlean_limit_deg)
+            )
+            backlean_pen_sum += bl_pen_k
+            max_backlean_deg = torch.maximum(max_backlean_deg, bl_deg_k)
 
             self.wrapped_env.step(exec_act)
 
@@ -1151,6 +1229,7 @@ class FrozenTrackerCarryBoxRLEnv:
         failed = fell_any | oob
         leg_pen_mean = (leg_corridor_pen_sum / float(max(1, K_low))).clamp(0.0, 10.0)
         hl_ll_err = (hl_ll_mismatch_sum / float(max(1, K_low))).clamp(0.0, 4.0)
+        backlean_pen_mean = (backlean_pen_sum / float(max(1, K_low))).clamp(0.0, 4.0)
 
         if self.phase_fsm is not None:
             # ---- V3.0 HLO-AMP Phase-Blind 5-Stage Reward with Drop-Fallback (`Phase 2 -> 0`) ----
@@ -1195,6 +1274,7 @@ class FrozenTrackerCarryBoxRLEnv:
                 - float(cfg.w_action_clip_pen) * ood_err.clamp(0.0, 5.0)
                 - float(cfg.w_hl_ll_mismatch) * hl_ll_err
                 - float(cfg.w_leg_corridor_pen) * leg_pen_mean
+                - float(cfg.w_torso_backlean_pen) * backlean_pen_mean
                 + cfg.w_alive * (~failed).float()
             )
             phase_fracs = self.phase_fsm.one_hot().mean(dim=0)
@@ -1219,6 +1299,7 @@ class FrozenTrackerCarryBoxRLEnv:
                 - float(cfg.w_action_clip_pen) * ood_err.clamp(0.0, 5.0)
                 - float(cfg.w_hl_ll_mismatch) * hl_ll_err
                 - float(cfg.w_leg_corridor_pen) * leg_pen_mean
+                - float(cfg.w_torso_backlean_pen) * backlean_pen_mean
                 + cfg.w_alive * (~failed).float()
             )
             phase_fracs = None
@@ -1242,6 +1323,9 @@ class FrozenTrackerCarryBoxRLEnv:
             "leg_corridor_pen": float(leg_pen_mean.mean().item()),
             "ood_cmd_frac": float(ood_frac.item()),
             "hl_ll_mismatch": float(hl_ll_err.mean().item()),
+            "backlean_pen": float(backlean_pen_mean.mean().item()),
+            "backlean_deg": float(max_backlean_deg.mean().item()),
+            "curriculum_scale": float(self.curriculum_scale),
         }
         if phase_fracs is not None:
             for pi in range(HLOAMPPhaseScheduler.NUM_PHASES):

@@ -328,6 +328,10 @@ class SugarHOITask:
         wrist_sat_weight: float = 0.0,
         upper_smooth_mult: float = 1.0,
         upper_posture_weight: float = 0.0,
+        posture_huber_delta: float = 0.45,
+        asym_backlean_scale: float = 1.0,
+        asym_backlean_margin_rad: float = 0.069813,
+        lower_posture_weight: float = 0.0,
         elbow_pos_weight: float = 0.0,
         leg_clearance_weight: float = 0.0,
         leg_clearance_margin: float = 0.05,
@@ -354,6 +358,10 @@ class SugarHOITask:
         self.wrist_sat_weight = float(wrist_sat_weight)
         self.upper_smooth_mult = float(upper_smooth_mult)
         self.upper_posture_weight = float(upper_posture_weight)
+        self.posture_huber_delta = max(0.05, float(posture_huber_delta))
+        self.asym_backlean_scale = max(1.0, float(asym_backlean_scale))
+        self.asym_backlean_margin_rad = max(0.0, float(asym_backlean_margin_rad))
+        self.lower_posture_weight = max(0.0, float(lower_posture_weight))
         self.elbow_pos_weight = float(elbow_pos_weight)
         self.leg_clearance_weight = float(leg_clearance_weight)
         self.leg_clearance_margin = float(leg_clearance_margin)
@@ -454,6 +462,16 @@ class SugarHOITask:
             else:
                 posture_w.append(0.0)
         self._posture_joint_weights = torch.tensor(posture_w, dtype=torch.float32, device=dev).unsqueeze(0)
+        # V3.1 Plan-2 opt-in mild lower-body posture weights (hip_pitch + knee only; ankles & hip_roll/yaw stay 0.0)
+        lower_posture_w = []
+        for jn in fk.env_joint_names:
+            if "hip_pitch" in jn:
+                lower_posture_w.append(1.0)
+            elif "knee" in jn:
+                lower_posture_w.append(1.2)
+            else:
+                lower_posture_w.append(0.0)
+        self._lower_posture_joint_weights = torch.tensor(lower_posture_w, dtype=torch.float32, device=dev).unsqueeze(0)
         self._mirror_perm_q, self._mirror_sign_q = build_g1_mirror_maps(fk.env_joint_names, device=dev)
         self._mirror_vel_sign = torch.tensor([1.0, -1.0, 1.0], dtype=torch.float32, device=dev)
         self._mirror_ang_sign = torch.tensor([-1.0, 1.0, -1.0], dtype=torch.float32, device=dev)
@@ -493,11 +511,70 @@ class SugarHOITask:
         self._wrist_4010_mask = self._wrist_4010_mask.to(dev)
         self._loco_noise_mask = self._loco_noise_mask.to(dev)
         self._posture_joint_weights = self._posture_joint_weights.to(dev)
+        self._lower_posture_joint_weights = self._lower_posture_joint_weights.to(dev)
         self._mirror_perm_q = self._mirror_perm_q.to(dev)
         self._mirror_sign_q = self._mirror_sign_q.to(dev)
         self._mirror_vel_sign = self._mirror_vel_sign.to(dev)
         self._mirror_ang_sign = self._mirror_ang_sign.to(dev)
         return self
+
+    def compute_posture_penalty(
+        self,
+        q_next: Tensor,
+        ref_q: Tensor,
+        pel_rotmat_w: Tensor,
+        ref_pel_rotmat_w: Tensor,
+        anc_rotmat_w: Tensor,
+        ref_anc_rotmat_w: Tensor,
+    ) -> Tensor:
+        """Compute V2.2/V3.1 Plan-2 non-saturating upper/lower posture & asymmetric backward-lean penalty.
+
+        Uses fixed reference amplitude `0.45^2` with configurable Huber knee `posture_huber_delta`:
+        - At `posture_huber_delta=0.45, asym_backlean_scale=1.0, lower_posture_weight=0.0`: bit-identical to V2.2/V3.1.
+        - Tightening `posture_huber_delta` (e.g. `0.20 rad` ~= 11.5 deg) sharpens posture tracking (~4x at 15 deg)
+          while retaining a bounded linear Pseudo-Huber tail.
+        - `asym_backlean_scale > 1.0` (e.g. `2.5`) adds asymmetric backward-lean resistance whenever
+          `torso_pitch < ref_torso_pitch - asym_backlean_margin_rad` (default 4 deg deadzone), without affecting squatting.
+        - `lower_posture_weight > 0.0` (e.g. `0.35`) adds mild `hip_pitch`/`knee` fidelity to prevent empty-walk knee slump.
+        """
+        total_pen = torch.zeros(q_next.shape[0], dtype=q_next.dtype, device=q_next.device)
+        delta_q = self.posture_huber_delta
+        ref_amp_sq = 0.45 * 0.45
+
+        if self.upper_posture_weight > 0.0:
+            dq_post = q_next - ref_q
+            huber_q = ref_amp_sq * (torch.sqrt(1.0 + (dq_post / delta_q) ** 2) - 1.0)
+            pen_post_q = (self._posture_joint_weights * huber_q).sum(dim=-1)
+
+            err_pel_tilt = ((pel_rotmat_w[:, 2, :2] - ref_pel_rotmat_w[:, 2, :2]) ** 2).sum(dim=-1)
+            err_tor_tilt = ((anc_rotmat_w[:, 2, :2] - ref_anc_rotmat_w[:, 2, :2]) ** 2).sum(dim=-1)
+            pen_post_tilt = ref_amp_sq * (
+                2.0 * (torch.sqrt(1.0 + err_pel_tilt / (delta_q ** 2)) - 1.0)
+                + 3.0 * (torch.sqrt(1.0 + err_tor_tilt / (delta_q ** 2)) - 1.0)
+            )
+            if self.asym_backlean_scale > 1.0:
+                tor_pitch_rob = torch.atan2(
+                    -anc_rotmat_w[:, 2, 0],
+                    torch.sqrt(anc_rotmat_w[:, 2, 1] ** 2 + anc_rotmat_w[:, 2, 2] ** 2 + 1e-8),
+                )
+                tor_pitch_ref = torch.atan2(
+                    -ref_anc_rotmat_w[:, 2, 0],
+                    torch.sqrt(ref_anc_rotmat_w[:, 2, 1] ** 2 + ref_anc_rotmat_w[:, 2, 2] ** 2 + 1e-8),
+                )
+                # Backward lean => tor_pitch_rob < tor_pitch_ref
+                backlean_excess = ((tor_pitch_ref - tor_pitch_rob) - self.asym_backlean_margin_rad).clamp_min(0.0)
+                pen_post_tilt = pen_post_tilt + (self.asym_backlean_scale - 1.0) * 3.0 * ref_amp_sq * (
+                    torch.sqrt(1.0 + (backlean_excess / delta_q) ** 2) - 1.0
+                )
+            total_pen = total_pen + self.upper_posture_weight * (pen_post_q + pen_post_tilt)
+
+        if self.lower_posture_weight > 0.0:
+            dq_low = q_next - ref_q
+            huber_low = ref_amp_sq * (torch.sqrt(1.0 + (dq_low / delta_q) ** 2) - 1.0)
+            pen_lower_q = (self._lower_posture_joint_weights * huber_low).sum(dim=-1)
+            total_pen = total_pen + self.lower_posture_weight * pen_lower_q
+
+        return total_pen
 
     # ------------------------------------------------------------------
     # V2.0 Exact XZ-Plane Left-Right Mirror Operators (for M3 Symmetry Loss)
@@ -2073,24 +2150,21 @@ class SugarHOITask:
                 unscaled_reward = unscaled_reward - self.wrist_sat_weight * pen_wsat
             # V2.2: Non-saturating upper-body + torso posture fidelity (blocks excessive backward-lean + straight-arm exploit
             # while remaining quadratic-gentle for +-3..5 deg heavy-load / +-15% box-size compliance; legs & wrists untouched!)
-            if self.upper_posture_weight > 0.0:
-                dq_post = q_next - ref_target.joint_pos
-                delta_q = 0.45  # ~25.8 deg Pseudo-Huber knee: quadratic-gentle near ref, strong bounded pull at large exploit
-                huber_q = (delta_q ** 2) * (torch.sqrt(1.0 + (dq_post / delta_q) ** 2) - 1.0)
-                pen_post_q = (self._posture_joint_weights * huber_q).sum(dim=-1)
-
+            if self.upper_posture_weight > 0.0 or self.lower_posture_weight > 0.0:
                 R_ref_pel_p = (
                     ref_target.body_rotmat_w[:, 0]
                     if ref_target.body_rotmat_w is not None
                     else quat_to_rotmat(ref_target.body_quat_w[:, 0])
                 )
-                err_pel_tilt = ((fk_next.tracked_rotmat_w[:, 0, 2, :2] - R_ref_pel_p[:, 2, :2]) ** 2).sum(dim=-1)
-                err_tor_tilt = ((fk_next.anchor_rotmat_w[:, 2, :2] - ref_anc_rotmat[:, 2, :2]) ** 2).sum(dim=-1)
-                pen_post_tilt = (delta_q ** 2) * (
-                    2.0 * (torch.sqrt(1.0 + err_pel_tilt / (delta_q ** 2)) - 1.0)
-                    + 3.0 * (torch.sqrt(1.0 + err_tor_tilt / (delta_q ** 2)) - 1.0)
+                pen_posture = self.compute_posture_penalty(
+                    q_next=q_next,
+                    ref_q=ref_target.joint_pos,
+                    pel_rotmat_w=fk_next.tracked_rotmat_w[:, 0],
+                    ref_pel_rotmat_w=R_ref_pel_p,
+                    anc_rotmat_w=fk_next.anchor_rotmat_w,
+                    ref_anc_rotmat_w=ref_anc_rotmat,
                 )
-                unscaled_reward = unscaled_reward - self.upper_posture_weight * (pen_post_q + pen_post_tilt)
+                unscaled_reward = unscaled_reward - pen_posture
             if self.elbow_pos_weight > 0.0:
                 # Bilateral `elbow_link` (indices [9, 12]) position in `torso_link` local frame (SE(2)- & root-drift-invariant)
                 elb_rob_tor = mat_t_vec(

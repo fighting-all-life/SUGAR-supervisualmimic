@@ -124,6 +124,10 @@ class SuperMimicTrainCfg:
     wrist_sat_weight: float = 0.0                    # 4010 wrist pitch/yaw soft saturation guard (|a| > 6)
     upper_smooth_mult: float = 1.0                   # Upper-body+waist (17-DoF) rate/jerk multiplier during contact
     upper_posture_weight: float = 0.0                # V2.2 non-saturating Pseudo-Huber waist/shoulder/elbow + torso-tilt fidelity
+    posture_huber_delta: float = 0.45                # V3.1 Plan-2 opt-in Pseudo-Huber knee (rad; default 0.45, tighten to 0.20)
+    asym_backlean_scale: float = 1.0                 # V3.1 Plan-2 opt-in asymmetric backward-lean multiplier (default 1.0, fine-tune 2.5)
+    asym_backlean_margin_rad: float = 0.069813       # V3.1 Plan-2 backward-lean deadzone in rad (default 4.0 deg)
+    lower_posture_weight: float = 0.0                # V3.1 Plan-2 opt-in mild hip_pitch/knee fidelity (default 0.0, fine-tune 0.35)
     elbow_pos_weight: float = 0.0                    # V2.2 non-saturating torso-frame bilateral elbow_link 3D position fidelity
     leg_clearance_weight: float = 0.0                # V2.2 analytical 3x3 inter-leg capsule clearance barrier (thigh/shin/foot)
     leg_clearance_margin: float = 0.05               # V2.2 inter-leg surface clearance safety margin in meters (5 cm)
@@ -588,6 +592,10 @@ class SuperMimicTrainer:
         self.task.wrist_sat_weight = float(self.cfg.wrist_sat_weight)
         self.task.upper_smooth_mult = float(self.cfg.upper_smooth_mult)
         self.task.upper_posture_weight = float(self.cfg.upper_posture_weight)
+        self.task.posture_huber_delta = max(0.05, float(self.cfg.posture_huber_delta))
+        self.task.asym_backlean_scale = max(1.0, float(self.cfg.asym_backlean_scale))
+        self.task.asym_backlean_margin_rad = max(0.0, float(self.cfg.asym_backlean_margin_rad))
+        self.task.lower_posture_weight = max(0.0, float(self.cfg.lower_posture_weight))
         self.task.elbow_pos_weight = float(self.cfg.elbow_pos_weight)
         self.task.leg_clearance_weight = float(self.cfg.leg_clearance_weight)
         self.task.leg_clearance_margin = float(self.cfg.leg_clearance_margin)

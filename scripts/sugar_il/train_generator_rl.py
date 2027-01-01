@@ -44,6 +44,9 @@ parser.add_argument("--smooth_coef", type=float, default=0.02)
 parser.add_argument("--ppo_epochs", type=int, default=4)
 parser.add_argument("--minibatch_size", type=int, default=256)
 parser.add_argument("--freeze_obs_encoder", action="store_true", default=False)
+parser.add_argument("--sigma_min", type=float, default=0.02)
+parser.add_argument("--sigma_max", type=float, default=0.22)
+parser.add_argument("--init_sigma", type=float, default=0.08)
 # Disturbance & Sim2Real DR
 parser.add_argument("--box_disturb_prob", type=float, default=0.45)
 parser.add_argument("--box_disturb_xy_m", type=float, default=0.22)
@@ -75,6 +78,10 @@ parser.add_argument("--contact_hysteresis_lo", type=float, default=0.40)
 parser.add_argument("--pickup_surface_z", type=float, default=None)
 parser.add_argument("--place_surface_z", type=float, default=None)
 parser.add_argument("--internal_slosh_prob", type=float, default=0.0)
+parser.add_argument("--disturb_curriculum_warmup_frac", type=float, default=0.0, help="V3.1 Plan-2 2-stage disturbance curriculum warmup fraction (e.g. 0.40).")
+parser.add_argument("--disturb_curriculum_min_scale", type=float, default=0.15, help="V3.1 Plan-2 light disturbance scale during warmup stage.")
+parser.add_argument("--w_torso_backlean_pen", type=float, default=0.0, help="V3.1 Plan-2 upper-torso backward-lean penalty weight (0 disables).")
+parser.add_argument("--torso_backlean_limit_deg", type=float, default=8.0, help="V3.1 Plan-2 backward-lean deadzone in degrees.")
 
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -238,7 +245,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         pickup_surface_z=args_cli.pickup_surface_z,
         place_surface_z=args_cli.place_surface_z,
         internal_slosh_prob=max(0.0, min(1.0, float(args_cli.internal_slosh_prob))),
-
+        disturb_curriculum_warmup_frac=max(0.0, min(1.0, float(args_cli.disturb_curriculum_warmup_frac))),
+        disturb_curriculum_min_scale=max(0.0, min(1.0, float(args_cli.disturb_curriculum_min_scale))),
+        w_torso_backlean_pen=max(0.0, float(args_cli.w_torso_backlean_pen)),
+        torso_backlean_limit_deg=max(0.0, float(args_cli.torso_backlean_limit_deg)),
     )
     rl_env = FrozenTrackerCarryBoxRLEnv(
         isaac_env, frozen_tracker, rl_env_cfg, cmd_env_min=cmd_env_min, cmd_env_max=cmd_env_max
@@ -253,6 +263,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         ppo_epochs=int(args_cli.ppo_epochs),
         minibatch_size=int(args_cli.minibatch_size),
         freeze_obs_encoder=bool(args_cli.freeze_obs_encoder),
+        sigma_min=float(args_cli.sigma_min),
+        sigma_max=float(args_cli.sigma_max),
+        init_sigma=float(args_cli.init_sigma),
     )
     ac = ReinFlowActorCritic(
         gen_pol,
@@ -285,10 +298,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         f"rollout_T={T} ({T * 0.4:.1f}s) | flow_steps={K} | disturb={rl_env_cfg.box_disturb_prob:.2f} | "
         f"carry_push={rl_env_cfg.carry_push_prob:.2f} | rob_push={rl_env_cfg.robot_push_prob:.2f} | "
         f"hl_rsi={rl_env_cfg.hl_rsi_prob:.2f} | env_clip={rl_env_cfg.use_cmd_envelope_clip} | "
-        f"goal_clip={rl_env_cfg.obs_goal_clip_m:.1f}m | prior_kl={ppo_cfg.prior_kl_coef:.3f} | out={out_dir}"
+        f"goal_clip={rl_env_cfg.obs_goal_clip_m:.1f}m | prior_kl={ppo_cfg.prior_kl_coef:.3f} | "
+        f"sig=[{ppo_cfg.sigma_min:.2f},{ppo_cfg.init_sigma:.2f},{ppo_cfg.sigma_max:.2f}] | "
+        f"curr_wf={rl_env_cfg.disturb_curriculum_warmup_frac:.2f} | "
+        f"bl_w={rl_env_cfg.w_torso_backlean_pen:.2f}(>{rl_env_cfg.torso_backlean_limit_deg:.0f}deg) | out={out_dir}"
     )
 
     for it in range(int(args_cli.total_iters)):
+        cur_scale = rl_env.set_curriculum_progress(float(it) / float(max(1, int(args_cli.total_iters) - 1)))
         t0 = time.perf_counter()
         obs_buf = {k: torch.empty((T, *v.shape), dtype=v.dtype, device=device) for k, v in obs.items()}
         priv_buf = torch.empty((T, N, rl_env.priv_obs_dim), dtype=torch.float32, device=device)
@@ -307,6 +324,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         gdist_acc = 0.0
         ood_acc = 0.0
         leg_acc = 0.0
+        bl_deg_acc = 0.0
 
         for t in range(T):
             for k_obs, v_obs in obs.items():
@@ -334,6 +352,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
             gdist_acc += info["goal_dist_mean"]
             ood_acc += info.get("ood_cmd_frac", 0.0)
             leg_acc += info.get("leg_corridor_pen", 0.0)
+            bl_deg_acc += info.get("backlean_deg", 0.0)
             obs, priv = next_obs, next_priv
 
         with torch.no_grad():
@@ -349,7 +368,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
             f"[PASSAGE RL] iter {it + 1}/{args_cli.total_iters} | rew={mean_r:+.3f} | "
             f"lift={lift_acc / T:.2f} | succ={succ_acc / T:.3f} | recov={recov_acc / T:.3f} | "
             f"drop={drop_acc / T:.3f} | fall={fall_acc / T:.3f} | gdist={gdist_acc / T:.2f}m | "
-            f"ood={ood_acc / T:.3f} | leg={leg_acc / T:.3f} | sig={sigma_acc / T:.3f} | "
+            f"ood={ood_acc / T:.3f} | leg={leg_acc / T:.3f} | bl={bl_deg_acc / T:.1f}deg | "
+            f"curr={cur_scale:.2f} | sig={sigma_acc / T:.3f} | "
             f"kl={ppo_stats['approx_kl']:.4f} | prior={ppo_stats['prior_mse']:.4f} | "
             f"vloss={ppo_stats['value_loss']:.3f} | t(roll/upd)={t_roll:.1f}/{t_upd:.1f}s",
             flush=True,
@@ -358,7 +378,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, _agent_cfg) -> None:
         if ((it + 1) % int(args_cli.save_interval) == 0) or (it + 1 == int(args_cli.total_iters)):
             m_save = {
                 "rew": mean_r, "lift": lift_acc / T, "succ": succ_acc / T,
-                "recov": recov_acc / T, "drop": drop_acc / T, "ood": ood_acc / T, **ppo_stats
+                "recov": recov_acc / T, "drop": drop_acc / T, "ood": ood_acc / T,
+                "backlean_deg": bl_deg_acc / T, "curriculum_scale": cur_scale, **ppo_stats
             }
             p_ep = trainer.save_generator_checkpoint(
                 ckpt_dir / f"rl_iter={it + 1:04d}.ckpt", extra_metrics=m_save, v3_interface=v3_interface_meta

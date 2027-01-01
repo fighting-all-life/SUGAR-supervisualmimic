@@ -23,6 +23,12 @@ TEST_MOTION_DIR="${TEST_MOTION_DIR:-data/CarryBoxUnified_V23_SafeTurn_test}"
 UNIFIED_DIR="${OUT_ROOT}/unified_depth"
 NUM_ENVS="${NUM_ENVS:-4096}"
 MAX_ITERS="${MAX_ITERS:-3001}"
+# V3.1 Plan-2 opt-in Step A posture fine-tune switches (defaults keep bit-exact V3.1;
+# for fine-tune preset use: POSTURE_HUBER_DELTA=0.20 ASYM_BACKLEAN_SCALE=2.5 LOWER_POSTURE_WEIGHT=0.35)
+POSTURE_HUBER_DELTA="${POSTURE_HUBER_DELTA:-0.45}"
+ASYM_BACKLEAN_SCALE="${ASYM_BACKLEAN_SCALE:-1.0}"
+ASYM_BACKLEAN_MARGIN_DEG="${ASYM_BACKLEAN_MARGIN_DEG:-4.0}"
+LOWER_POSTURE_WEIGHT="${LOWER_POSTURE_WEIGHT:-0.0}"
 PYTHON_BIN="${PYTHON_BIN:-${WS_ROOT}/bin/zxm_svm_v30_hlo}"
 
 run_stage1() {
@@ -80,6 +86,10 @@ run_stage1() {
     --palm_sym_weight 5.0 \
     --wrist_sat_weight 0.05 \
     --upper_posture_weight 1.0 \
+    --posture_huber_delta "${POSTURE_HUBER_DELTA}" \
+    --asym_backlean_scale "${ASYM_BACKLEAN_SCALE}" \
+    --asym_backlean_margin_deg "${ASYM_BACKLEAN_MARGIN_DEG}" \
+    --lower_posture_weight "${LOWER_POSTURE_WEIGHT}" \
     --elbow_pos_weight 20.0 \
     --leg_clearance_weight 3.0 \
     --leg_clearance_margin 0.065 \
